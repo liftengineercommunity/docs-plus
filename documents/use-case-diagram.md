@@ -35,12 +35,14 @@ Mermaid にはユースケース図の専用記法が無いため、flowchart �
 
 ### アクター
 
+アクターは、組織での立場（開発者・リーダーなど）ではなく、**docs+ に対してどの役割で関わるか**で分けています。同じ人でも、検索するときは「利用者」、PR を見るときは「レビュアー」として現れます。
+
 | アクター | 説明 |
 |---|---|
-| 開発メンバー | docs+ を自分のローカルに入れて使う人間。検索コマンドと確認用の画面を使う。文書は書かず、AI への依頼・承認と確認を行う |
-| リーダー | レビュー担当。開発メンバーの一種で、加えて GitHub 上で PR をレビュー・マージする |
+| 利用者 | docs+ を自分のローカルに入れて使う人間。検索コマンドと確認用の画面を使う。文書は書かず、AI への依頼・承認と確認を行う |
+| レビュアー | docs+ が作った PR を GitHub 上でレビュー・マージする役割（SPEC の「リーダー」が担う）。利用者の一種 |
 | AI クライアント | Claude 等。MCP（stdio）で docs+ の読み書き・取り込みを行う |
-| CI | PR ごとに `docs+ audit` を走らせる（GitHub Actions） |
+| CI | 知識リポジトリの PR ごとに `docs+ audit` を走らせる。GitHub Actions で動かす想定で、ワークフローは `docs+ init` が出力するサンプルを各チームが置く（SPEC 5.6・5.9）。人が GitHub 上で直接編集した文書にも、作法と秘密情報の検査を PR の時点で効かせるため |
 | GitHub | 知識リポジトリの origin。docs+ の唯一の通信先 |
 | 時間 | Phase 2 の常駐役 `docs+ watch` の起点（一定間隔での検知） |
 
@@ -52,8 +54,8 @@ Mermaid にはユースケース図の専用記法が無いため、flowchart �
 
 ```mermaid
 flowchart LR
-  DEV["開発メンバー"]
-  LEAD["リーダー"]
+  USER["利用者"]
+  REVIEWER["レビュアー"]
   CI["CI<br/>（GitHub Actions）"]
   AI["AI クライアント<br/>（MCP）"]
   TIMER["時間<br/>（docs+ watch）"]
@@ -76,16 +78,16 @@ flowchart LR
     G_pr(["PR をレビューしてマージする"])
   end
 
-  LEAD -. "汎化" .-> DEV
+  REVIEWER -. "汎化" .-> USER
 
-  DEV -->|"CLI"| U_init
-  DEV -->|"検索コマンド・画面"| U_search
-  DEV -->|"画面"| U_status
-  DEV -->|"画面"| U_inbox
-  DEV -->|"承認（AI クライアント上で）"| U_sync
-  DEV -->|"CLI・画面"| U_audit
-  DEV -->|"依頼"| U_health
-  LEAD --> G_pr
+  USER -->|"CLI"| U_init
+  USER -->|"検索コマンド・画面"| U_search
+  USER -->|"画面"| U_status
+  USER -->|"画面"| U_inbox
+  USER -->|"承認（AI クライアント上で）"| U_sync
+  USER -->|"CLI・画面"| U_audit
+  USER -->|"依頼"| U_health
+  REVIEWER --> G_pr
   CI -->|"PR ごと"| U_audit
 
   AI -->|"search / list / get"| U_search
@@ -114,7 +116,7 @@ flowchart LR
   classDef p2 fill:#f5f5f5,stroke:#757575,stroke-dasharray:5 3,color:#424242
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
   classDef ext fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
-  class DEV,LEAD,CI,AI,GH actor
+  class USER,REVIEWER,CI,AI,GH actor
   class TIMER actor
   class U_init,U_search,U_status,U_write,U_detect,U_sync,U_audit uc
   class U_inbox uc
@@ -132,7 +134,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  DEV["開発メンバー"]
+  USER["利用者"]
   GH["GitHub<br/>（origin）"]
 
   subgraph SYS["docs+（各メンバーのローカル）"]
@@ -146,8 +148,8 @@ flowchart LR
     I8(["analytics の利用者名を確認する（案）"])
   end
 
-  DEV -->|"CLI"| I1
-  DEV -->|"画面"| I7
+  USER -->|"CLI"| I1
+  USER -->|"画面"| I7
   I1 -.->|"«include»"| I2
   I1 -.->|"«include»"| I3
   I1 -.->|"«include»"| I4
@@ -161,13 +163,13 @@ flowchart LR
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
-  class DEV,GH actor
+  class USER,GH actor
   class I1,I2,I3,I4,I5,I6 uc
   class I7 screen
   class I8 plan
 ```
 
-- 前提条件の4点: ①知識リポジトリがある ②公開ブランチに1コミット以上ある ③git 認証が済んでいる ④リーダーが決まっている（SPEC 5.9）。
+- 前提条件の4点: ①知識リポジトリがある ②公開ブランチに1コミット以上ある ③git 認証が済んでいる ④レビュー担当者（SPEC のリーダー）が決まっている（SPEC 5.9）。
 - 初期コミットは「変更は PR を通す」原則の唯一の例外です（SPEC 5.9）。
 - 利用者名は、書き込みブランチの名前空間と analytics のファイル名に使います（SEARCH_ANALYTICS 4.3）。
 
@@ -177,7 +179,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  DEV["開発メンバー"]
+  USER["利用者"]
   AI["AI クライアント<br/>（MCP）"]
 
   subgraph SYS["docs+（各メンバーのローカル）"]
@@ -198,12 +200,12 @@ flowchart LR
     A4(["最近よく読まれている文書を見る（案）"])
   end
 
-  DEV -->|"検索コマンド・画面"| R1
-  DEV -->|"画面"| R2
-  DEV -->|"画面"| R3
-  DEV -->|"画面"| R4
-  DEV -->|"画面"| S1
-  DEV -->|"画面"| A4
+  USER -->|"検索コマンド・画面"| R1
+  USER -->|"画面"| R2
+  USER -->|"画面"| R3
+  USER -->|"画面"| R4
+  USER -->|"画面"| S1
+  USER -->|"画面"| A4
   AI -->|"search"| R1
   AI -->|"list"| R2
   AI -->|"get"| R3
@@ -227,7 +229,7 @@ flowchart LR
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
-  class DEV,AI actor
+  class USER,AI actor
   class R1,R2,R3,R4,R5,R6,R7,R8,R9,R10 uc
   class S1 screen
   class A1,A2,A3,A4 plan
@@ -245,8 +247,8 @@ flowchart LR
 ```mermaid
 flowchart LR
   AI["AI クライアント<br/>（MCP）"]
-  DEV["開発メンバー"]
-  LEAD["リーダー"]
+  USER["利用者"]
+  REVIEWER["レビュアー"]
   GH["GitHub<br/>（origin）"]
 
   subgraph SYS["docs+（各メンバーのローカル）"]
@@ -270,11 +272,11 @@ flowchart LR
     G1(["PR をレビューしてマージする"])
   end
 
-  DEV -->|"依頼"| W0
+  USER -->|"依頼"| W0
   AI --> W1
   AI --> W2
   AI --> W3
-  LEAD --> G1
+  REVIEWER --> G1
 
   W1 -. "汎化" .-> W0
   W2 -. "汎化" .-> W0
@@ -298,7 +300,7 @@ flowchart LR
   classDef actor fill:#ede7f6,stroke:#4527a0,color:#311b92,font-weight:bold
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef ext fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
-  class AI,DEV,LEAD,GH actor
+  class AI,USER,REVIEWER,GH actor
   class W0,W1,W2,W3,W4,W5,W6,W7,W8,W9,W10,W11,W12,W13 uc
   class G1 ext
 ```
@@ -315,7 +317,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   AI["AI クライアント<br/>（MCP）"]
-  DEV["開発メンバー"]
+  USER["利用者"]
   TIMER["時間<br/>（docs+ watch）"]
   GH["GitHub<br/>（origin）"]
 
@@ -337,14 +339,14 @@ flowchart LR
   end
 
   AI -->|"lazy fetch"| D1
-  DEV -->|"画面の起動時・今すぐ fetch"| D1
+  USER -->|"画面の起動時・今すぐ fetch"| D1
   TIMER -->|"常駐"| D1
   AI -->|"list_changes"| D4
-  DEV -->|"画面"| N1
-  DEV -->|"画面"| N2
-  DEV -->|"画面"| N6
+  USER -->|"画面"| N1
+  USER -->|"画面"| N2
+  USER -->|"画面"| N6
   AI -->|"sync"| Y1
-  DEV -->|"承認（AI クライアント上で）"| Y1
+  USER -->|"承認（AI クライアント上で）"| Y1
 
   D1 -.->|"«include»"| D2
   D1 -.->|"«include»"| D3
@@ -363,7 +365,7 @@ flowchart LR
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef p2 fill:#f5f5f5,stroke:#757575,stroke-dasharray:5 3,color:#424242
-  class AI,DEV,GH actor
+  class AI,USER,GH actor
   class TIMER p2
   class D1,D2,D3,D4,Y1,Y2,Y3,Y4 uc
   class N1,N2,N3,N4,N5,N6 screen
@@ -381,7 +383,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  DEV["開発メンバー"]
+  USER["利用者"]
   CI["CI<br/>（GitHub Actions）"]
   AI["AI クライアント<br/>（MCP）"]
   GH["GitHub<br/>（origin）"]
@@ -398,10 +400,10 @@ flowchart LR
     Z1(["0 件だった語から<br/>書くべき文書を見つける（案）"])
   end
 
-  DEV -->|"CLI"| M1
-  DEV -->|"画面で実行"| M4
+  USER -->|"CLI"| M1
+  USER -->|"画面で実行"| M4
   CI -->|"PR ごと"| M1
-  DEV -->|"依頼"| H1
+  USER -->|"依頼"| H1
   AI --> H1
   AI --> Z1
 
@@ -418,7 +420,7 @@ flowchart LR
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef p2 fill:#f5f5f5,stroke:#757575,stroke-dasharray:5 3,color:#424242
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
-  class DEV,CI,AI,GH actor
+  class USER,CI,AI,GH actor
   class M1,M2,M3 uc
   class M4 screen
   class H1,H2,H3,H4 p2
@@ -436,7 +438,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  DEV["開発メンバー"]
+  USER["利用者"]
   AI["AI クライアント<br/>（MCP）"]
   GH["GitHub<br/>（集計ブランチ<br/>docs-plus-analytics）"]
 
@@ -456,14 +458,14 @@ flowchart LR
     A9(["push の状況を確認する"])
   end
 
-  DEV -->|"検索コマンド・画面"| R1
-  DEV -->|"画面"| R3
+  USER -->|"検索コマンド・画面"| R1
+  USER -->|"画面"| R3
   AI -->|"search"| R1
   AI -->|"get"| R3
-  DEV --> A7
+  USER --> A7
   AI --> A7
-  DEV -->|"設定"| A8
-  DEV -->|"画面"| R4
+  USER -->|"設定"| A8
+  USER -->|"画面"| R4
   AI -->|"status"| R4
 
   R1 -.->|"«include»"| A1
@@ -482,7 +484,7 @@ flowchart LR
   classDef actor fill:#ede7f6,stroke:#4527a0,color:#311b92,font-weight:bold
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
-  class DEV,AI,GH actor
+  class USER,AI,GH actor
   class R1,R3,R4,D1 uc
   class A1,A1s,A5,A6,A2,A3,A7,A8,A9 plan
 ```
@@ -503,5 +505,5 @@ flowchart LR
 | 1 | 定期健診（Phase 2）の起動方法が SPEC に無い | 人間が AI クライアントに依頼し、AI が MCP 経由で行う |
 | 2 | SPEC_DIFF は画面を「人間が見るだけ」としているが、モックでは受け箱の既読・無視、今すぐ fetch、監査の実行、通知の既読ができる | 「見るだけ」を「文書と作業ツリーを変えない」と解釈し、ローカルの状態だけを変えるこれらの操作もユースケースとして描く |
 | 3 | analytics 案は検索の順位を変え、SPEC 5.2 のスコア定義と食い違う | SPEC 未反映の「案」として橙色で区別する |
-| 4 | リーダーの PR レビュー・マージは docs+ の機能ではない | docs+ の境界の外に「GitHub 上の操作」として描く |
+| 4 | レビュアーによる PR のレビュー・マージは docs+ の機能ではない | docs+ の境界の外に「GitHub 上の操作」として描く |
 | 5 | 人間と AI クライアントの会話（依頼・承認）は docs+ の外で起きる | 人間からユースケースへの線に「依頼」「承認（AI クライアント上で）」と書いて表す |
