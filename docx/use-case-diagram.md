@@ -4,11 +4,11 @@
 
 ```mermaid
 flowchart LR
-  MEMBER["👤 メンバー"]
+  MEMBER["👤 ユーザー"]
   LEADER["👤 リーダー"]
   AI["🤖 AI<br/>（Claude など）"]
 
-  subgraph LOCAL["docs+（各メンバーのパソコン）"]
+  subgraph LOCAL["docs+（各ユーザーのパソコン）"]
     UC1(["① 文書を書く"])
     UC2(["② 書き方のルールを守っているか調べる"])
     UC4(["④ 新しい文書を手元に取り込む"])
