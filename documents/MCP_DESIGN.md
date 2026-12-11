@@ -54,7 +54,7 @@ flowchart LR
 | 読む | `get` | `paths[]` `ref` `section` `if_not_changed_since` `force` | readOnly | docs+ |
 | 読む | `status` | — | readOnly | docs+ ＋ docs- |
 | 読む | `list_changes` | `state` | readOnly | docs+ |
-| 読む | `audit` | — | readOnly | docs- |
+| 読む | `audit` | — | readOnly | docs-（CLI の `docs+ audit` と同じ検査） |
 | 書く | `add` | 概要層・`body` `group` `reason` `check_token` `review` | — | docs+ ＋ docs- |
 | 書く | `update` | `path` `base` ＋ add と同じ | — | docs+ ＋ docs- |
 | 書く | `delete` | `path` `base` `group` `reason` `check_token` `review` | destructive | docs+ |
@@ -227,8 +227,8 @@ instructions の骨子（そのままサーバーの `instructions` に入れる
 | 書く前の確認（2段階）を Phase 1 に入れるか | **入れる**。`similar` は候補の作り方として残す | 「AI が書き、AI が重複に気づく」は Phase 1 の見せ場。助言のままだと AI が読み飛ばす |
 | `keep_both` をメンバー間で共有するか | **共有する**。`.docs-plus/decisions.yml` を PR に含める | 共有しないと同じ組を人数分聞かれる。PR を通すので判断もレビューされる |
 | `defer` のまま PR を出してよいか | **よい**。PR に「未判断」と明記し、リーダーがマージ前に決める | 止めると書き手の作業が詰まる。判断の場はもともと PR |
+| `audit` を MCP ツールにも出すか | **出す**（読み取り専用。CLI と同じ検査を呼ぶ） | AI が作法違反やリンク切れを見つけて、その場で `update` で直せる。CI は最後の砦として残す |
 
 ### 未決
 
-- [ ] `audit` を MCP ツールにも出すか（SPEC では CLI と CI のみ）
 - [ ] 点検（`review_next`）と `checked` を Phase 2 の健診の形にするか
