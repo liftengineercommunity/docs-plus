@@ -1,0 +1,89 @@
+name: 🛠️ 実装タスク
+description: 機能実装・技術タスクを起票する
+title: "[Task]: "
+labels: ["task", "triage"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景
+      description: なぜこのタスクが必要か
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: 実施内容
+      description: 実装する内容をチェックボックス形式で記入
+      placeholder: |
+        - [ ] 実施項目1
+        - [ ] 実施項目2
+        - [ ] 実施項目3
+    validations:
+      required: true
+
+  - type: textarea
+    id: done
+    attributes:
+      label: 完了条件
+      description: このタスクが完了したと言える条件をチェックボックス形式で記入
+      placeholder: |
+        - [ ] 条件1
+        - [ ] 条件2
+        - [ ] 条件3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影響範囲
+      multiple: true
+      options:
+        - 索引・検索 (search / list / get)
+        - 書き込み (add / update / delete / similar)
+        - 検知・取り込み (fetch / 受け箱 / list_changes / sync)
+        - 状態データ (SQLite)
+        - 作法の検証 / audit
+        - CLI (init / mcp / watch / 検索コマンド)
+        - git / GitHub 連携
+        - CI / リリース
+        - 開発体験 (DX)
+        - ドキュメント
+        - その他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: phase
+    attributes:
+      label: 開発フェーズ
+      description: SPEC 第8章の段階計画
+      options:
+        - Phase 1 - ① 読む (search / list / get / status)
+        - Phase 1 - ② 書く (add / update / delete + 検証 + similar)
+        - Phase 1 - ③ 検知 (fetch / 受け箱 / list_changes)
+        - Phase 1 - ④ 取り込み (sync)
+        - Phase 1 - その他 (audit / init / 基盤)
+        - Phase 2
+        - 将来課題 (範囲外)
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考資料
+      description: 関連するドキュメント・Issue など。
+      placeholder: |
+        - `documents/SPEC.md` の 5.3
+
+  - type: textarea
+    id: estimation
+    attributes:
+      label: 見積もり工数
+      placeholder: |
+        実装: 1〜2時間
+        テスト: 1時間
+        合計目安: 2〜3時間
