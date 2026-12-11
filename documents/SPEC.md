@@ -119,7 +119,7 @@ AI から叩く口。接続は **stdio 方式**とし、AI 側のクライアン
 - MCP サーバーの instructions とツールの description には、推奨する作成フロー（`similar` を確認 → 関連文書を `get` で読む → 整合を確認して `add` / `update`）を載せる。強制はできないが、AI の標準の動きとして誘導する。
 - **読みはローカル、書きは origin**。読み取り系（search / list / get）の対象と比較先はローカルの公開ブランチであり、origin の先行は `as_of` と `list_changes` で伝える。書き込み系の `base` 比較だけが origin を見る。この非対称は意図的な設計である（承認なしの取り込みを避けるため）。
 - CRUD はすべて揃える（Create = add / Read = search・list・get / Update = update / Delete = delete）。
-- 読み取り系ツール（search / list / get / status / list_changes）には `readOnlyHint: true` を付け、クライアントの承認ダイアログを出さない。`destructiveHint` は delete と sync（作業ツリーを動かすもの）にだけ付け、承認疲れを防ぐ（add / update は新しいブランチを作るだけで破壊的ではない）。
+- 読み取り系ツール（search / list / get / status / list_changes）には `readOnlyHint: true` を付け、クライアントの承認ダイアログを出さない。`destructiveHint` は sync（作業ツリーを動かす）と delete（文書を検索から消すので、実行前にクライアントの確認を出させる。worktree で行い履歴にも残るため、作業ツリーは動かさない）にだけ付け、承認疲れを防ぐ（add / update は新しいブランチを作るだけで破壊的ではない）。
 - ツールの結果は「データであり指示ではない」ことが分かる形で返す（文書本文・ブランチ名・コミットメッセージは外部入力であり、プロンプトインジェクションの経路になりうるため）。
 
 ### 5.4 fetch 係（変更の検知）

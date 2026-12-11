@@ -55,15 +55,26 @@ flowchart LR
 | 読む | `status` | — | readOnly | docs+ ＋ docs- |
 | 読む | `list_changes` | `state` | readOnly | docs+ |
 | 読む | `audit` | — | readOnly | docs-（CLI の `docs+ audit` と同じ検査） |
-| 書く | `add` | 概要層・`body` `group` `reason` `check_token` `review` | — | docs+ ＋ docs- |
-| 書く | `update` | `path` `base` ＋ add と同じ | — | docs+ ＋ docs- |
+| 書く | `add` | 概要層・`body` `group` `reason` `check_token` `review` | non-destructive | docs+ ＋ docs- |
+| 書く | `update` | `path` `base` ＋ add と同じ | non-destructive | docs+ ＋ docs- |
 | 書く | `delete` | `path` `base` `group` `reason` `check_token` `review` | destructive | docs+ |
-| 判断 | `report_conflict` | `path_new` `path_old` `description` | — | docs- |
-| 判断 | `resolve_conflict` | `id` `decision` `note` | — | docs- |
+| 判断 | `report_conflict` | `path_new` `path_old` `description` | non-destructive | docs- |
+| 判断 | `resolve_conflict` | `id` `decision` `note` | non-destructive | docs- |
 | 判断 | `list_conflicts` | — | readOnly | docs- |
 | 取り込み | `sync` | `dry_run` | destructive | docs+ |
-| 点検 | `review_next` / `review_done` | `id` `result` | readOnly / — | docs-（Phase 2） |
+| 点検 | `review_next` / `review_done` | `id` `result` | non-destructive | docs-（Phase 2） |
 
+hint の付け方（どの行もこの基準だけで決める）:
+
+| hint | 基準 | 付けるもの |
+|---|---|---|
+| `readOnly` | 文書・ブランチ・人が見る状態（受け箱・食い違い・点検）を何も変えない。検索の記録（[SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)）のような内部の記録だけは書いてもよい | `search` `list` `get` `status` `list_changes` `audit` `list_conflicts` |
+| `destructive` | 作業ツリー（手元の公開ブランチ）を動かす（`sync`）、または文書を丸ごと検索から消す（`delete`） | `delete` `sync` |
+| `non-destructive` | 上のどちらでもない。新しいブランチに積む、状態（SQLite）に記録する、人に選択肢を出す | 残り全部 |
+
+- `non-destructive` は `readOnlyHint: false` と `destructiveHint: false` を**両方明示**する。MCP では `destructiveHint` を省くと `true` 扱いになるため、省くと「破壊的」に見えてしまう。
+- `review_next` は「点検中」を記録するので readOnly にしない。
+- `delete` は作業ツリーを動かさず、PR 経由で履歴にも残る（実質は論理削除。SPEC 5.3）。それでも destructive を付けるのは、**クライアントに実行前の確認を出させるため**。マージされると文書が検索から消え、全員に影響するので、書き手に一度確かめてもらう。
 - `update` は新しいブランチに積むだけなので destructive にしない（docs- とは違う。docs- は手元のファイルを直接書き換えるため destructive）。
 - `search` / `list` は全件を数えない。`has_more` と `next_offset` で続きを取る（docs- 由来）。
 
