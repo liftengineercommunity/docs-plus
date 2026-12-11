@@ -37,7 +37,7 @@ flowchart LR
 
 | 原則 | 一言で |
 |---|---|
-| 読みはローカル、書きは origin | 読む対象はローカルの公開ブランチ。書くときの `base` 比較だけ origin を見る |
+| 読みはローカル、書きは origin | `get` や `search` などで読む対象は、ローカルの公開ブランチ。書く前に origin を fetch して、`base` の比較と他のメンバーの未マージのブランチの取り込みをする |
 | 概要 → 本文 | まず概要だけ返し、本文は `get` で必要な分だけ |
 | AI に確認を飛ばさせない | 書く前の確認は**2段階の呼び出しで強制**する（docs- 由来） |
 | AI が決めない | 食い違いの判断は人間。選択肢をクライアントの画面に出す（docs- 由来） |
@@ -96,6 +96,8 @@ flowchart LR
 
 SPEC の `similar` は「返すだけ」の助言でした。docs- では**候補を読んで判定しないと書けない**形にしたところ、重複と食い違いが目に見えて減りました。チーム版ではこれを **Phase 1 から標準**にし、候補に**他のメンバーの未マージのブランチ**も含めます。SPEC 5.6 の `similar` は、この候補の作り方としてそのまま使います（新しい索引は作らない）。
 
+未マージのブランチは、書く前の fetch でリモートの全ブランチ（`refs/remotes/origin/*`）を取り込み、公開ブランチとの差分から候補を作ります。読むツールは fetch しないので、「fetch は書くときだけ」は変わりません。
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -105,7 +107,7 @@ sequenceDiagram
   participant G as GitHub
 
   AI->>M: add / update（check_token なし）
-  M->>G: fetch（書く前は必ず）
+  M->>G: fetch（書く前は必ず。公開ブランチ＋他メンバーの未マージのブランチ）
   M-->>AI: needs_review：候補＋check_token
   Note over M,AI: 候補 = 似ている文書・related・逆引き・<br/>他人の未マージのブランチ
   AI->>M: get（候補をまとめて）
