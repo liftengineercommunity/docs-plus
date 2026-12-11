@@ -3,7 +3,9 @@
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build release run test fmt fmt-check lint check ci clean
+UI_DIR := apps/desktop
+
+.PHONY: help build release run test fmt fmt-check lint check ci clean ui-install ui-dev ui-build ui-check ui-lint ui-test
 
 help: ## コマンド一覧を表示
 	@grep -E '^[a-zA-Z0-9_.-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -15,7 +17,7 @@ release: ## リリースビルド
 	cargo build --release
 
 run: ## 実行 (引数は ARGS="..." で渡す)
-	cargo run -- $(ARGS)
+	cargo run -p docs-plus -- $(ARGS)
 
 test: ## テスト実行
 	cargo test --locked
@@ -32,10 +34,30 @@ lint: ## clippy による静的解析 (警告はエラー扱い)
 check: ## 型チェックのみ (ビルドより高速)
 	cargo check --all-targets
 
-ci: ## CI 相当のチェックを順に実行 (fmt-check → lint → test)
+ci: ## CI 相当のチェックを順に実行 (fmt-check → lint → test → ui-check)
 	$(MAKE) --no-print-directory fmt-check
 	$(MAKE) --no-print-directory lint
 	$(MAKE) --no-print-directory test
+	$(MAKE) --no-print-directory ui-check
 
 clean: ## ビルド成果物を削除
 	cargo clean
+	rm -rf $(UI_DIR)/dist
+
+ui-install: ## デスクトップアプリの依存をインストール
+	pnpm --dir $(UI_DIR) install --frozen-lockfile
+
+ui-dev: ## デスクトップアプリを開発起動
+	pnpm --dir $(UI_DIR) tauri dev
+
+ui-build: ## デスクトップアプリの配布用バンドルをビルド
+	pnpm --dir $(UI_DIR) tauri build
+
+ui-check: ## デスクトップアプリのフロントエンドの型チェックとビルド
+	pnpm --dir $(UI_DIR) build
+
+ui-lint: ## デスクトップアプリの Rust 側を clippy で静的解析
+	cargo clippy --locked -p docs-plus-desktop --all-targets -- -D warnings
+
+ui-test: ## デスクトップアプリの Rust 側をテスト実行
+	cargo test --locked -p docs-plus-desktop
