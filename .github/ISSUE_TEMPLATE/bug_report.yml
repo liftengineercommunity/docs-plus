@@ -1,0 +1,101 @@
+name: 🐛 バグ報告
+description: 動作不良や予期しない挙動を報告する
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: checkboxes
+    id: prerequisites
+    attributes:
+      label: 事前確認
+      options:
+        - label: 既存の Issue を検索し、重複がないことを確認した
+          required: true
+        - label: 最新の `main` ブランチで再現することを確認した、または再現環境のバージョンを下に明記する
+          required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要
+      placeholder: 何が起きたか 1-2 文で
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      description: |
+        第三者が再現できる粒度で、番号付きで記述
+        MCP ツールの場合は、呼び出したツール名と引数も書いてください
+      placeholder: |
+        1. `docs+ mcp` を Claude Code に登録して起動
+        2. `search` を `{"query": "...", "scope": "include_drafts"}` で呼ぶ
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待される挙動
+      description: "根拠となる SPEC の節があれば添えてください（例: documents/SPEC.md 5.3）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 実際の挙動
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影響範囲
+      multiple: true
+      options:
+        - 索引・検索 (search / list / get)
+        - 書き込み (add / update / delete / similar)
+        - 検知・取り込み (fetch / 受け箱 / list_changes / sync)
+        - 状態データ (SQLite)
+        - 作法の検証 / audit
+        - CLI (init / mcp / watch / 検索コマンド)
+        - git / GitHub 連携
+        - CI / リリース
+        - 開発体験 (DX)
+        - ドキュメント
+        - その他
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境
+      description: |
+        分かる範囲で記入
+      value: |
+        - OS:
+        - docs+ バージョン / コミット SHA:
+        - git バージョン:
+        - gh バージョン (使っている場合):
+        - AI クライアントとバージョン (Claude Code 等):
+        - 知識リポジトリの文書数の目安:
+        - その他:
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログ
+      description: |
+        関連するログ (stderr)、MCP ツールの応答、スタックトレースなどがあれば
+        署名つき URL やトークンなどの秘密情報は伏せてください
+      render: shell
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 追加情報
+      description: その他、原因の心当たりや回避策、スクリーンショットなど
