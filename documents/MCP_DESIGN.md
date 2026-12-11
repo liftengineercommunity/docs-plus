@@ -140,6 +140,16 @@ AI は食い違いを見つけても自分で直しません。`report_conflict`
 
 - elicitation に対応しないクライアントでは `status: ask_in_chat` を返し、AI がチャットで聞いて `resolve_conflict` で記録します。
 - 判断の記録はローカル（SQLite）に置きます。**最終的な判断者はリーダー**で、PR のレビューがその場です。
+- `keep_both` だけはリポジトリの `.docs-plus/decisions.yml` に追記し、**同じ PR に含めます**。マージされれば全員に届き、別のメンバーが同じ組を聞かれなくなります。
+
+```yaml
+keep_both:
+  - pair: [spec/payment-errors.md, ops/oncall.md]
+    blobs: [3f2a…, 9c1e…]   # どちらかの内容が変わったら無効（また聞く）
+    note: 前提が違う（本番と検証環境）
+```
+
+- このファイルは文書ではないので、索引・`search`・受け箱の対象外です。
 
 ---
 
@@ -215,11 +225,11 @@ instructions の骨子（そのままサーバーの `instructions` に入れる
 | 論点 | 結論 | 理由 |
 |---|---|---|
 | 書く前の確認（2段階）を Phase 1 に入れるか | **入れる**。`similar` は候補の作り方として残す | 「AI が書き、AI が重複に気づく」は Phase 1 の見せ場。助言のままだと AI が読み飛ばす |
+| `keep_both` をメンバー間で共有するか | **共有する**。`.docs-plus/decisions.yml` を PR に含める | 共有しないと同じ組を人数分聞かれる。PR を通すので判断もレビューされる |
 
 ### 未決
 
 
-- [ ] `keep_both` の判断をメンバー間で共有するか（共有しないと、別の人が同じ組を何度も聞かれる）
 - [ ] `defer` のまま PR を出すことを許すか
 - [ ] `audit` を MCP ツールにも出すか（SPEC では CLI と CI のみ）
 - [ ] 点検（`review_next`）と `checked` を Phase 2 の健診の形にするか
