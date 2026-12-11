@@ -137,7 +137,7 @@ erDiagram
 | --- | --- |
 | `SPEC.md` §5.1〜5.3、§5.8 | Gitの文書識別、メモリ索引、タグと `related`、blobベースのAPIを文書モデルへ反映 |
 | `SPEC.md` §5.4〜5.5、§5.7、§7 | SQLite WAL、ブランチと先頭の受け箱、内容一致、ff-only、fetch失敗と `stage` を実行用DDL・処理手順に反映 |
-| `use-case-diagram.md` §3〜6と `use-case-system-flow-diagram.md` | 作成・レビュー・公開・各クローンでの取り込みを分け、監査と既読操作には文書の永続化を追加しない |
+| `USE-CASE-DIAGRAM.md` §3〜6と `USE-CASE-SYSTEM-FLOW-DIAGRAM.md` | 作成・レビュー・公開・各クローンでの取り込みを分け、監査と既読操作には文書の永続化を追加しない |
 | `SPEC_DIFF.md` A-2〜A-7 | 画面の通知履歴、起動時fetch、タイムラインは採用前の項目。通知を採用する場合は受け箱とは別に発生イベントと既読を保存し、タイムライン時刻はGitから取得する |
 | `SEARCH_ANALYTICS.md` §2〜5 | 採用時のローカル表を `search_open(day, actor, query, path)`、`open(day, actor, path)`、`zero(day, actor, query)` の3関係とする。それぞれ列の組全体が主キーで、重複計上を防ぐ。検索経由の閲覧は最初の2表に同一トランザクションで記録する。順位・人日数は集計し、Phase 1のDDLには含めない |
 
