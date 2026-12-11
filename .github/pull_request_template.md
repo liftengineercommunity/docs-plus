@@ -39,9 +39,8 @@ closes #
 
 ## チェックリスト
 
-- [ ] `cargo fmt --check` / `cargo clippy` / `cargo test` が通ることを確認した
+- [ ] `make ci` が通ることを確認した
 - [ ] stdout に MCP の通信以外を出力していない（ログは stderr）
 - [ ] 関連するドキュメントを更新した（必要な場合）
-- [ ] Breaking Change がある場合は明記した
-<!-- 「ある場合は明記した」なので、Breaking Changeがなければ満たしている扱い。有無に関わらず常にチェックすること -->
+- [ ] Breaking Change の有無を確認し、ある場合は明記した
 <!-- MCP ツールの引数・応答、CLI のサブコマンド・オプション、SQLite の状態データのスキーマを変えた場合は Breaking Change として扱う -->

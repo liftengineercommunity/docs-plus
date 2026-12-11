@@ -37,9 +37,7 @@ body:
     id: alternatives
     attributes:
       label: 検討した代替案
-      description: なぜこの提案が他の案より優れているか
-    validations:
-      required: true
+      description: なぜこの提案が他の案より優れているか（あれば）
 
   - type: dropdown
     id: spec

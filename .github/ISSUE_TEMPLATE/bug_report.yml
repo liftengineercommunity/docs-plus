@@ -84,16 +84,13 @@ body:
         - AI クライアントとバージョン (Claude Code 等):
         - 知識リポジトリの文書数の目安:
         - その他:
-    validations:
-      required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: ログ / スクリーンショット
+      label: ログ
       description: |
         関連するログ (stderr)、MCP ツールの応答、スタックトレースなどがあれば
-        長文ログは ``` でコードブロック化、または gist リンクを推奨
         署名つき URL やトークンなどの秘密情報は伏せてください
       render: shell
 
@@ -101,4 +98,4 @@ body:
     id: extra
     attributes:
       label: 追加情報
-      description: その他、原因の心当たりや回避策など
+      description: その他、原因の心当たりや回避策、スクリーンショットなど
