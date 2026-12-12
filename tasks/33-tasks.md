@@ -6,7 +6,7 @@
 
 | ID | 内容 | 触るファイル | 依存 | 並列 | 状態 |
 |---|---|---|---|---|---|
-| T-33-1 | status の analytics の節（AnalyticsStatus・analytics_status） | `src/analytics/status.rs` | #31 | 不可 | 未着手 |
+| T-33-1 | status の analytics の節（AnalyticsStatus・analytics_status） | `src/analytics/status.rs` | #31 | 不可 | 完了 |
 | T-33-2 | MCP の status と docs+ status に出す | `src/app.rs`, `src/mcp.rs`, `src/main.rs` | T-33-1 | 不可 | 未着手 |
 
 完了条件は DESIGN-analytics.md §4 の #33 の項。どのタスクも fmt・clippy・test を通す。
