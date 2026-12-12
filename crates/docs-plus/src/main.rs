@@ -159,7 +159,7 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
         None => "未 push 件数は数えられません".to_string(),
     };
     let last = a.last_push_at.as_deref().unwrap_or("なし");
-    match a.last_push_status {
+    let mut lines = match a.last_push_status {
         "ok" => vec![format!(
             "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
         )],
@@ -174,7 +174,23 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
             ),
         ],
         _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
-    }
+    };
+    lines.extend(a.warnings.iter().map(|w| format!("  警告: {w}")));
+    lines
+}
+
+/// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
+fn warning_lines(warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| {
+            let one: String = w
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            format!("docs+: 警告: {one}")
+        })
+        .collect()
 }
 
 fn render_excerpt(segs: &[Segment]) -> String {
@@ -226,6 +242,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
             };
             let (r, as_of) = dp.search(&p)?;
+            // 全員分の記録で読めなかった人の警告。stdout・終了コードは変えず、stderr に 1 行ずつ出す。
+            for line in warning_lines(&dp.analytics_warnings()) {
+                eprintln!("{line}");
+            }
             if as_json {
                 json(&r, &as_of)?;
             } else {
@@ -547,6 +567,35 @@ mod tests {
         assert!(text.contains("1 時間ごと"), "{text}");
         assert!(text.contains("未 push 2 件"), "{text}");
         assert!(text.contains("2026-12-11T13:00:00Z"), "{text}");
+    }
+
+    #[test]
+    fn analytics_lines_show_warnings_one_line_each() {
+        let mut a = status("ok");
+        a.warnings = vec![
+            "bob.json を読めないため、bob の記録は使いません".into(),
+            "carol.json を読めません".into(),
+        ];
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].contains("bob.json"), "{lines:?}");
+        assert!(lines[2].contains("carol.json"), "{lines:?}");
+        // 警告が無ければ増えない
+        assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        // opt-out では警告の行を出さない
+        let mut off = status("ok");
+        off.enabled = false;
+        off.warnings = vec!["x".into()];
+        assert_eq!(analytics_lines(&off).len(), 1);
+    }
+
+    #[test]
+    fn warning_lines_are_single_lines_for_stderr() {
+        let lines = warning_lines(&["bob.json を読めません\n（{ broken\r\n）".to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("docs+: 警告: bob.json"), "{lines:?}");
+        assert!(!lines[0].contains('\n') && !lines[0].contains('\r'));
+        assert!(warning_lines(&[]).is_empty());
     }
 
     #[test]

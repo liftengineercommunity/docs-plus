@@ -56,6 +56,13 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
     }
 }
 
+/// 改行などの制御文字を空白にして 1 行にする（警告は人やファイル名・エラー文を含むため）。
+pub(crate) fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 impl DocsPlus {
     /// push の状況。Err にしない（読めないものは既定値・null に落とす）。
     pub fn analytics_status(&self) -> AnalyticsStatus {
@@ -71,6 +78,13 @@ impl DocsPlus {
         let mut st = from_push_state(self.cfg.analytics, &state);
         if self.cfg.analytics {
             st.unpushed = self.count_unpushed(now_ms);
+            // 全員分を読み直して、読めなかった人の警告を得る（キャッシュが当たれば git は 2 回程度）。
+            let _ = self.ranking_signals(now_ms);
+            st.warnings = self
+                .analytics_warnings()
+                .iter()
+                .map(|w| one_line(w))
+                .collect();
         }
         st
     }
@@ -388,6 +402,64 @@ mod tests {
         assert_eq!(s.last_push_status, "ok");
         assert_eq!(s.last_push_error, None);
         assert!(s.last_push_at.is_some());
+    }
+
+    fn alice_json() -> String {
+        let mut l = UserLog::new("alice");
+        l.add(
+            &crate::analytics::day::day_key(day_index(NOW)),
+            Actor::Human,
+            &Event::Open {
+                path: "ops/release.md".into(),
+            },
+        );
+        l.to_json()
+    }
+
+    #[test]
+    fn 壊れた_bob_は_warnings_に出て_alice_は使える() {
+        let repo = repo();
+        repo.commit_files(
+            &[
+                (".docs-plus/analytics/alice.json", &alice_json()),
+                (".docs-plus/analytics/bob.json", "{ broken"),
+            ],
+            "team",
+        );
+        let dp = open(&repo);
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("bob.json"), "{:?}", s.warnings);
+        assert!(s.warnings.iter().all(|w| !w.contains('\n')));
+        // 検索は壊れた記録があっても結果を返す
+        let r = dp
+            .search(&crate::search::SearchParams {
+                query: "本文".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        assert!(!r.hits.is_empty());
+        // 警告は status の JSON にも出る
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v["warnings"][0].as_str().unwrap().contains("bob.json"));
+    }
+
+    #[test]
+    fn 警告が無ければ_warnings_は空_opt_out_でも空() {
+        let repo = repo();
+        repo.commit_files(&[(".docs-plus/analytics/alice.json", &alice_json())], "a");
+        let mut dp = open(&repo);
+        assert!(dp.analytics_status_at(NOW).warnings.is_empty());
+        repo.commit_files(&[(".docs-plus/analytics/bob.json", "{ broken")], "b");
+        dp.cfg.analytics = false;
+        assert!(dp.analytics_status_at(NOW).warnings.is_empty());
+    }
+
+    #[test]
+    fn 警告は_1_行にそろえる() {
+        assert_eq!(one_line("a\nb\r\nc\td"), "a b  c d");
+        assert_eq!(one_line("bob.json を読めません"), "bob.json を読めません");
     }
 
     #[test]
