@@ -333,6 +333,15 @@ pub fn keep_both_partners(
     Ok(out)
 }
 
+/// ローカルで「両方残す」と判断した、`path` を含む食い違い。
+pub fn local_keep_both(conn: &Connection, path: &str) -> Result<Vec<Conflict>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM conflict WHERE decision = 'keep_both' AND (path_new = ?1 OR path_old = ?1) ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([path], from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
