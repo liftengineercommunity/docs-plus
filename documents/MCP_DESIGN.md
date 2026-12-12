@@ -20,7 +20,7 @@ flowchart LR
     MCP["docs+ mcp<br/>（stdio）"]
     IDX[("索引<br/>メモリ")]
     DB[("状態<br/>SQLite")]
-    WT["worktree<br/>（書き込み用）"]
+    PLUMB["配管コマンド<br/>（書き込み用）"]
   end
 
   GH[("GitHub<br/>公開ブランチ＝正本")]
@@ -30,14 +30,14 @@ flowchart LR
   MCP -.->|"選択肢（elicitation）"| USER
   MCP --- IDX
   MCP --- DB
-  MCP --> WT -->|"push"| GH
+  MCP --> PLUMB -->|"push"| GH
   GH -->|"fetch"| MCP
   LEADER -->|"PR レビュー・マージ"| GH
 ```
 
 | 原則 | 一言で |
 |---|---|
-| 読みはローカル、書きは origin | `get` や `search` などで読む対象は、ローカルの公開ブランチ。書く前に origin を fetch して、`base` の比較と他のメンバーの未マージのブランチの取り込みをする |
+| 基準はローカルの公開ブランチ | 読む対象も、書き込みの親と `base` の比較先も、ローカルの公開ブランチ。fetch は origin の先行を伝えることと、他のメンバーの未マージのブランチを候補に入れることに使う |
 | 概要 → 本文 | まず概要だけ返し、本文は `get` で必要な分だけ |
 | AI に確認を飛ばさせない | 書く前の確認は**2段階の呼び出しで強制**する（docs- 由来） |
 | AI が決めない | 食い違いの判断は人間。選択肢をクライアントの画面に出す（docs- 由来） |
@@ -49,11 +49,10 @@ flowchart LR
 
 | 分類 | ツール | 主な引数 | hint | 由来 |
 |---|---|---|---|---|
-| 読む | `search` | `query` `tags` `folder` `scope` `limit` `offset` `rank` | readOnly | docs+ ＋ docs- |
-| 読む | `list` | `tags` `folder` `limit` `offset` | readOnly | docs+ |
+| 読む | `search` | `query` `tags` `folder` `include_archived` `limit` `offset` `rank` | readOnly | docs+ ＋ docs- |
+| 読む | `list` | `tags` `folder` `include_archived` `limit` `offset` `sort` | readOnly | docs+ |
 | 読む | `get` | `paths[]` `ref` `section` `if_not_changed_since` `force` | readOnly | docs+ |
 | 読む | `status` | — | readOnly | docs+ ＋ docs- |
-| 読む | `list_changes` | `state` | readOnly | docs+ |
 | 読む | `audit` | — | readOnly | docs-（CLI の `docs+ audit` と同じ検査） |
 | 書く | `add` | 概要層・`body` `group` `reason` `check_token` `review` | non-destructive | docs+ ＋ docs- |
 | 書く | `update` | `path` `base` ＋ add と同じ | non-destructive | docs+ ＋ docs- |
@@ -68,9 +67,9 @@ hint の付け方（どの行もこの基準だけで決める）:
 
 | hint | 基準 | 付けるもの |
 |---|---|---|
-| `readOnly` | 文書・ブランチ・人が見る状態（受け箱・食い違い・点検）を何も変えない。検索の記録（[SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)）のような内部の記録だけは書いてもよい | `search` `list` `get` `status` `list_changes` `audit` `list_conflicts` |
-| `destructive` | 作業ツリー（手元の公開ブランチ）を動かす（`sync`）、または文書を丸ごと検索から消す（`delete`） | `delete` `sync` |
-| `non-destructive` | 上のどちらでもない。新しいブランチに積む、状態（SQLite）に記録する、人に選択肢を出す | 残り全部 |
+| `readOnly` | 文書・ブランチ・人が見る状態（食い違い・点検）を何も変えない。検索の記録（[SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)）のような内部の記録だけは書いてもよい | `search` `list` `get` `status` `audit` `list_conflicts` |
+| `destructive` | ローカルの公開ブランチを動かす（`sync`）、または文書を丸ごと検索から消す（`delete`） | `delete` `sync` |
+| `non-destructive` | 上のどちらでもない。新しいブランチに積む、ローカルの状態（食い違いのファイルなど）に記録する、人に選択肢を出す | 残り全部 |
 
 - `non-destructive` は `readOnlyHint: false` と `destructiveHint: false` を**両方明示**する。MCP では `destructiveHint` を省くと `true` 扱いになるため、省くと「破壊的」に見えてしまう。
 - `review_next` は「点検中」を記録するので readOnly にしない。
@@ -94,7 +93,7 @@ hint の付け方（どの行もこの基準だけで決める）:
 
 | 項目 | 役割 |
 |---|---|
-| `as_of` | どの時点の情報か。`fetch_status` は `ok` か `failed` の2値だけ。失敗の理由は `fetch_error`（成功時は `null`）に入れる |
+| `as_of` | どの時点の情報か。`fetch_status` は `ok` / `failed` / `not_yet`（一度も fetch していない。このとき `fetched_at` は `null`）。失敗の理由は `fetch_error`（成功時は `null`）に入れる |
 | `next_step` | 次に何をすべきかを文で示す。AI の迷いと往復を減らす（docs- 由来） |
 | 書き込み系の `state` | `{committed, pushed, pr_url, stage}`。再実行しても安全。`stage` は6章の状態と同じ値（`local_only` / `pushed` / `merged_on_origin` / `synced`） |
 | エラー | `isError: true` ＋ `code` ＋ 直し方。1回の往復で直せる形にする |
@@ -107,7 +106,7 @@ hint の付け方（どの行もこの基準だけで決める）:
 
 SPEC の `similar` は「返すだけ」の助言でした。docs- では**候補を読んで判定しないと書けない**形にしたところ、重複と食い違いが目に見えて減りました。チーム版ではこれを **Phase 1 から標準**にし、候補に**他のメンバーの未マージのブランチ**も含めます。SPEC 5.6 の `similar` は、この候補の作り方としてそのまま使います（新しい索引は作らない）。
 
-未マージのブランチは、書く前の fetch でリモートの全ブランチ（`refs/remotes/origin/*`）を取り込み、公開ブランチとの差分から候補を作ります。読むツールは fetch しないので、「fetch は書くときだけ」は変わりません。
+未マージのブランチは、書く前の fetch でリモートの全ブランチ（`refs/remotes/origin/*`）を取り込み、ローカルの公開ブランチとの差分から候補を作ります。読むツールも、最後の fetch から5分たっていれば lazy fetch します（SPEC 5.4）。書く前は必ず fetch します。fetch に失敗しても、`base` の比較はローカルで済むので書き込みは止めません。
 
 ```mermaid
 sequenceDiagram
@@ -118,7 +117,7 @@ sequenceDiagram
   participant G as GitHub
 
   AI->>M: add / update（check_token なし）
-  M->>G: fetch（書く前は必ず。公開ブランチ＋他メンバーの未マージのブランチ）
+  M->>G: fetch（書く前は必ず。他メンバーの未マージのブランチを候補に入れる）
   M-->>AI: needs_review：候補＋check_token
   Note over M,AI: 候補 = 似ている文書・related・逆引き・<br/>他人の未マージのブランチ
   AI->>M: get（候補をまとめて）
@@ -128,14 +127,14 @@ sequenceDiagram
     U-->>M: 判断
   end
   AI->>M: 同じ引数＋check_token＋review
-  M->>M: 作法・秘密情報の検証、base の比較
+  M->>M: 作法・秘密情報の検証、base の比較（ローカルの公開ブランチ）
   M->>G: 自分のブランチに commit → push
   M-->>AI: state：stage = pushed、pr_url
   AI-->>U: 「レビュー待ちです。まだ正本ではありません」
 ```
 
 - 候補が無ければ1回目で書き込みます。
-- `check_token` は同じ引数に対して1時間有効。`review` は候補ごとに `ok` か `conflict`（`conflict_id` つき）。
+- `check_token` は保存しません。「引数＋候補＋その時点のローカルの公開ブランチの先頭」のハッシュにし、受け取ったときに作り直して照合します。期限は無く、公開ブランチが進んだら無効になります。目的は候補を読まずに書くのを止めることで、偽造を防ぐことではないので、署名の鍵は要りません。`review` は候補ごとに `ok` か `conflict`（`conflict_id` つき）。
 - `review` の結果と判断の記録は**コミットメッセージ（＝ PR の説明）に固定フォーマットで入れる**。`defer`（保留）も必ず入れる。この部分は AI ではなくサーバーが書くので、書き漏れが起きません。リーダーは「AI が何と比べて、どう判断したか」と「まだ決まっていない組」を PR で読めます。
 
 ```text
@@ -163,7 +162,7 @@ AI は食い違いを見つけても自分で直しません。`report_conflict`
   - 最初の呼び出しで返した `check_token` は、同じ `group` の後続の `update` / `delete` にも使えます。後続の呼び出しは `needs_review` を返さず、判断済みの組をもう一度 `report_conflict` にかけません（同じことを2回聞かない）。
   - `delete` も同じ扱いです。
   - `base` の比較はファイルごとに行います（group でまとめても省きません）。
-- 判断の記録はローカル（SQLite）に置きます。`defer` を含め、PR の説明にも固定フォーマットで残ります（4章）。**最終的な判断者はリーダー**で、PR のレビューがその場です。
+- 判断待ちの食い違いは、`.git/docs-plus/conflicts/<id>.yml` にローカルのファイルとして置きます（コミットしない。SQLite にはテーブルを足さない）。判断が書き込みのコミットメッセージに残った時点で消します（`drop_new` は書き込まないので、判断した時点で消す）。`defer` を含め、判断は PR の説明に固定フォーマットで残ります（4章）。**最終的な判断者はリーダー**で、PR のレビューがその場です。
 - `keep_both` だけはリポジトリの `.docs-plus/decisions/` に**判断ごとに1ファイル**で置き、**同じ PR に含めます**。マージされれば全員に届き、別のメンバーが同じ組を聞かれなくなります。
   - ファイル名は `<ペアのハッシュ>.yml`。ハッシュは2つのパスを並べ替えてつないだものから作るので、どちらの向きで聞いても同じ名前になります。
   - 1つのファイルにまとめて追記すると、同時に出ている PR 同士が同じ行を書き換えて衝突します。ファイルを分ければ、衝突するのは「同じ組を2つの PR が同時に判断したとき」だけで、それは本当に話し合うべき衝突です。
@@ -177,7 +176,7 @@ blobs: [9c1e…, 3f2a…]   # どちらかの内容が変わったら無効（�
 note: 前提が違う（本番と検証環境）
 ```
 
-- このフォルダは文書ではないので、索引・`search`・受け箱の対象外です。
+- このフォルダは文書フォルダの外なので、索引・`search` の対象外です。
 
 ---
 
@@ -189,12 +188,13 @@ stateDiagram-v2
   [*] --> local_only: commit
   local_only --> pushed: push
   pushed --> merged_on_origin: リーダーがマージ
-  merged_on_origin --> synced: sync（承認後・ff-only）
+  merged_on_origin --> synced: sync（承認後・ローカルの公開ブランチを ff-only）
   synced --> [*]
 ```
 
 - AI は段階を必ず伝え、「書いた」と「正本になった」を混同させません。
-- `sync` は利用者の承認が要る操作です。未コミット変更や分岐があれば拒否し、自動で reset / stash はせず手順を返します。
+- `stage` は SQLite に持たず、git から毎回出します（判定は SPEC 5.4）。
+- `sync` は利用者の承認が要る操作です。ローカルの公開ブランチを進めるだけで、作業ブランチには取り込みません。分岐や（公開ブランチをチェックアウトしているときの）未コミット変更があれば拒否し、自動で reset / stash はせず手順を返します。
 
 ---
 
@@ -204,9 +204,9 @@ docs- では「最初に `status` を見て、溜まっているものを人間�
 
 | 項目 | AI の動き |
 |---|---|
-| `as_of`・`published_clean` | 古い・汚れているなら、回答に添える |
+| `as_of` | 古い・fetch に失敗しているなら、回答に添える |
 | `open_conflicts` | **今の作業より先に**メンバーに判断を聞き直す |
-| `inbox.new`（未取り込み） | 作業の後に「N 件の変更があります。取り込みますか？」 |
+| `origin_ahead`（origin の先行） | 作業の後に「origin が N コミット先にあります（うち文書の変更 M 件）。取り込みますか？」。記録はしない |
 | `my_branches`（stage 別件数） | マージ済み・未 push があれば伝える |
 | `review_pending`（Phase 2） | 作業の後に「点検が N 件あります。今やりますか？」 |
 | `knowledge_gaps` | 何度も 0 件だった語。関係する知見を得たら書くことを提案 |
@@ -243,7 +243,7 @@ instructions の骨子（そのままサーバーの `instructions` に入れる
 | 点検（`review_next` / `review_done`） | ⏳ Phase 2 | SPEC の定期健診の入口にする。対象は「変わった文書＋ related ＋逆引き」と「古いのに読まれている文書」 |
 | `checked`（まだ正しいと確認した日） | ⏳ Phase 2 | 古さは「最終コミット日時と `checked` の新しい方」で判定する。付けるのは update と同じく PR 経由 |
 | `project`（frontmatter） | ❌ | チームは1リポジトリ。フォルダで分ける |
-| 手元のファイルを直接書き換える | ❌ | チームは worktree → ブランチ → PR |
+| 手元のファイルを直接書き換える | ❌ | チームは配管コマンド → 自分のブランチ → PR（作業ツリーに触らない） |
 | 古さを mtime で判定 | ❌ | git の最終コミット日時から導出する |
 
 ---
