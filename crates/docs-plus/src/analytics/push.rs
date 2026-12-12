@@ -83,7 +83,84 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
     Ok(())
 }
 
-/// 結果を PushState に反映する（Pushed か Failed のときだけ呼ぶ）。
+/// last_error に保存する最大の文字数。
+const ERROR_MAX_CHARS: usize = 300;
+
+/// 失敗の理由を、保存・表示できる形に整える。
+/// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除き、改行を「 / 」で 1 行にし、
+/// 300 文字に切る。何度かけても同じ結果になる。
+pub fn sanitize_push_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        // 認証部分は、次の `@` までで、途中に区切り（/ ? # 空白）が無いものだけ
+        let end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => rest = &tail[at + 1..],
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let one = lines.join(" / ");
+    if one.chars().count() > ERROR_MAX_CHARS {
+        let cut: String = one.chars().take(ERROR_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        one
+    }
+}
+
+/// push の失敗の理由（last_error）を、固定の分類名にする。MCP の next_step にはこれだけを書く
+/// （git の生の出力を、AI への指示の中に入れないため）。
+pub fn classify_push_error(error: &str) -> &'static str {
+    let e = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if has(&["利用者名"]) {
+        "利用者名が既定値のままです"
+    } else if has(&["大文字小文字"]) {
+        "main のファイル名と大文字小文字が衝突しています"
+    } else if has(&[
+        "権限",
+        "許可",
+        "permission",
+        "denied",
+        "protected",
+        "forbidden",
+        "403",
+        "gh006",
+        "not allowed",
+        "authentication",
+        "rejected",
+    ]) {
+        "権限またはブランチ保護で拒否されています"
+    } else if has(&[
+        "timed out",
+        "timeout",
+        "resolve host",
+        "could not resolve",
+        "unable to access",
+        "connection",
+        "network",
+        "タイムアウト",
+        "ネットワーク",
+    ]) {
+        "ネットワークまたはタイムアウトの問題です"
+    } else {
+        "原因は status の last_push_error を見てください"
+    }
+}
+
+/// 結果を PushState に反映する（Pushed・NothingToPush・Failed のときだけ呼ぶ）。
+/// NothingToPush は「main に全部ある」ので、成功と同じ扱い（last_commit は変えない）。
 #[allow(dead_code)] // T-31-5 で fetch_origin から使う
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
@@ -95,9 +172,14 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
             s.last_error = None;
             s.last_commit = Some(commit.clone());
         }
+        PushOutcome::NothingToPush => {
+            s.last_success_at_ms = Some(now_ms);
+            s.last_outcome = Some("ok".into());
+            s.last_error = None;
+        }
         PushOutcome::Failed(msg) => {
             s.last_outcome = Some("failed".into());
-            s.last_error = Some(msg.clone());
+            s.last_error = Some(sanitize_push_error(msg));
         }
         _ => return None,
     }
@@ -137,7 +219,7 @@ impl DocsPlus {
     }
 
     /// ローカルの記録を main の `.docs-plus/analytics/<利用者>.json` に push する。
-    /// 呼び出し元がロックを持っていること。Pushed か Failed のときだけ PushState を保存する。
+    /// 呼び出し元がロックを持っていること。Pushed・NothingToPush・Failed のときだけ PushState を保存する。
     pub(crate) fn push_analytics(&self, lock: &WriteLock, now_ms: i64) -> PushOutcome {
         let outcome = match self.push_analytics_inner(lock, now_ms) {
             Ok(o) => o,
@@ -350,6 +432,64 @@ mod tests {
         let dir = d.path().join("a").join("b");
         save_push_state(&dir, &sample()).unwrap();
         assert_eq!(load_push_state(&dir), sample());
+    }
+
+    #[test]
+    fn 失敗の理由から_url_の認証部分を取り除く() {
+        let e = sanitize_push_error(
+            "fatal: unable to access 'https://user:ghp_SECRET@github.com/o/r.git/': denied",
+        );
+        assert!(!e.contains("ghp_SECRET") && !e.contains("user:"), "{e}");
+        assert!(e.contains("https://github.com/o/r.git/"), "{e}");
+        // トークンだけのとき、複数あるとき
+        let e = sanitize_push_error("a https://TOKEN@h.com/x b http://u:p@h2.com/y");
+        assert_eq!(e, "a https://h.com/x b http://h2.com/y");
+        // 認証の無い URL・@ がパスにあるものは変えない
+        let e = sanitize_push_error("https://h.com/a@b");
+        assert_eq!(e, "https://h.com/a@b");
+    }
+
+    #[test]
+    fn 失敗の理由を_1_行にして_300_文字に切る() {
+        assert_eq!(
+            sanitize_push_error("remote: a\r\nremote: b\n\n  c  \n"),
+            "remote: a / remote: b / c"
+        );
+        let long = "あ".repeat(1000);
+        let e = sanitize_push_error(&long);
+        assert_eq!(e.chars().count(), ERROR_MAX_CHARS + 1);
+        assert!(e.ends_with('…'));
+        // 何度かけても同じ
+        assert_eq!(sanitize_push_error(&e), e);
+    }
+
+    #[test]
+    fn failed_の理由は整えてから保存する() {
+        let s = apply_outcome(
+            &PushState::default(),
+            &PushOutcome::Failed("x https://u:TOKEN@h.com/r\nremote: ng".into()),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("x https://h.com/r / remote: ng")
+        );
+    }
+
+    #[test]
+    fn 失敗の分類() {
+        let c = classify_push_error;
+        assert!(c("remote: error: GH006: Protected branch update failed").contains("権限"));
+        assert!(c("push は許可されていません").contains("権限"));
+        assert!(c("Permission denied (publickey)").contains("権限"));
+        assert!(c("利用者名（\"unknown\"）が既定値のため").contains("利用者名"));
+        assert!(c("main に大文字小文字だけ違う記録ファイル").contains("大文字小文字"));
+        assert!(c("Connection timed out").contains("ネットワーク"));
+        assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
+        assert!(c("なぞのエラー").contains("last_push_error"));
+        // 分類名に元の文言は入らない
+        assert!(!c("secret-token-xyz").contains("secret"));
     }
 
     #[test]
@@ -692,13 +832,18 @@ mod push_tests {
     }
 
     #[test]
-    fn pushed_と_failed_のときだけ状態を保存する() {
+    fn pushed_と_nothingtopush_と_failed_で状態を保存する() {
         let repo = repo();
         let dp = open(&repo);
         let dir = dp.cfg.state_dir().unwrap();
         let l = lock(&dp);
         assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
-        assert_eq!(load_push_state(&dir), PushState::default());
+        // NothingToPush は成功と同じ扱い（last_commit は無いまま）
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, Some(NOW));
+        assert_eq!(s.last_commit, None);
         drop(l);
         record(&dp, vec![open_event("ops/release.md")], NOW);
         let l = lock(&dp);
@@ -745,13 +890,22 @@ mod after_fetch_tests {
             dp.analytics_after_fetch(&l, true, NOW + HOUR),
             PushOutcome::Pushed { .. }
         ));
-        // 61 分後に新しい記録が無ければ NothingToPush で状態は変わらない
+        // 61 分後に新しい記録が無ければ NothingToPush。成功と同じ扱いで、試みの時刻が進む
         let before = load_push_state(&dir);
+        let t = NOW + 2 * HOUR + 60_000;
         assert_eq!(
-            dp.analytics_after_fetch(&l, true, NOW + 2 * HOUR + 60_000),
+            dp.analytics_after_fetch(&l, true, t),
             PushOutcome::NothingToPush
         );
-        assert_eq!(load_push_state(&dir), before);
+        let after = load_push_state(&dir);
+        assert_eq!(after.last_attempt_at_ms, Some(t));
+        assert_eq!(after.last_success_at_ms, Some(t));
+        assert_eq!(after.last_commit, before.last_commit);
+        // 1 時間の判定は、この NothingToPush の試みから数える
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, t + HOUR - 1),
+            PushOutcome::NotDue
+        );
     }
 
     #[test]

@@ -147,7 +147,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）を返す。最初に呼ぶ。",
+            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed）を返す。最初に呼ぶ。",
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -369,6 +369,15 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 steps.push(format!(
                     "origin の公開ブランチがローカルより {} コミット先にあります（うち文書の変更 {} 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください",
                     a.commits, a.doc_commits
+                ));
+            }
+            if s.analytics.enabled && s.analytics.last_push_status == "failed" {
+                // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
+                steps.push(format!(
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。fetch のたびに 1 時間ごとに送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
+                    crate::analytics::push::classify_push_error(
+                        s.analytics.last_push_error.as_deref().unwrap_or("")
+                    )
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -703,6 +712,73 @@ mod tests {
             v["requestedSchema"]["properties"]["decision"]["oneOf"][0]["const"],
             "align_old"
         );
+    }
+
+    fn analytics_repo() -> (TestRepo, DocsPlus) {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[("documents/a.md", "---\ntitle: 当番\n---\n夜間\n")],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        let out = dp.record_events(
+            crate::analytics::Actor::Human,
+            vec![crate::analytics::Event::Open {
+                path: "a.md".into(),
+            }],
+            1_796_990_400_000,
+        );
+        assert!(
+            matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+        (repo, dp)
+    }
+
+    fn push_now(dp: &DocsPlus) {
+        let lock = crate::write::WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
+        dp.push_analytics(&lock, 1_796_990_400_000);
+    }
+
+    #[test]
+    fn status_shows_analytics_ok_after_push() {
+        let (_repo, dp) = analytics_repo();
+        push_now(&dp);
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["enabled"], true);
+        assert_eq!(a["last_push_status"], "ok");
+        assert_eq!(a["last_push_at"], "2026-12-11T12:00:00Z");
+        assert_eq!(a["unpushed"], 0);
+        let next = v["next_step"].as_str().unwrap_or("");
+        assert!(!next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_shows_analytics_failure_with_next_step() {
+        let (repo, dp) = analytics_repo();
+        repo.reject_pushes("権限がありません");
+        push_now(&dp);
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["last_push_status"], "failed");
+        assert!(
+            a["last_push_error"]
+                .as_str()
+                .is_some_and(|m| m.contains("権限がありません")),
+            "{a}"
+        );
+        assert!(a["unpushed"].as_u64().is_some_and(|n| n >= 1), "{a}");
+        let next = v["next_step"].as_str().unwrap();
+        // next_step には固定の分類だけ。git の生の文言は入れない
+        assert!(next.contains("権限またはブランチ保護"), "{next}");
+        assert!(!next.contains("権限がありません"), "{next}");
+        assert!(next.contains("ローカルに残っており"), "{next}");
+        assert!(next.contains("1 時間ごと"), "{next}");
     }
 
     #[test]

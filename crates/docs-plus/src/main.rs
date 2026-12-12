@@ -149,6 +149,34 @@ fn star_label(signals: Option<&docs_plus::analytics::signals::HitSignals>) -> St
     }
 }
 
+/// `docs+ status` の「検索の記録」の行。失敗のときは理由と、記録がローカルに残っていることを出す。
+fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<String> {
+    if !a.enabled {
+        return vec!["検索の記録: 取っていません（[user] analytics = false）".to_string()];
+    }
+    let unpushed = match a.unpushed {
+        Some(n) => format!("未 push {n} 件"),
+        None => "未 push 件数は数えられません".to_string(),
+    };
+    let last = a.last_push_at.as_deref().unwrap_or("なし");
+    match a.last_push_status {
+        "ok" => vec![format!(
+            "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
+        )],
+        "failed" => vec![
+            format!(
+                "検索の記録: push に失敗しています（{}）",
+                a.last_push_error.as_deref().unwrap_or("理由は不明")
+            ),
+            format!(
+                "  記録はローカルに残っています。fetch のたびに 1 時間ごとに送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
+                a.last_attempt_at.as_deref().unwrap_or("不明")
+            ),
+        ],
+        _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
+    }
+}
+
 fn render_excerpt(segs: &[Segment]) -> String {
     use std::io::IsTerminal;
     let bold = std::io::stdout().is_terminal();
@@ -368,6 +396,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
+                for line in analytics_lines(&s.analytics) {
+                    println!("{line}");
+                }
             }
         }
         Command::Audit {
@@ -452,11 +483,24 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use docs_plus::analytics::signals::HitSignals;
+    use docs_plus::analytics::status::AnalyticsStatus;
 
     fn sig(reads_30d: f64) -> HitSignals {
         HitSignals {
             query_opens: 0.0,
             reads_30d,
+        }
+    }
+
+    fn status(last_push_status: &'static str) -> AnalyticsStatus {
+        AnalyticsStatus {
+            enabled: true,
+            last_push_at: None,
+            last_push_status,
+            last_push_error: None,
+            last_attempt_at: None,
+            unpushed: Some(0),
+            warnings: Vec::new(),
         }
     }
 
@@ -467,5 +511,52 @@ mod tests {
         assert_eq!(star_label(Some(&sig(12.5))), "  ★ 12.5 人日");
         assert_eq!(star_label(Some(&sig(0.0))), "");
         assert_eq!(star_label(None), "");
+    }
+
+    #[test]
+    fn analytics_lines_not_yet() {
+        let mut a = status("not_yet");
+        a.unpushed = Some(3);
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: まだ push していません（未 push 3 件）"]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_ok_has_time() {
+        let mut a = status("ok");
+        a.last_push_at = Some("2026-12-11T12:00:00Z".into());
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("push 成功"), "{lines:?}");
+        assert!(lines[0].contains("2026-12-11T12:00:00Z"), "{lines:?}");
+        assert!(lines[0].contains("未 push 0 件"), "{lines:?}");
+    }
+
+    #[test]
+    fn analytics_lines_failed_has_reason_and_local_note() {
+        let mut a = status("failed");
+        a.last_push_error = Some("権限がありません".into());
+        a.last_attempt_at = Some("2026-12-11T13:00:00Z".into());
+        a.unpushed = Some(2);
+        let text = analytics_lines(&a).join("\n");
+        assert!(text.contains("失敗"), "{text}");
+        assert!(text.contains("権限がありません"), "{text}");
+        assert!(text.contains("ローカルに残っています"), "{text}");
+        assert!(text.contains("1 時間ごと"), "{text}");
+        assert!(text.contains("未 push 2 件"), "{text}");
+        assert!(text.contains("2026-12-11T13:00:00Z"), "{text}");
+    }
+
+    #[test]
+    fn analytics_lines_disabled_and_uncountable() {
+        let mut a = status("not_yet");
+        a.enabled = false;
+        assert_eq!(analytics_lines(&a).len(), 1);
+        assert!(analytics_lines(&a)[0].contains("取っていません"));
+        let mut b = status("ok");
+        b.unpushed = None;
+        assert!(analytics_lines(&b)[0].contains("数えられません"));
     }
 }

@@ -90,6 +90,8 @@ pub struct Status {
     /// origin の公開ブランチがローカルより何コミット先にあるか（直近の fetch の時点。どちらかが無ければ null）。
     /// 先にあれば、利用者に伝えて、了承を得てから sync で進める（OPEN_DECISIONS #13・#21）
     pub origin_ahead: Option<crate::sync::OriginAhead>,
+    /// 検索の行動の記録の push の状況（最後に push した時刻・成否と理由・未 push の件数）。
+    pub analytics: crate::analytics::status::AnalyticsStatus,
 }
 
 pub struct DocsPlus {
@@ -229,6 +231,7 @@ impl DocsPlus {
             open_conflicts,
             my_branches: self.my_branches()?,
             origin_ahead: self.origin_ahead()?,
+            analytics: self.analytics_status(),
         };
         Ok((status, self.as_of(&idx)?))
     }
