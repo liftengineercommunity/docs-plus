@@ -5,6 +5,8 @@
 //! - 複数の語はすべてがどこかに当たること（AND）。
 //! - 検索語の中の `[api]` はタグ `api` での絞り込みとして扱う（OPEN_DECISIONS #17）。
 //! - 新しい文書ほど少し上げる（最大 1.2 倍。OPEN_DECISIONS #16）。`rank: relevance` では使わない。
+//! - 行動の記録があれば（`search_with`）、新しさと行動の倍率を合わせて最大 2.0 倍まで掛ける
+//!   （`関連度 × min(2.0, 新しさ × 行動)`。`rank: relevance` では掛けない）。
 //! - `status: archived` の文書は、`include_archived` を付けたときだけ出す（OPEN_DECISIONS #14）。
 //! - 全件は数えない。`has_more` と `next_offset` で続きを取る（docs- 由来）。
 
@@ -13,6 +15,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::analytics::link::query_key;
+use crate::analytics::signals::{HitSignals, Signals, behavior_boost, combined_boost};
 use crate::index::{Doc, DocSummary, Index};
 use crate::{paths, rules, text};
 
@@ -95,6 +99,9 @@ pub struct SearchHit {
     /// 本文の一致箇所（`hit: true` が一致した部分。本文に当たらなければ空）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excerpt: Vec<text::Segment>,
+    /// 順位に使った行動の値（既定の順位で、行動の記録を使ったときだけ。0 でも付ける）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signals: Option<HitSignals>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,17 +190,25 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 行動の倍率の入力（記録の表と、今回の検索語の正規形ごとの Q）。
+struct Behavior<'a> {
+    signals: &'a Signals,
+    /// 文書ごとの Q（検索語が保存できない形なら空）
+    query_opens: std::collections::HashMap<String, f64>,
+}
+
 /// 文書ごとのスコア（AND。当たらない文書は除く）。検索語が無ければ全文書が 0 点で当たる。
-pub(crate) fn score_docs<'a>(
+fn score_docs<'a>(
     index: &'a Index,
     terms: &[String],
     filters: &Filters,
     labels: &[String],
     rank: Rank,
-) -> Vec<(&'a Doc, f64)> {
+    now: i64,
+    behavior: Option<&Behavior>,
+) -> Vec<(&'a Doc, f64, Option<HitSignals>)> {
     let folded: Vec<String> = terms.iter().map(|t| text::fold(t)).collect();
-    let now = now_secs();
-    let mut scored: Vec<(&Doc, f64)> = index
+    let mut scored: Vec<(&Doc, f64, Option<HitSignals>)> = index
         .docs
         .iter()
         .filter(|d| passes(d, filters, labels))
@@ -202,10 +217,22 @@ pub(crate) fn score_docs<'a>(
             for t in &folded {
                 total += term_score(d, t)?;
             }
+            let mut sig = None;
             if rank == Rank::Default {
-                total *= recency(d, now);
+                match behavior {
+                    Some(b) => {
+                        let hs = HitSignals {
+                            query_opens: b.query_opens.get(&d.path).copied().unwrap_or(0.0),
+                            reads_30d: b.signals.reads_30d(&d.path),
+                        };
+                        let beh = behavior_boost(hs.query_opens, hs.reads_30d);
+                        total *= combined_boost(recency(d, now), beh);
+                        sig = Some(hs);
+                    }
+                    None => total *= recency(d, now),
+                }
             }
-            Some((d, total))
+            Some((d, total, sig))
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -216,11 +243,46 @@ pub(crate) fn score_docs<'a>(
     scored
 }
 
-/// 検索する。
+/// 検索する（行動の記録は使わない）。
 pub fn search(index: &Index, p: &SearchParams) -> SearchResult {
+    search_inner(index, p, None, now_secs())
+}
+
+/// 行動の記録（`signals`）を順位に使って検索する。`now_secs` は UNIX 秒。
+/// 既定の順位では `関連度 × min(2.0, 新しさ × 行動)` とし、各ヒットに `signals` を付ける。
+/// `rank: relevance` では掛けず、`signals` も付けない。ヒット条件（AND）は変わらない。
+pub fn search_with(
+    index: &Index,
+    p: &SearchParams,
+    signals: &Signals,
+    now_secs: i64,
+) -> SearchResult {
+    search_inner(index, p, Some(signals), now_secs)
+}
+
+fn search_inner(
+    index: &Index,
+    p: &SearchParams,
+    signals: Option<&Signals>,
+    now: i64,
+) -> SearchResult {
     let (query, labels) = split_labels(&p.query);
     let terms = text::terms(&query);
-    let scored = score_docs(index, &terms, &p.filters, &labels, p.rank);
+    let behavior = signals.map(|signals| Behavior {
+        signals,
+        query_opens: query_key(&p.query)
+            .map(|k| signals.query_opens_for(&k))
+            .unwrap_or_default(),
+    });
+    let scored = score_docs(
+        index,
+        &terms,
+        &p.filters,
+        &labels,
+        p.rank,
+        now,
+        behavior.as_ref(),
+    );
 
     let limit = p
         .filters
@@ -231,7 +293,7 @@ pub fn search(index: &Index, p: &SearchParams) -> SearchResult {
     let mut hits = Vec::new();
     let mut bytes = 0;
     let mut has_more = false;
-    for (i, (doc, score)) in scored.iter().enumerate().skip(offset) {
+    for (i, (doc, score, sig)) in scored.iter().enumerate().skip(offset) {
         if hits.len() >= limit {
             has_more = true;
             break;
@@ -244,6 +306,7 @@ pub fn search(index: &Index, p: &SearchParams) -> SearchResult {
             } else {
                 text::excerpt(&doc.body, &terms, EXCERPT_CHARS)
             },
+            signals: *sig,
         };
         bytes += serde_json::to_vec(&hit).map(|v| v.len()).unwrap_or(0);
         // 応答を小さく保つ（SPEC 5.3）。1件目は必ず返す
@@ -414,6 +477,150 @@ mod tests {
         p.rank = Rank::Relevance;
         let r = search(&idx, &p);
         assert_eq!(r.hits[0].score, r.hits[1].score);
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    /// 今日から `ago` 日前に、`actor` が `query` の検索から `path` を開いた記録。
+    fn signals_of(items: &[(i64, crate::analytics::Actor, &str, &str)]) -> Signals {
+        use crate::analytics::Event;
+        use crate::analytics::day::day_key;
+        use crate::analytics::log::UserLog;
+        let today = NOW / 86_400;
+        let mut log = UserLog::new("u");
+        for (ago, actor, query, path) in items {
+            let day = day_key(today - ago);
+            log.add(
+                &day,
+                *actor,
+                &Event::SearchOpen {
+                    query: (*query).into(),
+                    path: (*path).into(),
+                },
+            );
+        }
+        Signals::build(&[("u".into(), log)], today)
+    }
+
+    fn doc_with(path: &str, title: &str, body: &str, updated: i64) -> Doc {
+        mk(
+            path,
+            &format!("---\ntitle: {title}\ntags: [x]\nsummary: s\n---\n{body}"),
+            Some(updated),
+        )
+    }
+
+    fn paths(r: &SearchResult) -> Vec<&str> {
+        r.hits.iter().map(|h| h.doc.path.as_str()).collect()
+    }
+
+    #[test]
+    fn chosen_doc_overtakes_with_signals_and_shows_them() {
+        use crate::analytics::Actor;
+        // x（本文 8 回）が y（本文 7 回）より上。y を開いた記録があれば y が上がる。
+        let idx = index(vec![
+            doc_with("x.md", "A", &"デプロイ ".repeat(8), NOW),
+            doc_with("y.md", "B", &"デプロイ ".repeat(7), NOW),
+        ]);
+        let p = q("デプロイ");
+        assert_eq!(
+            paths(&search_with(&idx, &p, &Signals::default(), NOW)),
+            ["x.md", "y.md"]
+        );
+
+        let s = signals_of(&[(1, Actor::Human, "デプロイ", "y.md")]);
+        let r = search_with(&idx, &p, &s, NOW);
+        assert_eq!(paths(&r), ["y.md", "x.md"]);
+        assert_eq!(
+            r.hits[0].signals,
+            Some(HitSignals {
+                query_opens: 1.0,
+                reads_30d: 1.0
+            })
+        );
+        // 記録の無い文書にも 0 で付く。
+        assert_eq!(r.hits[1].signals, Some(HitSignals::default()));
+        let json = serde_json::to_value(&r.hits[0]).unwrap();
+        assert_eq!(json["signals"]["reads_30d"], 1.0);
+        assert_eq!(json["signals"]["query_opens"], 1.0);
+    }
+
+    #[test]
+    fn popularity_cannot_beat_title_match() {
+        use crate::analytics::Actor;
+        // p はタイトルに当たる（記録なし）。q は本文に 1 回だけ。今日更新で 30 人日開かれている。
+        let idx = index(vec![
+            doc_with("p.md", "デプロイ", "", NOW - 30 * 86_400),
+            doc_with("q.md", "別", "デプロイ", NOW),
+        ]);
+        let items: Vec<(i64, Actor, &str, &str)> = (0..30)
+            .map(|ago| (ago, Actor::Human, "デプロイ", "q.md"))
+            .collect();
+        let s = signals_of(&items);
+        let r = search_with(&idx, &q("デプロイ"), &s, NOW);
+        assert_eq!(paths(&r), ["p.md", "q.md"]);
+        // q の倍率は 2.0 以下（本文 1 回 = 関連度 1.0）。
+        assert!(r.hits[1].score <= 2.0 + 1e-9, "{}", r.hits[1].score);
+        assert!(r.hits[1].score > 1.9);
+    }
+
+    #[test]
+    fn non_matching_doc_stays_out_even_with_records() {
+        use crate::analytics::Actor;
+        let idx = index(vec![
+            doc_with("a.md", "デプロイ", "", NOW),
+            doc_with("b.md", "無関係", "なし", NOW),
+        ]);
+        let s = signals_of(&[(0, Actor::Human, "デプロイ", "b.md")]);
+        let r = search_with(&idx, &q("デプロイ"), &s, NOW);
+        assert_eq!(paths(&r), ["a.md"]);
+        let r = search_with(&idx, &q("デプロイ 無関係"), &s, NOW);
+        assert!(r.hits.is_empty());
+    }
+
+    #[test]
+    fn relevance_ignores_signals() {
+        use crate::analytics::Actor;
+        let idx = index(vec![
+            doc_with("x.md", "A", &"デプロイ ".repeat(8), NOW),
+            doc_with("y.md", "B", &"デプロイ ".repeat(7), NOW),
+        ]);
+        let s = signals_of(&[(0, Actor::Human, "デプロイ", "y.md")]);
+        let mut p = q("デプロイ");
+        p.rank = Rank::Relevance;
+        let r = search_with(&idx, &p, &s, NOW);
+        assert_eq!(paths(&r), ["x.md", "y.md"]);
+        assert_eq!(r.hits[0].score, 8.0);
+        assert_eq!(r.hits[1].score, 7.0);
+        assert!(r.hits.iter().all(|h| h.signals.is_none()));
+        let json = serde_json::to_value(&r.hits[0]).unwrap();
+        assert!(json.get("signals").is_none());
+    }
+
+    #[test]
+    fn empty_signals_keep_scores_and_search_has_none() {
+        let idx = sample();
+        let plain = search(&idx, &q("デプロイ"));
+        assert!(plain.hits.iter().all(|h| h.signals.is_none()));
+        let with = search_with(&idx, &q("デプロイ"), &Signals::default(), now_secs());
+        assert_eq!(paths(&plain), paths(&with));
+        for (a, b) in plain.hits.iter().zip(&with.hits) {
+            assert_eq!(a.score, b.score);
+        }
+    }
+
+    #[test]
+    fn labels_are_ignored_when_matching_q() {
+        use crate::analytics::Actor;
+        let idx = index(vec![doc_with("a.md", "デプロイ", "", NOW)]);
+        let s = signals_of(&[(0, Actor::Human, "デプロイ", "a.md")]);
+        // ラベルは除いて比べるので、Q は効く。
+        let r = search_with(&idx, &q("デプロイ [x]"), &s, NOW);
+        assert_eq!(r.hits[0].signals.unwrap().query_opens, 1.0);
+        // ラベルだけなら検索語が無く Q は 0（R は効く）。
+        let r = search_with(&idx, &q("[x]"), &s, NOW);
+        assert_eq!(r.hits[0].signals.unwrap().query_opens, 0.0);
+        assert_eq!(r.hits[0].signals.unwrap().reads_30d, 1.0);
     }
 
     #[test]
