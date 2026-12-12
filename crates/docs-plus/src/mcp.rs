@@ -320,6 +320,8 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
         "search" => {
             let p: SearchParams = parse(args)?;
             let (r, _) = dp.search(&p)?;
+            // 直前の検索として覚える（get と結びつけるため）。応答は変えない。
+            dp.remember_search(&p.query, &r, crate::state::now_ms());
             let next = if r.hits.is_empty() {
                 "一致する文書がありません。語を変えて探すか、タグ・フォルダの絞り込みを外してください。関係する知見を得たら、書き残すことをメンバーに提案してください".to_string()
             } else {
