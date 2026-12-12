@@ -88,27 +88,59 @@ pub struct InitReport {
     pub prereqs: Prereqs,
 }
 
+/// 前提の確認で使った公開ブランチを、どこから決めたか（`Config::load` の優先順位と同じ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrereqBranchFrom {
+    /// `.docs-plus/config.local.toml` の `[docs] public_branch`
+    LocalConfig,
+    /// `.docs-plus/config.toml` の `[docs] public_branch`
+    SharedConfig,
+    /// origin/HEAD が指すブランチ
+    OriginHead,
+    /// どれも無いので既定（main）
+    Default,
+}
+
+/// コミットの有無の確認結果。git の失敗と「コミット無し」を分ける。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Commits {
+    Yes,
+    No,
+    /// git が失敗して確かめられなかった（理由）
+    Unknown(String),
+}
+
 /// 前提の確認（SPEC 5.9 の ①②）で分かったこと。git を呼んで集め、表示は `prereq_lines` で作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prereqs {
-    /// 確かめに使った公開ブランチ（設定を読めればその値、読めなければ自動判定の値）
+    /// 確かめに使った公開ブランチ（設定ファイルの値、無ければ自動判定の値）
     pub public_branch: String,
-    /// どこかの ref にコミットが1つ以上ある
-    pub has_commits: bool,
+    /// その公開ブランチをどこから決めたか
+    pub branch_from: PrereqBranchFrom,
+    /// どこかの ref にコミットが1つ以上あるか
+    pub commits: Commits,
     /// ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）がある。読み書きの基準（OPEN_DECISIONS #20）
     pub local_public: bool,
-    /// origin の公開ブランチ（`refs/remotes/origin/<公開ブランチ>`）がある（直近の fetch の時点）
+    /// origin の公開ブランチ（`refs/remotes/origin/<公開ブランチ>`）がある（直近の fetch の時点。init は fetch しない）
     pub origin_public: bool,
     /// remote の origin がある
     pub has_origin: bool,
-    /// 設定ファイルを読めなかった理由（`Config::load` のエラーの文）。読めたら None
+    /// 設定を読み込めなかった理由（`Config::load` のエラーの文）。読めたら None
     pub config_error: Option<String>,
+    /// 今のブランチ（`git symbolic-ref --short HEAD`。コミットが無くても分かる）。分からなければ None
+    pub current_branch: Option<String>,
+    /// 初期コミットの `git add` に並べるファイル（作業ツリーにあり、無視されないもの）
+    pub add_files: Vec<String>,
 }
 
 impl Prereqs {
-    /// 確かめられる前提がすべて済んでいるか（コミット・ローカルの公開ブランチ・origin・設定ファイル）。
+    /// 確かめられる前提がすべて済んでいるか（コミット・ローカルと origin の公開ブランチ・origin・設定ファイル）。
     pub fn ok(&self) -> bool {
-        self.has_commits && self.local_public && self.has_origin && self.config_error.is_none()
+        self.commits == Commits::Yes
+            && self.local_public
+            && self.origin_public
+            && self.has_origin
+            && self.config_error.is_none()
     }
 }
 
@@ -118,13 +150,8 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
         Some(p) => p.clone(),
         None => std::env::current_dir()?,
     };
-    let git = Git::discover(&start).map_err(|e| {
-        if e.code == Code::InvalidArgument {
-            Error::invalid(format!("{}\n{NOT_A_REPO_HINT}", e.message))
-        } else {
-            e
-        }
-    })?;
+    // Git::discover の失敗（`InvalidArgument` はリポジトリの外のとき。git を動かせないときは別の種類）だけを案内に直す
+    let git = Git::discover(&start).map_err(|e| outside_repo_error(e, o.repo.is_some()))?;
     let docs_dir_arg = o.docs_dir.as_deref().map(config::clean_dir).transpose()?;
     let root = git.root().to_path_buf();
 
@@ -164,30 +191,75 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
     })
 }
 
-/// 前提を確かめる。`Config::load` が失敗しても止めず、理由を持って自動判定の公開ブランチで続ける。
-/// 設定ファイルを作った後に呼ぶ（作ったばかりの `config.toml` も含めて、docs+ が実際に使う値で確かめる）。
+/// 前提を確かめる。`Config::load` が失敗しても止めず、理由を持って続ける。
+/// 公開ブランチは `Config::load` と同じ優先順位（config.local.toml → config.toml → origin/HEAD → main）で、
+/// 設定ファイルが壊れていても読める範囲で決める。設定ファイルを作った後に呼ぶ。
 fn check_prereqs(git: &Git, o: &Overrides) -> Prereqs {
-    let (cfg, config_error) = match Config::load(o) {
-        Ok(cfg) => (cfg, None),
-        Err(e) => (
-            probe_config(git, &detect_public_branch(git).0),
-            Some(e.message),
-        ),
-    };
+    let (public_branch, branch_from) = resolve_public_branch(git);
+    let config_error = Config::load(o).err().map(|e| e.message);
+    let cfg = probe_config(git, &public_branch);
+    let root = git.root();
+    let add_files = [GITIGNORE_FILE, CONFIG_FILE]
+        .into_iter()
+        .filter(|f| root.join(f).exists() && is_ignored(root, f) != Some(true))
+        .map(str::to_string)
+        .collect();
     Prereqs {
-        public_branch: cfg.public_branch.clone(),
-        has_commits: has_commits(git),
+        public_branch,
+        branch_from,
+        commits: commit_state(git.text(&["rev-list", "-n", "1", "--all"])),
         local_public: cfg.read_ref().is_some(),
         origin_public: git.resolve_commit(&cfg.origin_public_ref()).is_some(),
         has_origin: git.remote_url(REMOTE).is_some(),
         config_error,
+        current_branch: git
+            .text(&["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .filter(|b| !b.is_empty()),
+        add_files,
     }
 }
 
-/// どこかの ref にコミットが1つ以上あるか（`git rev-list -n 1 --all`。無ければ空を返す）。
-fn has_commits(git: &Git) -> bool {
-    git.text(&["rev-list", "-n", "1", "--all"])
-        .is_ok_and(|s| !s.is_empty())
+/// `git rev-list -n 1 --all` の結果からコミットの有無を決める。コマンドの失敗と「出力が空」を分ける。
+fn commit_state(out: Result<String>) -> Commits {
+    match out {
+        Ok(s) if s.is_empty() => Commits::No,
+        Ok(_) => Commits::Yes,
+        Err(e) => Commits::Unknown(e.message),
+    }
+}
+
+/// 設定ファイルを toml::Table として読み、`[docs] public_branch`（文字列）を返す。読めない・無ければ None。
+fn file_public_branch(path: &Path) -> Option<String> {
+    let table: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
+    table
+        .get("docs")?
+        .as_table()?
+        .get("public_branch")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 公開ブランチを、`Config::load` と同じ優先順位で決める（config.local.toml → config.toml → origin/HEAD → main）。
+/// 設定ファイルは `Config` の形でなく toml::Table として読むので、知らないキーがあっても値を拾える。
+/// 値が空（空白だけ）のときは自動判定にする（`Config::load` と同じ）。
+fn resolve_public_branch(git: &Git) -> (String, PrereqBranchFrom) {
+    for (file, from) in [
+        (LOCAL_CONFIG_FILE, PrereqBranchFrom::LocalConfig),
+        (CONFIG_FILE, PrereqBranchFrom::SharedConfig),
+    ] {
+        if let Some(b) = file_public_branch(&git.root().join(file)) {
+            let b = b.trim();
+            if !b.is_empty() {
+                return (b.to_string(), from);
+            }
+            break;
+        }
+    }
+    match detect_public_branch(git) {
+        (b, BranchFrom::OriginHead) => (b, PrereqBranchFrom::OriginHead),
+        (b, BranchFrom::Default) => (b, PrereqBranchFrom::Default),
+    }
 }
 
 /// origin/HEAD が指すブランチ。無ければ main。`Config::load` と同じ判定。
@@ -478,11 +550,38 @@ fn files_lines(r: &InitReport) -> Vec<String> {
     lines
 }
 
-/// git のリポジトリの外で実行されたときに、エラーの文に足す始め方。
+/// git のリポジトリの外で実行されたときに、エラーの文に足す始め方（`--repo` を指定していないときだけ）。
 const NOT_A_REPO_HINT: &str = "docs+ はコードのリポジトリの中に置きます。新しく始めるなら git init -b main（または GitHub でリポジトリを作って git clone）してから、もう一度 docs-plus init を実行してください";
+/// `--repo` を指定したのにリポジトリではなかったときの案内（git init は勧めない）。
+const BAD_REPO_HINT: &str =
+    "--repo で指定したパスを確かめてください（リポジトリの中のフォルダを指します）";
+
+/// `Git::discover` の失敗を、init 向けの案内つきのエラーにする。
+/// discover が `InvalidArgument` を返すのは `git rev-parse --show-toplevel` が失敗したとき（リポジトリの外）だけ。
+/// git を実行できないとき（`Code::Git`）はそのまま返す。
+fn outside_repo_error(e: Error, repo_given: bool) -> Error {
+    if e.code != Code::InvalidArgument {
+        return e;
+    }
+    let hint = if repo_given {
+        BAD_REPO_HINT
+    } else {
+        NOT_A_REPO_HINT
+    };
+    Error::invalid(format!("{}\n{hint}", e.message))
+}
 
 /// 手順の字下げ（項目より深く）。
 const STEP: &str = "       ";
+
+fn branch_from_label(p: &Prereqs) -> &'static str {
+    match p.branch_from {
+        PrereqBranchFrom::LocalConfig => ".docs-plus/config.local.toml の public_branch",
+        PrereqBranchFrom::SharedConfig => ".docs-plus/config.toml の public_branch",
+        PrereqBranchFrom::OriginHead => "origin/HEAD が指すブランチ",
+        PrereqBranchFrom::Default => "origin/HEAD が無いので既定",
+    }
+}
 
 /// 「前提の確認」の節の行。上から順に実行すれば済む並び（コミット → 公開ブランチ → origin → 設定ファイル）にする。
 fn prereq_lines(p: &Prereqs) -> Vec<String> {
@@ -491,39 +590,87 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
     let step = |l: &mut Vec<String>, depth: usize, text: String| {
         l.push(format!("{STEP}{}{text}", "  ".repeat(depth)));
     };
+    l.push(format!(
+        "  確かめる公開ブランチ: {b}（{}）",
+        branch_from_label(p)
+    ));
 
     // コミット
-    if p.has_commits {
-        l.push("  [済] コミットがあります".to_string());
-    } else {
-        l.push("  [未] コミットがありません（空のリポジトリ）".to_string());
-        step(
-            &mut l,
-            0,
-            "初期コミットを作る手順（README.md なども一緒にコミットしてかまいません）:".into(),
-        );
-        step(&mut l, 1, format!("git add {GITIGNORE_FILE} {CONFIG_FILE}"));
-        step(&mut l, 1, "git commit -m \"docs+ を導入する\"".into());
-        step(&mut l, 1, format!("git branch -M {b}"));
-        if p.has_origin {
-            step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+    let no_commits = p.commits == Commits::No;
+    match &p.commits {
+        Commits::Yes => l.push("  [済] コミットがあります".to_string()),
+        Commits::Unknown(why) => {
+            let mut it = why.lines();
+            l.push(format!(
+                "  [?] コミットの有無を確かめられませんでした: {}",
+                it.next().unwrap_or("")
+            ));
+            for rest in it {
+                l.push(format!("{STEP}{rest}"));
+            }
         }
-        step(
-            &mut l,
-            0,
-            format!(
-                "初期コミットは「変更は PR を通す」の例外です（SPEC 5.9）。ブランチ保護などで直接 push できないときは、GitHub の画面で README を作って最初のコミットにし、git pull {REMOTE} {b} で取り込んでください"
-            ),
-        );
+        Commits::No => {
+            l.push("  [未] コミットがありません（空のリポジトリ）".to_string());
+            step(
+                &mut l,
+                0,
+                "初期コミットを作る手順（README.md なども一緒にコミットしてかまいません）:".into(),
+            );
+            if p.add_files.is_empty() {
+                step(
+                    &mut l,
+                    1,
+                    "git commit --allow-empty -m \"docs+ を導入する\"".into(),
+                );
+            } else {
+                step(&mut l, 1, format!("git add {}", p.add_files.join(" ")));
+                step(&mut l, 1, "git commit -m \"docs+ を導入する\"".into());
+            }
+            if p.current_branch.as_deref() != Some(b.as_str()) {
+                step(&mut l, 1, format!("git branch -M {b}"));
+            }
+            if p.has_origin {
+                step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+            }
+            step(
+                &mut l,
+                0,
+                format!(
+                    "初期コミットは「変更は PR を通す」の例外です（SPEC 5.9）。ブランチ保護などで直接 push できないときは、GitHub の画面で README を作って最初のコミットにし、git pull {REMOTE} {b} で取り込んでください"
+                ),
+            );
+        }
     }
 
     // 公開ブランチ
-    if !p.has_commits {
+    if no_commits {
         l.push(format!(
             "  [未] 公開ブランチ {b} はまだありません（初期コミットで作られます）"
         ));
+    } else if p.local_public && p.origin_public {
+        l.push(format!(
+            "  [済] 公開ブランチ {b} があります（ローカルと {REMOTE}/{b}）"
+        ));
     } else if p.local_public {
-        l.push(format!("  [済] 公開ブランチ {b} があります"));
+        if p.has_origin {
+            l.push(format!(
+                "  [未] 公開ブランチ {b} はローカルにありますが、{REMOTE}/{b} がありません（最後に fetch した時点の記録です。init は fetch しません）"
+            ));
+            step(&mut l, 0, format!("{REMOTE} に送る手順:"));
+            step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+            step(
+                &mut l,
+                0,
+                format!(
+                    "すでに {REMOTE} にあるときは、git fetch {REMOTE} のあとでもう一度 docs-plus init を実行してください"
+                ),
+            );
+        } else {
+            // origin の手順（下）で push する
+            l.push(format!(
+                "  [済] 公開ブランチ {b} があります（ローカル。{REMOTE} への push は下の手順）"
+            ));
+        }
     } else if p.origin_public {
         l.push(format!(
             "  [未] 公開ブランチ {b} がローカルにありません（{REMOTE}/{b} はあります）"
@@ -569,7 +716,7 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
             // 2行目以降は手順と同じ深さに字下げして続ける
             let mut it = e.lines();
             l.push(format!(
-                "  [未] 設定ファイルを読めません: {}",
+                "  [未] 設定の読み込みに失敗しました: {}",
                 it.next().unwrap_or("")
             ));
             for rest in it {
@@ -579,7 +726,7 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                 &mut l,
                 0,
                 format!(
-                    "直すか、消してから docs-plus init をやり直してください。ほかの前提は、自動で決めた公開ブランチ {b} で確かめました"
+                    "設定ファイルを直すか、消してから docs-plus init をやり直してください。ほかの前提は、上の公開ブランチ {b} で確かめました"
                 ),
             );
         }
@@ -832,11 +979,14 @@ mod tests {
     fn ok_prereqs() -> Prereqs {
         Prereqs {
             public_branch: "main".into(),
-            has_commits: true,
+            branch_from: PrereqBranchFrom::OriginHead,
+            commits: Commits::Yes,
             local_public: true,
             origin_public: true,
             has_origin: true,
             config_error: None,
+            current_branch: Some("main".into()),
+            add_files: vec![".gitignore".into(), ".docs-plus/config.toml".into()],
         }
     }
 
@@ -999,7 +1149,14 @@ mod tests {
     #[test]
     fn prereqs_in_complete_repo() {
         let repo = TestRepo::new();
-        assert_eq!(prereqs_of(&repo.clone), ok_prereqs());
+        // init が config.toml を作るので、公開ブランチはそこから決まる
+        assert_eq!(
+            prereqs_of(&repo.clone),
+            Prereqs {
+                branch_from: PrereqBranchFrom::SharedConfig,
+                ..ok_prereqs()
+            }
+        );
     }
 
     #[test]
@@ -1009,12 +1166,12 @@ mod tests {
         assert_eq!(
             prereqs_of(tmp.path()),
             Prereqs {
-                public_branch: "main".into(),
-                has_commits: false,
+                branch_from: PrereqBranchFrom::SharedConfig,
+                commits: Commits::No,
                 local_public: false,
                 origin_public: false,
                 has_origin: false,
-                config_error: None,
+                ..ok_prereqs()
             }
         );
     }
@@ -1030,7 +1187,8 @@ mod tests {
         let e = r.prereqs.config_error.as_deref().unwrap();
         assert!(e.contains("config.toml"), "{e}");
         assert_eq!(r.prereqs.public_branch, "main");
-        assert!(r.prereqs.has_commits);
+        assert_eq!(r.prereqs.branch_from, PrereqBranchFrom::OriginHead);
+        assert_eq!(r.prereqs.commits, Commits::Yes);
         assert!(r.prereqs.has_origin);
     }
 
@@ -1076,7 +1234,7 @@ mod tests {
     #[test]
     fn empty_repo_without_origin_lists_steps_in_runnable_order() {
         let t = lines_of(&Prereqs {
-            has_commits: false,
+            commits: Commits::No,
             local_public: false,
             origin_public: false,
             has_origin: false,
@@ -1099,7 +1257,7 @@ mod tests {
     #[test]
     fn empty_repo_with_origin_pushes_initial_commit() {
         let t = lines_of(&Prereqs {
-            has_commits: false,
+            commits: Commits::No,
             local_public: false,
             origin_public: false,
             ..ok_prereqs()
@@ -1148,12 +1306,12 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(
-            t.contains("設定ファイルを読めません: X を読めません: line1"),
+            t.contains("設定の読み込みに失敗しました: X を読めません: line1"),
             "{t}"
         );
         let l2 = t.lines().find(|l| l.contains("line2")).unwrap();
         assert!(l2.starts_with(' '), "{t}");
-        assert!(t.contains("自動で決めた公開ブランチ main"), "{t}");
+        assert!(t.contains("上の公開ブランチ main で確かめました"), "{t}");
     }
 
     #[test]
@@ -1163,6 +1321,243 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(t.contains("足りない前提があります"), "{t}");
+        assert!(!t.contains("前提は済んでいます"), "{t}");
+    }
+
+    #[test]
+    fn ok_requires_public_branch_on_origin() {
+        let p = Prereqs {
+            origin_public: false,
+            ..ok_prereqs()
+        };
+        assert!(!p.ok());
+        let t = lines_of(&p);
+        assert!(!t.contains("前提は済んでいます"), "{t}");
+        assert!(t.contains("origin/main がありません"), "{t}");
+        assert!(t.contains("最後に fetch した時点"), "{t}");
+        assert!(t.contains("git push -u origin main"), "{t}");
+        assert!(t.contains("[未]"), "{t}");
+    }
+
+    #[test]
+    fn local_public_without_origin_leaves_push_to_origin_steps() {
+        let t = lines_of(&Prereqs {
+            has_origin: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains("[済] 公開ブランチ main があります（ローカル"),
+            "{t}"
+        );
+        assert_eq!(t.matches("git push -u origin main").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn prereqs_in_repo_with_local_branch_not_pushed() {
+        let repo = TestRepo::new();
+        git(&repo.clone, &["branch", "release"]);
+        let p = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\npublic_branch = \"release\"\n").unwrap();
+        let pr = prereqs_of(&repo.clone);
+        assert!(pr.local_public);
+        assert!(!pr.origin_public);
+        assert!(!pr.ok());
+        assert_eq!(pr.branch_from, PrereqBranchFrom::SharedConfig);
+    }
+
+    fn write_cfg(root: &Path, name: &str, text: &str) {
+        let p = root.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn config_error_keeps_actual_message_and_label() {
+        let t = lines_of(&Prereqs {
+            config_error: Some("文書フォルダは相対パスにしてください: /x".into()),
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains("設定の読み込みに失敗しました: 文書フォルダは相対パスにしてください: /x"),
+            "{t}"
+        );
+        assert!(!t.contains("設定ファイルを読めません"), "{t}");
+    }
+
+    #[test]
+    fn public_branch_fallback_follows_load_priority() {
+        let repo = TestRepo::new();
+        let root = &repo.clone;
+        let git_ = Git::discover(root).unwrap();
+        // 何も無ければ origin/HEAD
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("main".into(), PrereqBranchFrom::OriginHead)
+        );
+        // 共通の設定
+        write_cfg(root, CONFIG_FILE, "[docs]\npublic_branch = \"shared\"\n");
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("shared".into(), PrereqBranchFrom::SharedConfig)
+        );
+        // 人ごとの設定が優先
+        write_cfg(
+            root,
+            LOCAL_CONFIG_FILE,
+            "[docs]\npublic_branch = \"mine\"\n",
+        );
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("mine".into(), PrereqBranchFrom::LocalConfig)
+        );
+        // どちらも Config::load の結果と一致する
+        assert_eq!(
+            Config::load(&ov(root)).unwrap().public_branch,
+            "mine".to_string()
+        );
+        // 人ごとの設定が壊れた TOML なら共通の設定へ
+        write_cfg(root, LOCAL_CONFIG_FILE, "これは = [壊れた\n");
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("shared".into(), PrereqBranchFrom::SharedConfig)
+        );
+        // 知らないキーがあっても値は拾える（Config::load は失敗する）
+        write_cfg(
+            root,
+            CONFIG_FILE,
+            "[docs]\ndirz = []\npublic_branch = \"shared\"\n",
+        );
+        write_cfg(root, LOCAL_CONFIG_FILE, "");
+        assert!(Config::load(&ov(root)).is_err());
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("shared".into(), PrereqBranchFrom::SharedConfig)
+        );
+        // 空の値は自動判定（人ごとの空が共通の値より優先。Config::load と同じ）
+        write_cfg(root, LOCAL_CONFIG_FILE, "[docs]\npublic_branch = \"  \"\n");
+        write_cfg(root, CONFIG_FILE, "[docs]\npublic_branch = \"shared\"\n");
+        assert_eq!(
+            resolve_public_branch(&git_),
+            ("main".into(), PrereqBranchFrom::OriginHead)
+        );
+        assert_eq!(Config::load(&ov(root)).unwrap().public_branch, "main");
+    }
+
+    #[test]
+    fn prereq_lines_show_where_branch_came_from() {
+        for (from, want) in [
+            (
+                PrereqBranchFrom::LocalConfig,
+                "config.local.toml の public_branch",
+            ),
+            (
+                PrereqBranchFrom::SharedConfig,
+                "config.toml の public_branch",
+            ),
+            (PrereqBranchFrom::OriginHead, "origin/HEAD が指すブランチ"),
+            (PrereqBranchFrom::Default, "origin/HEAD が無いので既定"),
+        ] {
+            let t = lines_of(&Prereqs {
+                branch_from: from,
+                ..ok_prereqs()
+            });
+            assert!(
+                t.contains("確かめる公開ブランチ: main（") && t.contains(want),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_repo_hint_depends_on_repo_option() {
+        let base = || Error::invalid("git のリポジトリではありません: x");
+        let no_repo = outside_repo_error(base(), false);
+        assert!(no_repo.message.contains("git init -b main"));
+        let with_repo = outside_repo_error(base(), true);
+        assert!(!with_repo.message.contains("git init"));
+        assert!(
+            with_repo
+                .message
+                .contains("--repo で指定したパスを確かめて")
+        );
+        assert_eq!(with_repo.code, Code::InvalidArgument);
+        // git を動かせないときは触らない
+        let g = outside_repo_error(Error::new(Code::Git, "git を実行できません"), false);
+        assert_eq!(g.message, "git を実行できません");
+    }
+
+    #[test]
+    fn initial_commit_steps_use_existing_files_and_current_branch() {
+        // すでに公開ブランチと同じ名前のブランチにいる: -M は出さない
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        assert!(!t.contains("git branch -M"), "{t}");
+        assert!(
+            t.contains("git add .gitignore .docs-plus/config.toml"),
+            "{t}"
+        );
+        // 別の名前（master）にいる: -M を出す。.gitignore が無いときは config.toml だけ
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            current_branch: Some("master".into()),
+            add_files: vec![".docs-plus/config.toml".into()],
+            ..ok_prereqs()
+        });
+        assert!(t.contains("git branch -M main"), "{t}");
+        assert!(t.contains("git add .docs-plus/config.toml"), "{t}");
+        assert!(!t.contains(".gitignore"), "{t}");
+        // 並べるファイルが無ければ空コミット
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            add_files: vec![],
+            ..ok_prereqs()
+        });
+        assert!(!t.contains("git add"), "{t}");
+        assert!(t.contains("git commit --allow-empty"), "{t}");
+    }
+
+    #[test]
+    fn prereqs_skip_ignored_files_in_add_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "trunk"]);
+        std::fs::write(tmp.path().join(".gitignore"), ".docs-plus/\n").unwrap();
+        let pr = prereqs_of(tmp.path());
+        assert_eq!(pr.add_files, vec![".gitignore".to_string()]);
+        assert_eq!(pr.current_branch.as_deref(), Some("trunk"));
+    }
+
+    #[test]
+    fn commit_state_separates_failure_from_empty() {
+        assert_eq!(commit_state(Ok(String::new())), Commits::No);
+        assert_eq!(commit_state(Ok("abc".into())), Commits::Yes);
+        match commit_state(Err(Error::new(Code::Git, "fatal: bad object"))) {
+            Commits::Unknown(m) => assert!(m.contains("bad object")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_commits_is_not_unfinished_and_not_done() {
+        let p = Prereqs {
+            commits: Commits::Unknown("fatal: oops\n詳細".into()),
+            ..ok_prereqs()
+        };
+        assert!(!p.ok());
+        let t = lines_of(&p);
+        assert!(
+            t.contains("[?] コミットの有無を確かめられませんでした: fatal: oops"),
+            "{t}"
+        );
+        assert!(!t.contains("[未] コミットがありません"), "{t}");
+        assert!(!t.contains("初期コミットを作る手順"), "{t}");
         assert!(!t.contains("前提は済んでいます"), "{t}");
     }
 }

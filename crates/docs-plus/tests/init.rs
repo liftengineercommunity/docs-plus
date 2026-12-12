@@ -252,7 +252,8 @@ mod 前提を確かめて案内する {
         let m = msg(&r);
         assert_eq!(r.code, Some(0), "{m}");
         for want in [
-            "設定ファイルを読めません",
+            "設定の読み込みに失敗しました",
+            "dirz",
             "[済] コミットがあります",
             "[済] origin があります",
         ] {
@@ -281,5 +282,146 @@ mod 前提を確かめて案内する {
         assert!(r.stderr.contains("git init -b main"), "{m}");
         assert!(!sb.work.join(".docs-plus").exists(), "{m}");
         assert!(!sb.work.join(".gitignore").exists(), "{m}");
+    }
+
+    #[test]
+    fn 公開ブランチが_origin_に無いリポジトリで_init_すると_push_を案内する() {
+        // 前提: ローカルに公開ブランチ（main）があり origin もあるが、main は origin に push されていない
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        sb.commit("init");
+        sb.add_origin("main");
+        sb.git(&["branch", "release"]);
+        sb.write(
+            ".docs-plus/config.toml",
+            "[docs]\npublic_branch = \"release\"\n",
+        );
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 「前提は済んでいます」とは出ず、origin に無いことと `git push -u origin release` が表示される
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        assert!(!r.stdout.contains("前提は済んでいます"), "{m}");
+        for want in [
+            "[未] 公開ブランチ release はローカルにありますが、origin/release がありません",
+            "最後に fetch した時点",
+            "git push -u origin release",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+    }
+
+    #[test]
+    fn 公開ブランチが_origin_にだけあるリポジトリで_sync_の案内どおりにローカルへ作れる() {
+        // 前提: 公開ブランチ（release）が origin にだけあり、ローカルに無い
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        sb.commit("init");
+        sb.add_origin("main");
+        sb.git(&["push", "-q", "origin", "HEAD:release"]);
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.write(
+            ".docs-plus/config.toml",
+            "[docs]\npublic_branch = \"release\"\n",
+        );
+
+        // もし: `docs-plus init` を実行し、案内された `docs-plus sync` を実行する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert!(
+            r.stdout
+                .contains("ローカルにありません（origin/release はあります）"),
+            "{m}"
+        );
+        assert!(r.stdout.contains("docs-plus sync"), "{m}");
+        assert!(sb.git(&["branch", "--list", "release"]).is_empty());
+        let s = sb.docs_plus(&["sync"]);
+
+        // ならば: sync でローカルの release ができ、もう一度 init すると前提が済んでいる
+        assert_eq!(s.code, Some(0), "{}", msg(&s));
+        assert!(!sb.git(&["branch", "--list", "release"]).is_empty());
+        let again = sb.docs_plus(&["init"]);
+        assert!(
+            again.stdout.contains("前提は済んでいます"),
+            "{}",
+            msg(&again)
+        );
+    }
+
+    #[test]
+    fn 設定が壊れていても_読める範囲の公開ブランチで確かめて_実際のエラーを表示する() {
+        // 前提: config.toml に知らないキーがあり、config.local.toml の public_branch が release。release は origin にもローカルにもある
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        sb.commit("init");
+        sb.add_origin("main");
+        sb.git(&["push", "-q", "origin", "HEAD:release"]);
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.git(&["branch", "release"]);
+        sb.write(
+            ".docs-plus/config.toml",
+            "[docs]\ndirz = []\npublic_branch = \"main\"\n",
+        );
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[docs]\npublic_branch = \"release\"\n",
+        );
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: config.local.toml の値（release）で確かめたと表示され、読み込みエラーの文（dirz）がそのまま出る
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        for want in [
+            "確かめる公開ブランチ: release（.docs-plus/config.local.toml の public_branch）",
+            "[済] 公開ブランチ release があります",
+            "設定の読み込みに失敗しました",
+            "dirz",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+        assert!(!r.stdout.contains("設定ファイルを読めません"), "{m}");
+    }
+
+    #[test]
+    fn repo_を指定してリポジトリの外を指すと_パスの確認を案内する() {
+        // 前提: git のリポジトリではないフォルダ
+        let sb = Sandbox::plain_dir();
+
+        // もし: `docs-plus --repo <そのフォルダ> init` を実行する
+        let path = sb.work.to_str().unwrap().to_string();
+        let r = sb.docs_plus(&["--repo", &path, "init"]);
+
+        // ならば: 終了コード 2 で「git のリポジトリではありません」と --repo のパスの確認が表示され、`git init` は勧めない
+        let m = msg(&r);
+        assert_eq!(r.code, Some(2), "{m}");
+        assert!(r.stderr.contains("git のリポジトリではありません"), "{m}");
+        assert!(r.stderr.contains("--repo で指定したパスを確かめて"), "{m}");
+        assert!(!r.stderr.contains("git init"), "{m}");
+        assert!(!sb.work.join(".docs-plus").exists(), "{m}");
+    }
+
+    #[test]
+    fn 初期コミットの手順は今あるファイルと今のブランチに合わせる() {
+        // 前提: 公開ブランチ名（main）と同じ名前のブランチで、コミットが無い
+        let same = Sandbox::repo("main");
+        let r = same.docs_plus(&["init"]);
+        let m = msg(&r);
+        // ならば: `git add` に .gitignore と config.toml が並び、`git branch -M` は出ない
+        assert!(
+            r.stdout
+                .contains("git add .gitignore .docs-plus/config.toml"),
+            "{m}"
+        );
+        assert!(!r.stdout.contains("git branch -M"), "{m}");
+
+        // 前提: 別の名前（master）のブランチで、コミットが無い
+        let other = Sandbox::repo("master");
+        let r = other.docs_plus(&["init"]);
+        // ならば: 公開ブランチ（main）に直す `git branch -M main` が出る
+        assert!(r.stdout.contains("git branch -M main"), "{}", msg(&r));
     }
 }
