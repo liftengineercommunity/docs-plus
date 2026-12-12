@@ -187,7 +187,7 @@ pub struct BranchCounts {
 // 名前・検証・メッセージ
 
 /// ref 名として安全な形にする（英数字と `._-` 以外は `-`。SPEC_DIFF B）。
-fn escape_ref_part(s: &str) -> String {
+pub(crate) fn escape_ref_part(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {

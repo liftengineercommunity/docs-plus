@@ -1,6 +1,6 @@
-//! main への push（#31 で作る）。
+//! main への push（#31）。
 //!
-//! このタスク（T-31-2）では、push の結果を残すファイルの読み書きだけを置く。
+//! push の結果を残すファイル（PushState）の読み書きと、main の自分のファイルへの push を置く。
 //! 置き場所は `.git\docs-plus\analytics-push.json`（FetchState と同じ state_dir）。
 //! SQLite の形は変えない。clone ごとの状態で、コミットしない。消えても「未 push」に戻るだけ。
 
@@ -9,7 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::app::{DocsPlus, iso8601};
+use crate::config::REMOTE;
 use crate::error::{Error, Result};
+use crate::write::WriteLock;
+
+use super::day::{day_index, day_key};
+use super::log::UserLog;
+use super::store::{read_local, user_file};
+use super::{ANALYTICS_DIR, KEEP_DAYS, PUSH_ATTEMPTS};
 
 /// state_dir の下に置く、push の結果のファイル名。
 pub const PUSH_STATE_FILE: &str = "analytics-push.json";
@@ -75,6 +83,142 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
     Ok(())
 }
 
+/// 結果を PushState に反映する（Pushed か Failed のときだけ呼ぶ）。
+#[allow(dead_code)] // T-31-5 で fetch_origin から使う
+fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
+    let mut s = prev.clone();
+    s.last_attempt_at_ms = Some(now_ms);
+    match outcome {
+        PushOutcome::Pushed { commit, .. } => {
+            s.last_success_at_ms = Some(now_ms);
+            s.last_outcome = Some("ok".into());
+            s.last_error = None;
+            s.last_commit = Some(commit.clone());
+        }
+        PushOutcome::Failed(msg) => {
+            s.last_outcome = Some("failed".into());
+            s.last_error = Some(msg.clone());
+        }
+        _ => return None,
+    }
+    Some(s)
+}
+
+#[allow(dead_code)] // T-31-5 で fetch_origin から使う
+impl DocsPlus {
+    /// ローカルの記録を main の `.docs-plus/analytics/<利用者>.json` に push する。
+    /// 呼び出し元がロックを持っていること。Pushed か Failed のときだけ PushState を保存する。
+    pub(crate) fn push_analytics(&self, lock: &WriteLock, now_ms: i64) -> PushOutcome {
+        let outcome = match self.push_analytics_inner(lock, now_ms) {
+            Ok(o) => o,
+            Err(e) => PushOutcome::Failed(e.to_string()),
+        };
+        if let PushOutcome::Failed(msg) = &outcome {
+            tracing::warn!("検索の行動の記録を main に push できませんでした: {msg}");
+        }
+        if let Ok(dir) = self.cfg.state_dir() {
+            let prev = load_push_state(&dir);
+            if let Some(next) = apply_outcome(&prev, &outcome, now_ms)
+                && let Err(e) = save_push_state(&dir, &next)
+            {
+                tracing::warn!("push の結果を保存できませんでした: {e}");
+            }
+        }
+        outcome
+    }
+
+    fn push_analytics_inner(&self, lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
+        let git = &self.cfg.git;
+        let user = &self.cfg.user;
+        // D18: 名前が決まらない人（エスケープで空・unknown）は共有のファイルに書かない。
+        if crate::write::escape_ref_part(user).is_empty() || user == "unknown" {
+            return Ok(PushOutcome::Failed(format!(
+                "利用者名（{user:?}）が既定値のため、main には push しません（複数人の記録が混ざるため）。\
+                 config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
+            )));
+        }
+        if let Err(e) = self.write_pending_locked(lock, now_ms) {
+            return Ok(PushOutcome::Failed(e.to_string()));
+        }
+        let local = match read_local(git, user) {
+            Ok(l) => l.log,
+            Err(e) => return Ok(PushOutcome::Failed(e.to_string())),
+        };
+        let slug = crate::write::user_slug(user);
+        let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
+        let public = &self.cfg.public_branch;
+        let origin_ref = self.cfg.origin_public_ref();
+        let state_dir = self.cfg.state_dir()?;
+        let mut last_error = String::new();
+
+        for attempt in 1..=PUSH_ATTEMPTS {
+            let Some(base) = git.resolve_commit(&origin_ref) else {
+                return Ok(PushOutcome::Failed(format!(
+                    "origin に公開ブランチ {public} がありません"
+                )));
+            };
+            // 1. origin/main の自分のファイル（無ければ空。壊れていれば上書きしない）
+            let mut merged = match git.read_file(&base, &file) {
+                None => UserLog::new(&slug),
+                Some(bytes) => match UserLog::parse(&bytes) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return Ok(PushOutcome::Failed(format!(
+                            "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
+                        )));
+                    }
+                },
+            };
+            // 2. 和集合（足されるものが無ければ送るものは無い）
+            if !merged.union_with(&local) {
+                return Ok(PushOutcome::NothingToPush);
+            }
+            merged.prune(day_index(now_ms), KEEP_DAYS);
+            merged.user = slug.clone();
+            merged.updated_at = Some(iso8601(now_ms));
+            // 3. blob → 自分のファイルだけ差し替えたツリー → コミット（親は origin/main）
+            let blob = git.hash_object(merged.to_json().as_bytes(), true)?;
+            let tmp_index = state_dir.join(format!(
+                "analytics-index-{}-{}",
+                std::process::id(),
+                crate::state::now_ms()
+            ));
+            let tree = git.tree_with_file(&base, &file, &blob, &tmp_index)?;
+            let message = format!(
+                "analytics: {slug} の記録を更新 ({})",
+                day_key(day_index(now_ms))
+            );
+            let commit = git.commit_tree(&tree, &[&base], &message, false)?;
+            // 4. push。拒否されたら、origin/main が進んでいたときだけ作り直す
+            match git.push(REMOTE, &format!("{commit}:refs/heads/{public}")) {
+                Ok(()) => {
+                    return Ok(PushOutcome::Pushed {
+                        commit,
+                        attempts: attempt,
+                    });
+                }
+                Err(e) => {
+                    last_error = e.message;
+                    if attempt == PUSH_ATTEMPTS {
+                        break;
+                    }
+                    if let Err(fe) = git.fetch_branch(REMOTE, public) {
+                        return Ok(PushOutcome::Failed(format!(
+                            "push に失敗し（{last_error}）、取り込みも失敗しました（{}）",
+                            fe.message
+                        )));
+                    }
+                    if git.resolve_commit(&origin_ref).as_deref() == Some(base.as_str()) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(PushOutcome::Failed(format!(
+            "main への push に失敗しました: {last_error}。記録はローカルに残っており、次回に送り直します"
+        )))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +299,270 @@ mod tests {
         assert_eq!(s.last_outcome, None);
         std::fs::write(&f, b"\xEF\xBB\xBF{\"last_commit\":\"x\"}").unwrap();
         assert_eq!(load_push_state(d.path()).last_commit.as_deref(), Some("x"));
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use crate::analytics::{Actor, Event};
+    use crate::config::Overrides;
+    use crate::git::testutil::{TestRepo, git};
+
+    pub(super) const NOW: i64 = 1_796_990_400_000; // 2026-12-11T12:00:00Z
+    const FILE: &str = ".docs-plus/analytics/Test-User.json";
+
+    pub(super) fn repo() -> TestRepo {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[
+                (
+                    "documents/ops/release.md",
+                    "---\ntitle: リリース\n---\n本文\n",
+                ),
+                ("documents/ops/oncall.md", "---\ntitle: 当番\n---\n本文\n"),
+            ],
+            "docs",
+        );
+        repo
+    }
+
+    pub(super) fn open(repo: &TestRepo) -> DocsPlus {
+        DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap()
+    }
+
+    pub(super) fn lock(dp: &DocsPlus) -> WriteLock {
+        WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap()
+    }
+
+    pub(super) fn open_event(path: &str) -> Event {
+        Event::Open { path: path.into() }
+    }
+
+    pub(super) fn record(dp: &DocsPlus, events: Vec<Event>, now: i64) {
+        let out = dp.record_events(Actor::Human, events, now);
+        assert!(
+            matches!(out, super::super::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+    }
+
+    fn origin_show(repo: &TestRepo, path: &str) -> String {
+        git(&repo.origin, &["show", &format!("main:{path}")])
+    }
+
+    fn origin_head(repo: &TestRepo) -> String {
+        git(&repo.origin, &["rev-parse", "main"])
+    }
+
+    fn changed_files(repo: &TestRepo, from: &str, to: &str) -> Vec<String> {
+        git(&repo.origin, &["diff", "--name-only", from, to])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn main_に自分のファイルだけが入る() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let before = origin_head(&repo);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        let PushOutcome::Pushed { commit, attempts } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(attempts, 1);
+        let after = origin_head(&repo);
+        assert_eq!(after, commit);
+        assert_eq!(changed_files(&repo, &before, &after), vec![FILE]);
+        let log = UserLog::parse(origin_show(&repo, FILE).as_bytes()).unwrap();
+        assert_eq!(log.user, "Test-User");
+        assert!(
+            log.days
+                .values()
+                .any(|d| d.human.open.contains("ops/release.md"))
+        );
+        // push 後に origin/main の追跡が進む。ローカルの記録も残る
+        assert_eq!(git(&repo.clone, &["rev-parse", "origin/main"]), after);
+        assert!(
+            read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .values()
+                .any(|d| d.human.open.contains("ops/release.md"))
+        );
+        // 作業ツリーは変わらない
+        assert_eq!(git(&repo.clone, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn 先を越されても入る() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let alice = "{\n  \"schema\": 1,\n  \"user\": \"alice\",\n  \"days\": {}\n}\n";
+        repo.push_from_other(&[(".docs-plus/analytics/alice.json", alice)], "alice");
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(
+            matches!(out, PushOutcome::Pushed { attempts: 2, .. }),
+            "{out:?}"
+        );
+        assert_eq!(
+            origin_show(&repo, ".docs-plus/analytics/alice.json"),
+            alice.trim()
+        );
+        let log = UserLog::parse(origin_show(&repo, FILE).as_bytes()).unwrap();
+        assert!(
+            log.days
+                .values()
+                .any(|d| d.human.open.contains("ops/release.md"))
+        );
+    }
+
+    #[test]
+    fn 二回目は送るものが無い() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        let head = origin_head(&repo);
+        assert_eq!(
+            dp.push_analytics(&l, NOW + 1000),
+            PushOutcome::NothingToPush
+        );
+        assert_eq!(origin_head(&repo), head);
+    }
+
+    #[test]
+    fn 別のマシンの自分の記録と和集合になり_search_open_も残る() {
+        let repo = repo();
+        let dp = open(&repo);
+        let day = day_key(day_index(NOW));
+        let mut other = UserLog::new("Test-User");
+        other.add(&day, Actor::Ai, &open_event("ops/oncall.md"));
+        other.add(
+            &day,
+            Actor::Ai,
+            &Event::SearchOpen {
+                query: "エラー 決済".into(),
+                path: "ops/oncall.md".into(),
+            },
+        );
+        repo.push_from_other(&[(FILE, &other.to_json())], "別のマシン");
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        record(
+            &dp,
+            vec![
+                open_event("ops/release.md"),
+                Event::SearchOpen {
+                    query: "デプロイ".into(),
+                    path: "ops/release.md".into(),
+                },
+            ],
+            NOW,
+        );
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        let log = UserLog::parse(origin_show(&repo, FILE).as_bytes()).unwrap();
+        let d = &log.days[&day];
+        assert!(d.ai.open.contains("ops/oncall.md"));
+        assert!(d.ai.search_open["エラー 決済"].contains("ops/oncall.md"));
+        assert!(d.human.open.contains("ops/release.md"));
+        assert!(d.human.search_open["デプロイ"].contains("ops/release.md"));
+    }
+
+    #[test]
+    fn main_の自分のファイルが壊れていれば上書きしない() {
+        let repo = repo();
+        let dp = open(&repo);
+        repo.push_from_other(&[(FILE, "{ broken")], "壊れた");
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let head = origin_head(&repo);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(
+            matches!(out, PushOutcome::Failed(ref m) if m.contains(FILE)),
+            "{out:?}"
+        );
+        assert_eq!(origin_head(&repo), head);
+        assert_eq!(origin_show(&repo, FILE), "{ broken");
+    }
+
+    #[test]
+    fn 利用者名が既定値なら_push_しない() {
+        for name in ["寺", "unknown"] {
+            let repo = repo();
+            git(&repo.clone, &["config", "user.name", name]);
+            let dp = open(&repo);
+            record(&dp, vec![open_event("ops/release.md")], NOW);
+            let head = origin_head(&repo);
+            let l = lock(&dp);
+            let out = dp.push_analytics(&l, NOW);
+            assert!(
+                matches!(out, PushOutcome::Failed(ref m) if m.contains("既定値")),
+                "{name}: {out:?}"
+            );
+            assert_eq!(origin_head(&repo), head);
+            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+            assert_eq!(saved.last_outcome.as_deref(), Some("failed"));
+        }
+    }
+
+    #[test]
+    fn 権限が無いと失敗し_ローカルの記録は残る() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        repo.reject_pushes("push は許可されていません");
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(
+            matches!(out, PushOutcome::Failed(ref m) if m.contains("許可されていません")),
+            "{out:?}"
+        );
+        assert!(
+            !read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pushed_と_failed_のときだけ状態を保存する() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        let l = lock(&dp);
+        assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
+        assert_eq!(load_push_state(&dir), PushState::default());
+        drop(l);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        let PushOutcome::Pushed { commit, .. } = dp.push_analytics(&l, NOW + 5) else {
+            panic!()
+        };
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW + 5));
+        assert_eq!(s.last_success_at_ms, Some(NOW + 5));
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
     }
 }
