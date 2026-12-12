@@ -8,10 +8,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, Overrides, REMOTE};
+use crate::config::{
+    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, LOCAL_CONFIG_FILE, Overrides, REMOTE,
+};
 use crate::error::{Error, Result};
 use crate::git::Git;
 
+/// `.gitignore` の場所（リポジトリのルートから）。
+pub const GITIGNORE_FILE: &str = ".gitignore";
 /// origin/HEAD が無いときの公開ブランチ（`Config::load` と同じ既定）。
 const DEFAULT_PUBLIC_BRANCH: &str = "main";
 
@@ -53,12 +57,25 @@ pub enum ConfigOutcome {
     AlreadyExists,
 }
 
+/// `.gitignore` をどうしたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitignoreOutcome {
+    /// `.gitignore` が無かったので、その1行で作った
+    Created,
+    /// 1行足した
+    Appended,
+    /// すでにあったので足さなかった
+    AlreadyPresent,
+}
+
 /// init の結果。表示は `render` で作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitReport {
     /// リポジトリのルート
     pub root: PathBuf,
     pub config: ConfigOutcome,
+    pub gitignore: GitignoreOutcome,
+    // #19 で `pub prereqs: Prereqs` を足す
 }
 
 /// init を実行する。エラーになるのは、リポジトリの外・`--docs-dir` が不正・ファイルを読み書きできないときだけ。
@@ -81,7 +98,12 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
             ConfigOutcome::AlreadyExists
         }
     };
-    Ok(InitReport { root, config })
+    let gitignore = ensure_gitignore(&root)?;
+    Ok(InitReport {
+        root,
+        config,
+        gitignore,
+    })
 }
 
 /// origin/HEAD が指すブランチ。無ければ main。`Config::load` と同じ判定。
@@ -169,6 +191,58 @@ fn write_config(root: &Path, d: &Detected) -> Result<bool> {
     };
     f.write_all(config_toml(d).as_bytes()).map_err(fail)?;
     Ok(true)
+}
+
+/// `.gitignore` に足す文字列。すでに行があれば None。existing が None（ファイルが無い）なら、その1行だけの内容。
+fn gitignore_addition(existing: Option<&str>) -> Option<String> {
+    let Some(text) = existing else {
+        return Some(format!("{LOCAL_CONFIG_FILE}\n"));
+    };
+    let present = text
+        .lines()
+        .map(str::trim)
+        .any(|l| l == LOCAL_CONFIG_FILE || l.strip_prefix('/') == Some(LOCAL_CONFIG_FILE));
+    if present {
+        return None;
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lead = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        nl
+    };
+    Some(format!("{lead}{LOCAL_CONFIG_FILE}{nl}"))
+}
+
+/// `.gitignore` に `config.local.toml` の行が無ければ足す（追記だけ。ファイルが無ければ作る）。
+fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
+    use std::io::Write;
+    let path = root.join(GITIGNORE_FILE);
+    let existing = match std::fs::read(&path) {
+        Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(Error::internal(format!(
+                "{} を読めません: {e}",
+                path.display()
+            )));
+        }
+    };
+    let Some(add) = gitignore_addition(existing.as_deref()) else {
+        return Ok(GitignoreOutcome::AlreadyPresent);
+    };
+    let fail = |e: std::io::Error| Error::internal(format!("{} に書けません: {e}", path.display()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(fail)?;
+    f.write_all(add.as_bytes()).map_err(fail)?;
+    Ok(if existing.is_none() {
+        GitignoreOutcome::Created
+    } else {
+        GitignoreOutcome::Appended
+    })
 }
 
 #[cfg(test)]
@@ -324,5 +398,65 @@ mod tests {
         let t: toml::Table = config_toml(&d).parse().unwrap();
         assert_eq!(t["docs"]["dirs"][0].as_str(), Some("a\"b"));
         assert_eq!(t["docs"]["public_branch"].as_str(), Some("x\\y"));
+    }
+
+    #[test]
+    fn gitignore_addition_cases() {
+        let l = LOCAL_CONFIG_FILE;
+        assert_eq!(gitignore_addition(None), Some(format!("{l}\n")));
+        assert_eq!(gitignore_addition(Some("")), Some(format!("{l}\n")));
+        assert_eq!(
+            gitignore_addition(Some("target/\n")),
+            Some(format!("{l}\n"))
+        );
+        assert_eq!(
+            gitignore_addition(Some("target/")),
+            Some(format!("\n{l}\n"))
+        );
+        assert_eq!(
+            gitignore_addition(Some("target/\r\n")),
+            Some(format!("{l}\r\n"))
+        );
+        assert_eq!(
+            gitignore_addition(Some("a\r\nb")),
+            Some(format!("\r\n{l}\r\n"))
+        );
+        assert_eq!(gitignore_addition(Some(&format!("a\n{l}\n"))), None);
+        assert_eq!(gitignore_addition(Some(&format!("/{l}\n"))), None);
+        assert_eq!(gitignore_addition(Some(&format!("a\r\n  {l}  \r\n"))), None);
+        assert_eq!(gitignore_addition(Some(&format!("{l}\r"))), None);
+        assert_eq!(
+            gitignore_addition(Some(&format!("# {l}\n"))),
+            Some(format!("{l}\n"))
+        );
+    }
+
+    #[test]
+    fn ensure_gitignore_creates_appends_and_skips() {
+        let l = LOCAL_CONFIG_FILE;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join(GITIGNORE_FILE);
+        assert_eq!(
+            ensure_gitignore(tmp.path()).unwrap(),
+            GitignoreOutcome::Created
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{l}\n"));
+
+        std::fs::write(&p, "target/\n").unwrap();
+        assert_eq!(
+            ensure_gitignore(tmp.path()).unwrap(),
+            GitignoreOutcome::Appended
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            format!("target/\n{l}\n")
+        );
+
+        assert_eq!(
+            ensure_gitignore(tmp.path()).unwrap(),
+            GitignoreOutcome::AlreadyPresent
+        );
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.lines().filter(|x| *x == l).count(), 1);
     }
 }
