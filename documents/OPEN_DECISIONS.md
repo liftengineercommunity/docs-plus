@@ -3,7 +3,7 @@
 設計書（[SPEC.md](SPEC.md)、[MCP_DESIGN.md](MCP_DESIGN.md)、[DB_DESIGN.md](DB_DESIGN.md)、[SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)、[SPEC_DIFF.md](SPEC_DIFF.md)）を読み合わせて、実装に入る前に決めることを1か所にまとめたものです。docs- の移植（[PR #11](https://github.com/liftengineercommunity/docs-plus/pull/11)）で moto が決めたこと（PR #11 の `documents/DECISIONS.md`）も、11番以降に取り込んでいます。
 
 - 各項目に「どの段階の実装を止めるか」と提案を付けています。段階は SPEC 第8章の作る順（①読む → ②書く → ③検知 → ④取り込み）です。
-- 決まったら、該当する設計書を直し、この表の「状態」を更新します。すべて決まったらこのファイルは消します。
+- 決まったら、該当する設計書を直し、この表の「状態」を更新します。すべて決まっても、このファイルは消さずに残します（コードのコメントが `OPEN_DECISIONS #15` のように番号で参照しているため）。
 - 決めることはこのファイルに集めます。DECISIONS.md と二重に持つと食い違うため、DECISIONS.md の項目もここで状態を管理します。
 
 ---
