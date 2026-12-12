@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod config;
+pub mod conflict;
 pub mod docs;
 pub mod error;
 pub mod frontmatter;
