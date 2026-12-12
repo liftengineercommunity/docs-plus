@@ -82,7 +82,32 @@ pub struct InitReport {
     pub docs_dir_arg_unused: bool,
     /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
     pub ignore_warnings: Vec<String>,
-    // #19 で `pub prereqs: Prereqs` を足す
+    /// 導入の前提の確認（SPEC 5.9 の ①②）
+    pub prereqs: Prereqs,
+}
+
+/// 前提の確認（SPEC 5.9 の ①②）で分かったこと。git を呼んで集め、表示は `prereq_lines` で作る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prereqs {
+    /// 確かめに使った公開ブランチ（設定を読めればその値、読めなければ自動判定の値）
+    pub public_branch: String,
+    /// どこかの ref にコミットが1つ以上ある
+    pub has_commits: bool,
+    /// ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）がある。読み書きの基準（OPEN_DECISIONS #20）
+    pub local_public: bool,
+    /// origin の公開ブランチ（`refs/remotes/origin/<公開ブランチ>`）がある（直近の fetch の時点）
+    pub origin_public: bool,
+    /// remote の origin がある
+    pub has_origin: bool,
+    /// 設定ファイルを読めなかった理由（`Config::load` のエラーの文）。読めたら None
+    pub config_error: Option<String>,
+}
+
+impl Prereqs {
+    /// 確かめられる前提がすべて済んでいるか（コミット・ローカルの公開ブランチ・origin・設定ファイル）。
+    pub fn ok(&self) -> bool {
+        self.has_commits && self.local_public && self.has_origin && self.config_error.is_none()
+    }
 }
 
 /// init を実行する。エラーになるのは、リポジトリの外・`--docs-dir` が不正・ファイルを読み書きできないときだけ。
@@ -120,13 +145,41 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
     let docs_dir_arg_unused =
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
+    let prereqs = check_prereqs(&git, o);
     Ok(InitReport {
         root,
         config,
         gitignore,
         docs_dir_arg_unused,
         ignore_warnings,
+        prereqs,
     })
+}
+
+/// 前提を確かめる。`Config::load` が失敗しても止めず、理由を持って自動判定の公開ブランチで続ける。
+/// 設定ファイルを作った後に呼ぶ（作ったばかりの `config.toml` も含めて、docs+ が実際に使う値で確かめる）。
+fn check_prereqs(git: &Git, o: &Overrides) -> Prereqs {
+    let (cfg, config_error) = match Config::load(o) {
+        Ok(cfg) => (cfg, None),
+        Err(e) => (
+            probe_config(git, &detect_public_branch(git).0),
+            Some(e.message),
+        ),
+    };
+    Prereqs {
+        public_branch: cfg.public_branch.clone(),
+        has_commits: has_commits(git),
+        local_public: cfg.read_ref().is_some(),
+        origin_public: git.resolve_commit(&cfg.origin_public_ref()).is_some(),
+        has_origin: git.remote_url(REMOTE).is_some(),
+        config_error,
+    }
+}
+
+/// どこかの ref にコミットが1つ以上あるか（`git rev-list -n 1 --all`。無ければ空を返す）。
+fn has_commits(git: &Git) -> bool {
+    git.text(&["rev-list", "-n", "1", "--all"])
+        .is_ok_and(|s| !s.is_empty())
 }
 
 /// origin/HEAD が指すブランチ。無ければ main。`Config::load` と同じ判定。
@@ -638,6 +691,19 @@ mod tests {
             gitignore,
             docs_dir_arg_unused: false,
             ignore_warnings: Vec::new(),
+            prereqs: ok_prereqs(),
+        }
+    }
+
+    /// 前提がすべて済んだ値。
+    fn ok_prereqs() -> Prereqs {
+        Prereqs {
+            public_branch: "main".into(),
+            has_commits: true,
+            local_public: true,
+            origin_public: true,
+            has_origin: true,
+            config_error: None,
         }
     }
 
@@ -791,5 +857,61 @@ mod tests {
             .unwrap();
         assert!(line.contains(".docs-plus/config.toml"), "{line}");
         assert!(!line.contains(".gitignore"), "{line}");
+    }
+
+    fn prereqs_of(repo: &Path) -> Prereqs {
+        run(&ov(repo)).unwrap().prereqs
+    }
+
+    #[test]
+    fn prereqs_in_complete_repo() {
+        let repo = TestRepo::new();
+        assert_eq!(prereqs_of(&repo.clone), ok_prereqs());
+    }
+
+    #[test]
+    fn prereqs_in_empty_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            prereqs_of(tmp.path()),
+            Prereqs {
+                public_branch: "main".into(),
+                has_commits: false,
+                local_public: false,
+                origin_public: false,
+                has_origin: false,
+                config_error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn prereqs_survive_broken_config() {
+        let repo = TestRepo::new();
+        let p = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\ndirz = []\n").unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(r.config, ConfigOutcome::AlreadyExists);
+        let e = r.prereqs.config_error.as_deref().unwrap();
+        assert!(e.contains("config.toml"), "{e}");
+        assert_eq!(r.prereqs.public_branch, "main");
+        assert!(r.prereqs.has_commits);
+        assert!(r.prereqs.has_origin);
+    }
+
+    #[test]
+    fn prereqs_follow_configured_public_branch() {
+        let repo = TestRepo::new();
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:release"]);
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        let p = repo.clone.join(LOCAL_CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\npublic_branch = \"release\"\n").unwrap();
+        let pr = prereqs_of(&repo.clone);
+        assert_eq!(pr.public_branch, "release");
+        assert!(!pr.local_public);
+        assert!(pr.origin_public);
     }
 }
