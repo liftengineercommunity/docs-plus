@@ -102,7 +102,9 @@ impl DocsPlus {
         let git = &self.cfg.git;
         let public = &self.cfg.public_branch;
 
-        let (fetch_error, origin) = self.fetch_origin(&lock)?;
+        // dry_run は origin の main を変えない（検索の行動の記録は push しない）
+        let (fetch_error, origin) =
+            self.fetch_origin_with(&lock, crate::state::now_ms(), !dry_run)?;
         if let Some(e) = fetch_error {
             return Err(Error::new(
                 Code::Git,
