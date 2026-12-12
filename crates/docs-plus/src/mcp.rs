@@ -335,7 +335,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
         "get" => {
             let p: GetParams = parse(args)?;
             let (r, _) = dp.get(&p)?;
-            envelope(dp, serde_json::to_value(r)?, None)
+            let out = envelope(dp, serde_json::to_value(&r)?, None)?;
+            // 開いた文書の記録。失敗しても get の結果は変えない（warn ログだけ）。
+            dp.record_get(crate::analytics::Actor::Ai, &p, &r, crate::state::now_ms());
+            Ok(out)
         }
         "status" => {
             let (s, _) = dp.status()?;

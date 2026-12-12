@@ -372,4 +372,110 @@ mod tests {
         }
         assert_eq!(tip(&repo), Some(commit));
     }
+
+    fn mcp_get(dp: &DocsPlus, v: serde_json::Value) -> serde_json::Value {
+        let args = v.as_object().unwrap().clone();
+        crate::mcp::call(dp, "get", &args).unwrap()
+    }
+
+    fn today_ai_open(repo: &TestRepo) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&log_json(repo)).unwrap();
+        let today = day_key(day_index(crate::state::now_ms()));
+        v["days"][today.as_str()]["ai"]["open"]
+            .as_array()
+            .map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn mcp_get_records_open_without_touching_checkout() {
+        let repo = repo();
+        let dp = open(&repo);
+        let branch_before = git(&repo.clone, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let head_before = git(&repo.clone, &["rev-parse", "HEAD"]);
+        mcp_get(&dp, serde_json::json!({ "paths": ["ops/release.md"] }));
+        assert_eq!(today_ai_open(&repo), vec!["ops/release.md".to_string()]);
+        assert_eq!(
+            git(&repo.clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            branch_before
+        );
+        assert_eq!(git(&repo.clone, &["rev-parse", "HEAD"]), head_before);
+        assert!(
+            git(&repo.clone, &["status", "--porcelain"])
+                .trim()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mcp_get_again_keeps_one_entry_and_tip() {
+        let repo = repo();
+        let dp = open(&repo);
+        let first = mcp_get(&dp, serde_json::json!({ "paths": ["ops/release.md"] }));
+        let t1 = tip(&repo);
+        assert!(t1.is_some());
+        let blob = first["result"]["docs"][0]["blob"].as_str().unwrap();
+        mcp_get(
+            &dp,
+            serde_json::json!({ "paths": ["ops/release.md"], "force": true }),
+        );
+        mcp_get(
+            &dp,
+            serde_json::json!({
+                "paths": ["ops/release.md"],
+                "if_not_changed_since": { "ops/release.md": blob }
+            }),
+        );
+        assert_eq!(today_ai_open(&repo), vec!["ops/release.md".to_string()]);
+        assert_eq!(tip(&repo), t1);
+    }
+
+    #[test]
+    fn broken_record_does_not_change_get_result() {
+        let repo = repo();
+        let dp = open(&repo);
+        let args = serde_json::json!({ "paths": ["ops/oncall.md"] });
+        // 記録の無い状態で同じ get を先に取っておく（記録は ops/release.md だけ）。
+        let clean = mcp_get(&dp, args.clone());
+        // 記録のブランチを、JSON でない木に差し替えて壊す。
+        let bad = {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    c.stdin.take().unwrap().write_all(b"{ broken")?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let mk = Command::new("git")
+            .arg("-C")
+            .arg(&repo.clone)
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(format!("100644 blob {bad}\tTest-User.json\n").as_bytes())?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        let tree = String::from_utf8_lossy(&mk.stdout).trim().to_string();
+        let commit = git(&repo.clone, &["commit-tree", &tree, "-m", "broken"]);
+        git(
+            &repo.clone,
+            &["update-ref", "refs/heads/docs-plus-analytics", &commit],
+        );
+        let after = mcp_get(&dp, args);
+        assert_eq!(after["result"], clean["result"]);
+        assert_eq!(tip(&repo), Some(commit));
+    }
 }

@@ -260,6 +260,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ..Default::default()
             };
             let (r, as_of) = dp.get(&p)?;
+            // 開いた文書の記録。失敗しても get の結果は変えない（warn ログだけ）。
+            dp.record_get(
+                docs_plus::analytics::Actor::Human,
+                &p,
+                &r,
+                docs_plus::state::now_ms(),
+            );
             if as_json {
                 json(&r, &as_of)?;
             } else {
