@@ -48,6 +48,38 @@ pub(crate) struct Folded {
     pub body: String,
 }
 
+/// 概要層（SPEC 4章の原則1）。一覧・検索結果・似ている文書で共通に使う。
+#[derive(Debug, Clone, Serialize)]
+pub struct DocSummary {
+    pub path: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub summary: String,
+    /// 最終コミット日時（UNIX 秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    /// `status: archived` の文書か（archived のときだけ出す）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// frontmatter などに問題があるか（あるときだけ出す。中身は audit で見る）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_issues: bool,
+}
+
+impl Doc {
+    pub fn summary(&self) -> DocSummary {
+        DocSummary {
+            path: self.path.clone(),
+            title: self.meta.title.clone(),
+            tags: self.meta.tags.clone(),
+            summary: self.meta.summary.clone(),
+            updated_at: self.updated_at,
+            archived: self.meta.archived(),
+            has_issues: !self.issues.is_empty(),
+        }
+    }
+}
+
 /// 索引に入れなかった文書。
 #[derive(Debug, Clone, Serialize)]
 pub struct Skipped {

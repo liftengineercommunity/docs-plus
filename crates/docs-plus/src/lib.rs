@@ -7,4 +7,5 @@ pub mod git;
 pub mod index;
 pub mod paths;
 pub mod rules;
+pub mod search;
 pub mod text;
