@@ -58,6 +58,8 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 導入する: .docs-plus/config.toml を作り、.gitignore に .docs-plus/config.local.toml を足す（すでにあれば触らない）
+    Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
         query: Vec<String>,
@@ -165,6 +167,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         repo: cli.repo,
         docs_dir: cli.docs_dir,
     };
+    if let Command::Init = cli.command {
+        let report = docs_plus::init::run(&overrides)?;
+        print!("{}", docs_plus::init::render(&report));
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Mcp = cli.command {
         docs_plus::mcp::serve(overrides)?;
         return Ok(ExitCode::SUCCESS);
@@ -410,6 +417,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Command::Init => unreachable!(),
         Command::Mcp => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)

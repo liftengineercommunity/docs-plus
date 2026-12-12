@@ -245,6 +245,83 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
     })
 }
 
+/// 結果を表示用の文字列にする（節ごとの行を空行でつなぐ。最後は改行で終わる）。
+pub fn render(r: &InitReport) -> String {
+    let sections: Vec<Vec<String>> = vec![
+        vec![format!("docs+ init: {}", r.root.display())],
+        files_lines(r),
+    ];
+    let mut out = sections
+        .iter()
+        .map(|lines| lines.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    out.push('\n');
+    out
+}
+
+fn docs_dir_label(d: &Detected) -> String {
+    let dir = if d.docs_dir.is_empty() {
+        "リポジトリ全体".to_string()
+    } else {
+        format!("{}/", d.docs_dir)
+    };
+    let from = match d.docs_dir_from {
+        DocsDirFrom::Arg => "--docs-dir の値",
+        DocsDirFrom::Found => "自動で見つけました",
+        DocsDirFrom::Default => "見つからないので既定",
+    };
+    format!("{dir}（{from}）")
+}
+
+fn branch_label(d: &Detected) -> String {
+    let from = match d.branch_from {
+        BranchFrom::OriginHead => "origin/HEAD が指すブランチ",
+        BranchFrom::Default => "origin/HEAD が無いので既定",
+    };
+    format!("{}（{from}）", d.public_branch)
+}
+
+/// 「設定ファイル」の節の行。
+fn files_lines(r: &InitReport) -> Vec<String> {
+    let mut lines = vec!["設定ファイル:".to_string()];
+    let mut changed = false;
+    match &r.config {
+        ConfigOutcome::Created(d) => {
+            changed = true;
+            lines.push(format!("  作りました: {CONFIG_FILE}"));
+            lines.push(format!("    文書フォルダ: {}", docs_dir_label(d)));
+            lines.push(format!("    公開ブランチ: {}", branch_label(d)));
+        }
+        ConfigOutcome::AlreadyExists => lines.push(format!(
+            "  作りませんでした: {CONFIG_FILE} はすでにあります（上書きしません）"
+        )),
+    }
+    match r.gitignore {
+        GitignoreOutcome::Created => {
+            changed = true;
+            lines.push(format!(
+                "  作りました: {GITIGNORE_FILE}（{LOCAL_CONFIG_FILE} の1行）"
+            ));
+        }
+        GitignoreOutcome::Appended => {
+            changed = true;
+            lines.push(format!(
+                "  足しました: {GITIGNORE_FILE} に {LOCAL_CONFIG_FILE}"
+            ));
+        }
+        GitignoreOutcome::AlreadyPresent => lines.push(format!(
+            "  足しませんでした: {GITIGNORE_FILE} にはすでに {LOCAL_CONFIG_FILE} があります"
+        )),
+    }
+    if changed {
+        lines.push(format!(
+            "  作ったファイル・足した行はコミットしてください（{CONFIG_FILE} はチームで共通の設定です）"
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +535,48 @@ mod tests {
         );
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.lines().filter(|x| *x == l).count(), 1);
+    }
+
+    fn sample_report(config: ConfigOutcome, gitignore: GitignoreOutcome) -> InitReport {
+        InitReport {
+            root: PathBuf::from("/tmp/work"),
+            config,
+            gitignore,
+        }
+    }
+
+    #[test]
+    fn render_shows_created_files_and_values() {
+        let d = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Found,
+            public_branch: "main".into(),
+            branch_from: BranchFrom::OriginHead,
+        };
+        let out = render(&sample_report(
+            ConfigOutcome::Created(d),
+            GitignoreOutcome::Appended,
+        ));
+        for want in [
+            "作りました: .docs-plus/config.toml",
+            "文書フォルダ: documents/（自動で見つけました）",
+            "公開ブランチ: main（origin/HEAD が指すブランチ）",
+            "足しました:",
+            "コミットしてください",
+        ] {
+            assert!(out.contains(want), "{want} が無い:\n{out}");
+        }
+        assert!(out.ends_with('\n'));
+    }
+
+    #[test]
+    fn render_shows_existing_files() {
+        let out = render(&sample_report(
+            ConfigOutcome::AlreadyExists,
+            GitignoreOutcome::AlreadyPresent,
+        ));
+        assert!(out.contains("すでにあります"), "{out}");
+        assert!(out.contains("足しませんでした"), "{out}");
+        assert!(!out.contains("コミットしてください"), "{out}");
     }
 }
