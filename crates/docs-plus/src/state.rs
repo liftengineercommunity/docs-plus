@@ -1,9 +1,10 @@
 //! ローカルの状態データ（SQLite・WAL）。clone ごとに `.git/docs-plus/state.sqlite3` に置く（リポジトリには入らない）。
 //!
-//! - v1: [documents/db_schema.sql](../../../documents/db_schema.sql) をそのまま流す（DB_DESIGN と実装を1つにする）。
-//! - v2: 食い違いの判断（`conflict`）と書く前の確認（`write_check`）。OPEN_DECISIONS #4 の提案どおり。
+//! [documents/db_schema.sql](../../../documents/db_schema.sql) をそのまま流す（DB_DESIGN と実装を1つにする）。
+//! テーブルは足さない（OPEN_DECISIONS #4）。食い違いは `.git/docs-plus/conflicts/` のファイル、
+//! `check_token` は保存しないハッシュで持つ。
 //!
-//! 状態データは「コピー」で、消えても作り直せる（SPEC 原則5）。失うのは食い違いの判断の途中経過だけ。
+//! 状態データは「コピー」で、消えても作り直せる（SPEC 原則5）。
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,48 +15,6 @@ use serde::Serialize;
 use crate::error::Result;
 
 const SCHEMA_V1: &str = include_str!("../../../documents/db_schema.sql");
-
-const SCHEMA_V2: &str = "
-BEGIN IMMEDIATE;
-
--- 文書どうしの食い違い。AI が見つけて記録し、判断は人間が行う（MCP_DESIGN 5章）
-CREATE TABLE conflict (
-    id INTEGER PRIMARY KEY,
-    path_new TEXT NOT NULL CHECK (length(path_new) > 0),
-    path_old TEXT NOT NULL CHECK (length(path_old) > 0),
-    -- 判断したときのそれぞれの blob。どちらかの内容が変わったら判断は無効（また聞く）
-    blob_new TEXT,
-    blob_old TEXT,
-    description TEXT NOT NULL CHECK (length(description) > 0),
-    -- NULL は判断待ち。defer は保留（判断待ちのまま残る）
-    decision TEXT CHECK (decision IN ('align_old', 'keep_both', 'drop_new', 'defer')),
-    note TEXT,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    decided_at_ms INTEGER CHECK (decided_at_ms >= 0),
-    CHECK (path_new <> path_old),
-    CHECK ((decision IS NULL) = (decided_at_ms IS NULL))
-) STRICT;
-
-CREATE INDEX conflict_open ON conflict (path_new, path_old)
-    WHERE decision IS NULL OR decision = 'defer';
-
--- 書く前の確認（MCP_DESIGN 4章）。check_token は1時間有効
-CREATE TABLE write_check (
-    token TEXT PRIMARY KEY,
-    op TEXT NOT NULL CHECK (op IN ('add', 'update', 'delete')),
-    -- 書こうとしている内容の指紋。内容が変わったら token は使えない
-    args_hash TEXT NOT NULL,
-    -- align_old のとき、同じ group の後続の書き込みにも使える
-    group_name TEXT,
-    -- 確認を求めた候補のパス（JSON の配列）
-    candidates TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
-) STRICT;
-
-PRAGMA user_version = 2;
-
-COMMIT;
-";
 
 /// 書き込み系がロックを待つ時間（OPEN_DECISIONS #6）。
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,9 +50,6 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(SCHEMA_V1)?;
-    }
-    if version < 2 {
-        conn.execute_batch(SCHEMA_V2)?;
     }
     Ok(())
 }
@@ -176,7 +132,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 1);
         assert_eq!(fetch_state(&conn).unwrap().status, "not_yet");
 
         let head = "a".repeat(40);

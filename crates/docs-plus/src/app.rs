@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::config::{Config, Overrides};
-use crate::conflict::{self, Conflict};
+use crate::conflict::{Conflict, ConflictStore};
 use crate::docs::{self, GetParams, GetResult};
 use crate::error::{Error, Result};
 use crate::index::Index;
@@ -24,7 +24,7 @@ use crate::{audit, config};
 pub struct AsOf {
     /// 読み取りに使った公開ブランチのコミット（公開ブランチが無ければ None）
     pub commit: Option<String>,
-    /// そのコミットの ref（refs/remotes/origin/main など）
+    /// そのコミットの ref（ローカルの公開ブランチ。refs/heads/main など）
     #[serde(rename = "ref")]
     pub ref_name: Option<String>,
     /// 直近の fetch が終わった時刻（ISO 8601、UTC）
@@ -80,18 +80,22 @@ pub struct Status {
     pub docs_dir_source: &'static str,
     pub public_branch: String,
     pub user: String,
-    /// 読み込んだ設定ファイル（無ければ null）
-    pub config_file: Option<String>,
+    /// 読み込んだ設定ファイル（`.docs-plus/config.toml`・`.docs-plus/config.local.toml` のうち、あったもの）
+    pub config_files: Vec<String>,
     pub docs: DocCounts,
     /// 未解決（判断待ち・保留）の食い違い。今の作業より先にメンバーに聞き直す
     pub open_conflicts: Vec<Conflict>,
     /// 自分のブランチ（docs+ が書き込んだもの）の stage 別の件数
     pub my_branches: crate::write::BranchCounts,
+    /// origin の公開ブランチがローカルより何コミット先にあるか（直近の fetch の時点。どちらかが無ければ null）。
+    /// 先にあれば、利用者に伝えて、了承を得てから sync で進める（OPEN_DECISIONS #13・#21）
+    pub origin_ahead: Option<crate::sync::OriginAhead>,
 }
 
 pub struct DocsPlus {
     pub cfg: Config,
     conn: Mutex<Connection>,
+    conflicts: ConflictStore,
     index: Mutex<Arc<Index>>,
 }
 
@@ -105,10 +109,16 @@ impl DocsPlus {
     /// 状態 DB を指定して開く（テスト用）。
     pub fn with_db(cfg: Config, conn: Connection) -> Result<Self> {
         Ok(Self {
+            conflicts: ConflictStore::new(&cfg.state_dir()?),
             cfg,
             conn: Mutex::new(conn),
             index: Mutex::new(Arc::new(Index::default())),
         })
+    }
+
+    /// 食い違いの記録（`.git/docs-plus/conflicts/`）。
+    pub fn conflicts(&self) -> &ConflictStore {
+        &self.conflicts
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -181,18 +191,19 @@ impl DocsPlus {
 
     pub fn status(&self) -> Result<(Status, AsOf)> {
         let idx = self.index()?;
-        let open_conflicts = self.with_conn(conflict::open_conflicts)?;
+        let open_conflicts = self.conflicts.open_conflicts()?;
         let status = Status {
             repo: self.cfg.git.root().display().to_string(),
             docs_dir: self.cfg.docs_dir.clone(),
             docs_dir_source: self.cfg.docs_dir_source,
             public_branch: self.cfg.public_branch.clone(),
             user: self.cfg.user.clone(),
-            config_file: self
+            config_files: self
                 .cfg
-                .config_file
-                .as_ref()
-                .map(|p: &PathBuf| p.display().to_string()),
+                .config_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
             docs: DocCounts {
                 total: idx.docs.len(),
                 with_issues: idx.docs.iter().filter(|d| !d.issues.is_empty()).count(),
@@ -201,14 +212,15 @@ impl DocsPlus {
                 skipped: idx.skipped.len(),
             },
             open_conflicts,
-            my_branches: self.my_branches(&idx)?,
+            my_branches: self.my_branches()?,
+            origin_ahead: self.origin_ahead()?,
         };
         Ok((status, self.as_of(&idx)?))
     }
 
-    /// 設定ファイルの場所（`docs+ status` の案内用）。
-    pub fn config_file_path(&self) -> PathBuf {
-        self.cfg.git.root().join(config::CONFIG_FILE)
+    /// 設定ファイルの場所（`docs+ status` の案内用）。共通・人ごとの順。
+    pub fn config_file_paths(&self) -> [PathBuf; 2] {
+        [config::CONFIG_FILE, config::LOCAL_CONFIG_FILE].map(|f| self.cfg.git.root().join(f))
     }
 }
 

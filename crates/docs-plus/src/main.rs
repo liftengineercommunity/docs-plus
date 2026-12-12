@@ -105,6 +105,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// ローカルの公開ブランチを origin に ff-only で追いつかせる（作業ブランチと作業ツリーには触らない）
+    Sync {
+        /// 進められるかを調べるだけで、進めない
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// MCP サーバー（stdio）を起動する。AI クライアントから子プロセスとして起動する
     Mcp,
 }
@@ -282,12 +290,30 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("リポジトリ: {}", s.repo);
                 println!("文書フォルダ: {}/（{}）", s.docs_dir, s.docs_dir_source);
                 println!("公開ブランチ: {} / 利用者: {}", s.public_branch, s.user);
-                println!(
-                    "設定ファイル: {}",
-                    s.config_file
-                        .clone()
-                        .unwrap_or_else(|| format!("なし（{}）", dp.config_file_path().display()))
-                );
+                if s.config_files.is_empty() {
+                    let [shared, local] = dp.config_file_paths();
+                    println!(
+                        "設定ファイル: なし（{} / {}）",
+                        shared.display(),
+                        local.display()
+                    );
+                } else {
+                    println!("設定ファイル: {}", s.config_files.join(" / "));
+                }
+                if let Some(a) = &s.origin_ahead
+                    && (a.commits > 0 || a.local_only_commits > 0)
+                {
+                    println!(
+                        "origin の {} がローカルより {} コミット先にあります（うち文書の変更 {} 件）。sync で取り込めます",
+                        s.public_branch, a.commits, a.doc_commits
+                    );
+                    if a.local_only_commits > 0 {
+                        println!(
+                            "  ローカルの {} に origin に無いコミットが {} 件あります（sync は止まります）",
+                            s.public_branch, a.local_only_commits
+                        );
+                    }
+                }
                 println!(
                     "文書: {} 件（問題あり {} / archived {} / .docsplusignore {} / 読めない {}）",
                     s.docs.total,
@@ -345,6 +371,43 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             if !r.ok() {
                 return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Sync {
+            dry_run,
+            json: as_json,
+        } => {
+            let r = dp.sync(dry_run)?;
+            let idx = dp.index()?;
+            let as_of = dp.as_of(&idx)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                let short = |o: &str| o.chars().take(8).collect::<String>();
+                let from = r
+                    .from
+                    .as_deref()
+                    .map(short)
+                    .unwrap_or_else(|| "なし".into());
+                match r.status {
+                    "up_to_date" => println!("ローカルの公開ブランチは origin と同じです"),
+                    "dry_run" => println!(
+                        "{} → {} に進められます（{} コミット・うち文書の変更 {} 件・{}）",
+                        from,
+                        short(&r.to),
+                        r.ahead.commits,
+                        r.ahead.doc_commits,
+                        r.method
+                    ),
+                    _ => println!(
+                        "{} → {} に進めました（{} コミット・うち文書の変更 {} 件）",
+                        from,
+                        short(&r.to),
+                        r.ahead.commits,
+                        r.ahead.doc_commits
+                    ),
+                }
             }
         }
         Command::Mcp => unreachable!(),

@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::DocsPlus;
 use crate::config::Overrides;
-use crate::conflict::{self, Conflict, Decision};
+use crate::conflict::{Conflict, Decision};
 use crate::docs::GetParams;
 use crate::error::{Code, Error, Result};
 use crate::search::{ListParams, SearchParams};
@@ -45,7 +45,7 @@ my_branches に merged_on_origin（マージ済み）や local_only（未 push�
 update / delete には、get で読んだときの blob を base として渡してください。複数の文書にまたがる整合の変更は、同じ group を付けると1つの PR にまとまります。\
 reason に変更理由を書いてください（PR の説明になります）。\n\
 4. 書いた後は、結果の state.stage を見て「レビュー待ちです（pushed）。まだ正本ではありません」のように伝えてください。「書いた」と「正本になった」を混同させないでください。\n\
-5. 食い違いの判断、ローカルへの取り込み（git pull など）は、メンバーの了承なしに行わないでください。\n\
+5. 食い違いの判断、ローカルの公開ブランチへの取り込み（sync）は、メンバーの了承なしに行わないでください。status の origin_ahead で origin が先に進んでいると分かったら、メンバーに伝えてください。\n\
 6. 実装や調査が一区切りしたら、決まったこと・分かったことに関係する文書の更新（または新しい文書）をメンバーに提案してください。\n\
 7. 秘密情報（トークン・パスワード・秘密鍵など）は文書に書かないでください。書こうとすると拒否されます。例として示すときはダミー（<API_KEY> など）にしてください。\n\
 すべての応答の as_of は、どの時点の情報かを示します。fetch_status が failed のときや古いときは、回答にそのことを添えてください。";
@@ -147,7 +147,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）を返す。最初に呼ぶ。",
+            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）を返す。最初に呼ぶ。",
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -255,6 +255,17 @@ pub fn tools() -> Vec<Tool> {
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
+        tool(
+            "sync",
+            "ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める（読み書きの基準が新しくなる）。作業ブランチへの取り込み（merge / rebase）はしない。status の origin_ahead で先にあると分かったら、メンバーに伝えて了承を得てから呼ぶ。進められない（ローカルの公開ブランチに自分のコミットがある・公開ブランチをチェックアウトしていて未コミットの変更がある）ときは止めて手順を返すので、それをメンバーに示す。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "description": "true なら進められるかを調べるだけで、進めない" }
+                }
+            }),
+            destructive(),
+        ),
     ]
 }
 
@@ -263,6 +274,12 @@ struct ReportArgs {
     path_new: String,
     path_old: String,
     description: String,
+}
+
+#[derive(Deserialize)]
+struct SyncArgs {
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Deserialize)]
@@ -341,6 +358,14 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                     s.my_branches.local_only
                 ));
             }
+            if let Some(a) = &s.origin_ahead
+                && a.commits > 0
+            {
+                steps.push(format!(
+                    "origin の公開ブランチがローカルより {} コミット先にあります（うち文書の変更 {} 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください",
+                    a.commits, a.doc_commits
+                ));
+            }
             if s.docs.with_issues > 0 {
                 steps.push(format!(
                     "作法に合わない文書が {} 件あります。作業の後に audit で中身を見て、直すことを提案してもよいです",
@@ -378,14 +403,24 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 ))
             })?;
             let idx = dp.index()?;
-            let c = dp.with_conn(|conn| {
-                conflict::resolve_conflict(conn, &idx, a.id, decision, a.note.as_deref())
-            })?;
+            let c = dp
+                .conflicts()
+                .resolve(&idx, a.id, decision, a.note.as_deref())?;
             let next = decision.next_step(&c);
             envelope(dp, serde_json::to_value(c)?, Some(next))
         }
+        "sync" => {
+            let a: SyncArgs = parse(args)?;
+            let r = dp.sync(a.dry_run)?;
+            let next = match r.status {
+                "synced" => Some("ローカルの公開ブランチを進めました。以降の search / get は新しい内容を読みます".to_string()),
+                "dry_run" => Some("進められます。メンバーの了承を得てから dry_run なしで呼んでください".to_string()),
+                _ => None,
+            };
+            envelope(dp, serde_json::to_value(r)?, next)
+        }
         "list_conflicts" => {
-            let list = dp.with_conn(conflict::open_conflicts)?;
+            let list = dp.conflicts().open_conflicts()?;
             let next = (!list.is_empty()).then(|| {
                 "それぞれメンバーに判断を聞き、resolve_conflict で記録してください".to_string()
             });
@@ -465,9 +500,8 @@ impl Server {
                 for p in [&a.path_new, &a.path_old] {
                     crate::paths::validate_doc_path(p)?;
                 }
-                dp.with_conn(|conn| {
-                    conflict::open_conflict(conn, &a.path_new, &a.path_old, &a.description)
-                })
+                dp.conflicts()
+                    .open(&a.path_new, &a.path_old, &a.description)
             })
             .await?;
 
@@ -493,15 +527,7 @@ impl Server {
                         let resolved = self
                             .blocking(move |dp| {
                                 let idx = dp.index()?;
-                                dp.with_conn(|conn| {
-                                    conflict::resolve_conflict(
-                                        conn,
-                                        &idx,
-                                        id,
-                                        decision,
-                                        note.as_deref(),
-                                    )
-                                })
+                                dp.conflicts().resolve(&idx, id, decision, note.as_deref())
                             })
                             .await?;
                         let next = decision.next_step(&resolved);
@@ -624,7 +650,8 @@ mod tests {
                 "delete",
                 "report_conflict",
                 "resolve_conflict",
-                "list_conflicts"
+                "list_conflicts",
+                "sync"
             ]
         );
         for t in &tools {

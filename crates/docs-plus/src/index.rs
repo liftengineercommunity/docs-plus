@@ -2,7 +2,7 @@
 //! 公開ブランチのコミットから git オブジェクトを読んでメモリに持つ。
 //!
 //! - 作業ツリーの未コミットの編集や、書き込み中の状態に左右されない。
-//! - `.docsplusignore`（文書フォルダの直下、gitignore と同じ書き方）に当たる文書は読まない（DECISIONS 7章）。
+//! - `.docsplusignore`（文書フォルダの直下、gitignore と同じ書き方）に当たる文書は読まない（OPEN_DECISIONS #15）。
 //! - frontmatter が読めない文書は索引から外して警告する（SPEC 5.8）。frontmatter が無い・項目が
 //!   足りない文書は、補ったうえで索引に入れ、`issues` に記録する（audit で直す）。
 

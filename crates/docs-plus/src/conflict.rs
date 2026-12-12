@@ -2,13 +2,19 @@
 //!
 //! AI は食い違いを見つけても自分で直さない。`report_conflict` で記録し、判断は人間が行う。
 //!
-//! - 判断の記録はローカルの状態 DB に置く。PR の説明（コミットメッセージ）にも固定フォーマットで残る。
-//! - `keep_both` だけはリポジトリの `.docs-plus/decisions/<ペアのハッシュ>.yml` に判断ごとに1ファイルで置き、
-//!   同じ PR に含める。マージされれば全員に届き、別のメンバーが同じ組を聞かれなくなる。
+//! 保存先（OPEN_DECISIONS #4。SQLite にはテーブルを足さない）:
+//!
+//! - 食い違いは1件ずつ `.git/docs-plus/conflicts/<id>.yml` にローカルのファイルとして置く（コミットしない）。
+//! - 判断が書き込みのコミットメッセージ（固定フォーマット）に残った時点で、ファイルを消す。
+//!   `keep_both` はリポジトリの `.docs-plus/decisions/<ペアのハッシュ>.yml` に移して同じ PR に含める。
+//!   マージされれば全員に届き、別のメンバーが同じ組を聞かれなくなる。
+//! - `drop_new` は書き込まないのでコミットに残らない。判断した時点で消す。
+//! - `status` の `open_conflicts` は、このフォルダのうち判断待ち・保留のファイルを数える。
 
 use std::collections::HashSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -88,7 +94,7 @@ impl Decision {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conflict {
     pub id: i64,
     /// 新しく書こうとした側
@@ -96,129 +102,243 @@ pub struct Conflict {
     /// 既存の側
     pub path_old: String,
     pub description: String,
-    /// open（判断待ち・保留）/ resolved
+    /// open（判断待ち・保留）/ resolved。ファイルには書かず、decision から決める
+    #[serde(skip_deserializing, default = "open_status")]
     pub status: &'static str,
+    #[serde(default)]
     pub decision: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    #[serde(skip)]
+    /// 判断したときのそれぞれの blob。どちらかの内容が変わったら判断は無効（また聞く）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_new: Option<String>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_old: Option<String>,
     /// UNIX ミリ秒
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at_ms: Option<i64>,
 }
 
-const COLUMNS: &str = "id, path_new, path_old, description, decision, note, blob_new, blob_old, created_at_ms, decided_at_ms";
-
-fn from_row(r: &Row) -> rusqlite::Result<Conflict> {
-    let decision = r
-        .get::<_, Option<String>>(4)?
-        .as_deref()
-        .and_then(Decision::parse);
-    Ok(Conflict {
-        id: r.get(0)?,
-        path_new: r.get(1)?,
-        path_old: r.get(2)?,
-        description: r.get(3)?,
-        status: match decision {
-            None | Some(Decision::Defer) => "open",
-            Some(_) => "resolved",
-        },
-        decision,
-        note: r.get(5)?,
-        blob_new: r.get(6)?,
-        blob_old: r.get(7)?,
-        created_at_ms: r.get(8)?,
-        decided_at_ms: r.get(9)?,
-    })
+fn open_status() -> &'static str {
+    "open"
 }
 
-pub fn get_conflict(conn: &Connection, id: i64) -> Result<Option<Conflict>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM conflict WHERE id = ?1"),
-            [id],
-            from_row,
-        )
-        .optional()?)
+impl Conflict {
+    fn is_open(&self) -> bool {
+        matches!(self.decision, None | Some(Decision::Defer))
+    }
+
+    fn fix_status(mut self) -> Self {
+        self.status = if self.is_open() { "open" } else { "resolved" };
+        self
+    }
 }
 
-/// 食い違いを記録する。同じ組の未解決のものがあれば、それを返す（聞き直し用）。
-pub fn open_conflict(
-    conn: &Connection,
-    path_new: &str,
-    path_old: &str,
-    description: &str,
-) -> Result<Conflict> {
-    if description.trim().is_empty() {
-        return Err(Error::invalid(
-            "description（何が食い違うか）は必須です。両方の主張を短く書いてください",
-        ));
-    }
-    if path_new == path_old {
-        return Err(Error::invalid(format!(
-            "同じ文書どうしの食い違いは記録できません: {path_new}"
-        )));
-    }
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM conflict WHERE (decision IS NULL OR decision = 'defer')
-             AND ((path_new = ?1 AND path_old = ?2) OR (path_new = ?2 AND path_old = ?1))
-             ORDER BY id DESC LIMIT 1",
-            params![path_new, path_old],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let id = match existing {
-        Some(id) => id,
-        None => {
-            conn.execute(
-                "INSERT INTO conflict (path_new, path_old, description, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![path_new, path_old, description.trim(), now_ms()],
-            )?;
-            conn.last_insert_rowid()
+/// 食い違いのファイルを置くフォルダ（`.git/docs-plus/conflicts`）。
+#[derive(Debug, Clone)]
+pub struct ConflictStore {
+    dir: PathBuf,
+}
+
+impl ConflictStore {
+    /// `state_dir`（`.git/docs-plus`）の下の `conflicts/` を使う。
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("conflicts"),
         }
-    };
-    Ok(get_conflict(conn, id)?.expect("記録したばかりの食い違い"))
+    }
+
+    fn file(&self, id: i64) -> PathBuf {
+        self.dir.join(format!("{id}.yml"))
+    }
+
+    /// 最後に使った id を覚えておくファイル。消した食い違いの id を使い回さないため
+    fn seq_file(&self) -> PathBuf {
+        self.dir.with_extension("seq")
+    }
+
+    /// フォルダの中の食い違いをすべて読む（id 順）。読めないファイルは飛ばす。
+    fn all(&self) -> Result<Vec<Conflict>> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for e in entries {
+            let path = e?.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("yml") {
+                continue;
+            }
+            if let Some(c) = read_file(&path) {
+                out.push(c);
+            }
+        }
+        out.sort_by_key(|c| c.id);
+        Ok(out)
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<Conflict>> {
+        Ok(read_file(&self.file(id)))
+    }
+
+    /// 書き換える（一時ファイルに書いてから置き換える）。
+    fn save(&self, c: &Conflict) -> Result<()> {
+        let tmp = self
+            .dir
+            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
+        std::fs::write(&tmp, to_yaml(c)?)?;
+        std::fs::rename(&tmp, self.file(c.id))?;
+        Ok(())
+    }
+
+    /// 新しく置く。同じ id が既にあれば Ok(false)。
+    fn create(&self, c: &Conflict) -> Result<bool> {
+        let tmp = self
+            .dir
+            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
+        std::fs::write(&tmp, to_yaml(c)?)?;
+        // hard_link は置き先が既にあれば失敗する（途中まで書いたファイルを他のプロセスに見せない）
+        let linked = std::fs::hard_link(&tmp, self.file(c.id));
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn next_id(&self, existing: &[Conflict]) -> i64 {
+        let seq = std::fs::read_to_string(self.seq_file())
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        existing.iter().map(|c| c.id).max().unwrap_or(0).max(seq) + 1
+    }
+
+    fn remember_id(&self, id: i64) -> Result<()> {
+        let mut f = std::fs::File::create(self.seq_file())?;
+        writeln!(f, "{id}")?;
+        Ok(())
+    }
+
+    /// 食い違いを記録する。同じ組の未解決のものがあれば、それを返す（聞き直し用）。
+    pub fn open(&self, path_new: &str, path_old: &str, description: &str) -> Result<Conflict> {
+        if description.trim().is_empty() {
+            return Err(Error::invalid(
+                "description（何が食い違うか）は必須です。両方の主張を短く書いてください",
+            ));
+        }
+        if path_new == path_old {
+            return Err(Error::invalid(format!(
+                "同じ文書どうしの食い違いは記録できません: {path_new}"
+            )));
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        loop {
+            let all = self.all()?;
+            if let Some(c) = all.iter().rev().find(|c| {
+                c.is_open()
+                    && ((c.path_new == path_new && c.path_old == path_old)
+                        || (c.path_new == path_old && c.path_old == path_new))
+            }) {
+                return Ok(c.clone().fix_status());
+            }
+            let c = Conflict {
+                id: self.next_id(&all),
+                path_new: path_new.to_string(),
+                path_old: path_old.to_string(),
+                description: description.trim().to_string(),
+                status: "open",
+                decision: None,
+                note: None,
+                blob_new: None,
+                blob_old: None,
+                created_at_ms: now_ms(),
+                decided_at_ms: None,
+            };
+            // 別のプロセスが同じ id を先に使っていたら、取り直す
+            if self.create(&c)? {
+                self.remember_id(c.id)?;
+                return Ok(c);
+            }
+        }
+    }
+
+    /// 人間の判断を記録する。判断したときのそれぞれの blob も残す（内容が変わったら判断は無効）。
+    ///
+    /// `drop_new` は書き込まないのでコミットに残らない。記録はここで消す。
+    pub fn resolve(
+        &self,
+        index: &Index,
+        id: i64,
+        decision: Decision,
+        note: Option<&str>,
+    ) -> Result<Conflict> {
+        let Some(mut c) = self.get(id)? else {
+            return Err(Error::new(
+                Code::NotFound,
+                format!("食い違いが見つかりません: {id}"),
+            ));
+        };
+        let blob = |p: &str| index.get(p).map(|d| d.blob.clone());
+        c.decision = Some(decision);
+        c.note = note
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        c.blob_new = blob(&c.path_new);
+        c.blob_old = blob(&c.path_old);
+        c.decided_at_ms = Some(now_ms());
+        if decision == Decision::DropNew {
+            self.remove(&[id])?;
+        } else {
+            self.save(&c)?;
+        }
+        Ok(c.fix_status())
+    }
+
+    /// 未解決（判断待ち・保留）の食い違い。
+    pub fn open_conflicts(&self) -> Result<Vec<Conflict>> {
+        Ok(self.all()?.into_iter().filter(Conflict::is_open).collect())
+    }
+
+    /// ローカルで「両方残す」と判断した、`path` を含む食い違い（まだコミットに入っていないもの）。
+    pub fn local_keep_both(&self, path: &str) -> Result<Vec<Conflict>> {
+        Ok(self
+            .all()?
+            .into_iter()
+            .filter(|c| {
+                c.decision == Some(Decision::KeepBoth) && (c.path_new == path || c.path_old == path)
+            })
+            .map(Conflict::fix_status)
+            .collect())
+    }
+
+    /// 判断がコミットメッセージ（と判断ファイル）に残ったので、記録を消す。
+    pub fn remove(&self, ids: &[i64]) -> Result<()> {
+        for id in ids {
+            match std::fs::remove_file(self.file(*id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
-/// 人間の判断を記録する。判断したときのそれぞれの blob も残す（内容が変わったら判断は無効）。
-pub fn resolve_conflict(
-    conn: &Connection,
-    index: &Index,
-    id: i64,
-    decision: Decision,
-    note: Option<&str>,
-) -> Result<Conflict> {
-    let Some(c) = get_conflict(conn, id)? else {
-        return Err(Error::new(
-            Code::NotFound,
-            format!("食い違いが見つかりません: {id}"),
-        ));
-    };
-    let blob = |p: &str| index.get(p).map(|d| d.blob.clone());
-    conn.execute(
-        "UPDATE conflict SET decision = ?1, note = ?2, blob_new = ?3, blob_old = ?4, decided_at_ms = ?5 WHERE id = ?6",
-        params![
-            decision.as_str(),
-            note.map(str::trim).filter(|n| !n.is_empty()),
-            blob(&c.path_new),
-            blob(&c.path_old),
-            now_ms(),
-            id
-        ],
-    )?;
-    Ok(get_conflict(conn, id)?.expect("更新したばかりの食い違い"))
+fn read_file(path: &Path) -> Option<Conflict> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_saphyr::from_str::<Conflict>(&text)
+        .ok()
+        .map(Conflict::fix_status)
 }
 
-/// 未解決（判断待ち・保留）の食い違い。
-pub fn open_conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM conflict WHERE decision IS NULL OR decision = 'defer' ORDER BY created_at_ms, id"
-    ))?;
-    let rows = stmt.query_map([], from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+fn to_yaml(c: &Conflict) -> Result<String> {
+    serde_saphyr::to_string(c)
+        .map_err(|e| Error::internal(format!("食い違いの記録を書けません: {e}")))
 }
 
 /// `keep_both` の判断ファイルの中身。
@@ -267,9 +387,10 @@ pub fn keep_both_file(
 
 /// 「両方残す」と判断済みで、相手の内容が判断したときのままの相手（同じことを聞き直さない）。
 ///
-/// リポジトリの判断ファイル（公開ブランチの `commit` の分）と、ローカルの判断の両方を見る。
+/// リポジトリの判断ファイル（`commit` の分。自分のブランチの先頭を渡せば、まだマージされていない判断も入る）と、
+/// まだコミットしていないローカルの判断の両方を見る。
 pub fn keep_both_partners(
-    conn: &Connection,
+    store: &ConflictStore,
     git: &Git,
     commit: Option<&str>,
     index: &Index,
@@ -306,24 +427,11 @@ pub fn keep_both_partners(
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT path_new, path_old, blob_new, blob_old FROM conflict
-         WHERE decision = 'keep_both' AND (path_new = ?1 OR path_old = ?1)",
-    )?;
-    let rows = stmt.query_map([path], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (new, old, blob_new, blob_old) = row?;
-        let (partner, recorded) = if new == path {
-            (old, blob_old)
+    for c in store.local_keep_both(path)? {
+        let (partner, recorded) = if c.path_new == path {
+            (c.path_old, c.blob_old)
         } else {
-            (new, blob_new)
+            (c.path_new, c.blob_new)
         };
         // 相手がまだ公開ブランチに無い（書いている途中の文書）なら、判断のときも無かったはず
         if current(&partner) == recorded {
@@ -333,43 +441,49 @@ pub fn keep_both_partners(
     Ok(out)
 }
 
-/// ローカルで「両方残す」と判断した、`path` を含む食い違い。
-pub fn local_keep_both(conn: &Connection, path: &str) -> Result<Vec<Conflict>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM conflict WHERE decision = 'keep_both' AND (path_new = ?1 OR path_old = ?1) ORDER BY id"
-    ))?;
-    let rows = stmt.query_map([path], from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::open_in_memory;
 
     #[test]
     fn records_and_resolves() {
-        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConflictStore::new(dir.path());
         let idx = Index::default();
-        let c = open_conflict(&conn, "a.md", "b.md", "手順が違う").unwrap();
+        assert!(store.open_conflicts().unwrap().is_empty());
+        let c = store.open("a.md", "b.md", "手順が違う").unwrap();
         assert_eq!(c.status, "open");
+        assert!(dir.path().join(format!("conflicts/{}.yml", c.id)).exists());
         // 同じ組は同じ食い違いになる（向きが逆でも）
-        assert_eq!(open_conflict(&conn, "b.md", "a.md", "再").unwrap().id, c.id);
-        assert_eq!(open_conflicts(&conn).unwrap().len(), 1);
-        assert!(open_conflict(&conn, "a.md", "a.md", "x").is_err());
-        assert!(open_conflict(&conn, "a.md", "c.md", " ").is_err());
+        assert_eq!(store.open("b.md", "a.md", "再").unwrap().id, c.id);
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
+        assert!(store.open("a.md", "a.md", "x").is_err());
+        assert!(store.open("a.md", "c.md", " ").is_err());
 
         // 保留は未解決のまま
-        let deferred = resolve_conflict(&conn, &idx, c.id, Decision::Defer, None).unwrap();
+        let deferred = store.resolve(&idx, c.id, Decision::Defer, None).unwrap();
         assert_eq!(deferred.status, "open");
         assert_eq!(deferred.decision, Some(Decision::Defer));
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
 
-        let done =
-            resolve_conflict(&conn, &idx, c.id, Decision::KeepBoth, Some("OS が違う")).unwrap();
+        let done = store
+            .resolve(&idx, c.id, Decision::KeepBoth, Some("OS が違う"))
+            .unwrap();
         assert_eq!(done.status, "resolved");
-        assert!(open_conflicts(&conn).unwrap().is_empty());
+        assert!(store.open_conflicts().unwrap().is_empty());
         assert!(done.next_step_text().contains("decisions"));
-        assert!(resolve_conflict(&conn, &idx, 999, Decision::KeepBoth, None).is_err());
+        assert_eq!(store.local_keep_both("a.md").unwrap().len(), 1);
+        assert!(store.resolve(&idx, 999, Decision::KeepBoth, None).is_err());
+
+        // コミットに残ったら消す。id は使い回さない
+        store.remove(&[c.id]).unwrap();
+        assert!(store.get(c.id).unwrap().is_none());
+        let c2 = store.open("a.md", "b.md", "また違う").unwrap();
+        assert!(c2.id > c.id);
+
+        // drop_new は判断した時点で消える
+        store.resolve(&idx, c2.id, Decision::DropNew, None).unwrap();
+        assert!(store.get(c2.id).unwrap().is_none());
     }
 
     impl Conflict {

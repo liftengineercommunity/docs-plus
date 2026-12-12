@@ -1,10 +1,12 @@
-//! 設定（DECISIONS 4章）。
+//! 設定（OPEN_DECISIONS #5）。git config には置かず、TOML の設定ファイルに持つ。
 //!
-//! | 設定 | 置き場所 |
-//! |---|---|
-//! | 文書フォルダ・公開ブランチ・取り込みの方式 | リポジトリにコミットする `.docs-plus/config.toml`（チームで共通） |
-//! | 利用者名・検索の行動の記録を取らない設定 | `git config docs-plus.*`（人ごと） |
-//! | その場だけの上書き | `--repo` / `--docs-dir` |
+//! | ファイル | 中身 | git |
+//! |---|---|---|
+//! | `.docs-plus/config.toml` | チームで共通の値: 文書フォルダ、公開ブランチ | コミットする |
+//! | `.docs-plus/config.local.toml` | 人ごとの値: 利用者名、検索の行動の記録を取らない設定 | 管理から外す |
+//!
+//! 同じ値が複数あるときは、コマンドの引数（`--repo` / `--docs-dir`）→ `config.local.toml` →
+//! `config.toml` → 自動で決めた値、の順に優先する。2つのファイルは同じ形で書ける。
 //!
 //! ```toml
 //! # .docs-plus/config.toml
@@ -12,20 +14,24 @@
 //! dirs = ["documents"]     # 今は先頭の1つだけを使う。将来は複数のフォルダを読む
 //! public_branch = "main"   # 省略すると origin/HEAD が指すブランチ
 //!
-//! [sync]
-//! strategy = "merge"       # 作業ブランチへの取り込みの方式（merge / rebase）。DECISIONS 3章（未決）
+//! # .docs-plus/config.local.toml
+//! [user]
+//! name = "moto060314"      # 省略すると git の user.name
+//! analytics = false        # 検索の行動の記録を取らない
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::git::Git;
 
-/// リポジトリの中の設定ファイルの場所。
+/// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
-/// 文書フォルダを指定しないときに探す名前（この順）。DECISIONS 1章
+/// 人ごとの設定ファイル（git の管理から外す）。
+pub const LOCAL_CONFIG_FILE: &str = ".docs-plus/config.local.toml";
+/// 文書フォルダを指定しないときに探す名前（この順）。OPEN_DECISIONS #11
 pub const DEFAULT_DOCS_DIRS: [&str; 2] = ["documents", "Documents"];
 /// docs+ が使う remote。
 pub const REMOTE: &str = "origin";
@@ -39,21 +45,13 @@ pub struct Overrides {
     pub docs_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SyncStrategy {
-    #[default]
-    Merge,
-    Rebase,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     #[serde(default)]
     docs: DocsSection,
     #[serde(default)]
-    sync: SyncSection,
+    user: UserSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,8 +63,25 @@ struct DocsSection {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SyncSection {
-    strategy: Option<SyncStrategy>,
+struct UserSection {
+    name: Option<String>,
+    analytics: Option<bool>,
+}
+
+impl FileConfig {
+    /// `self`（優先する側）に無い値を `other` から補う。
+    fn or(self, other: FileConfig) -> FileConfig {
+        FileConfig {
+            docs: DocsSection {
+                dirs: self.docs.dirs.or(other.docs.dirs),
+                public_branch: self.docs.public_branch.or(other.docs.public_branch),
+            },
+            user: UserSection {
+                name: self.user.name.or(other.user.name),
+                analytics: self.user.analytics.or(other.user.analytics),
+            },
+        }
+    }
 }
 
 /// 読み込んだ設定。
@@ -82,11 +97,10 @@ pub struct Config {
     pub public_branch: String,
     /// ブランチの名前空間に使う利用者名
     pub user: String,
-    pub sync_strategy: SyncStrategy,
-    /// 検索の行動を記録するか（`git config docs-plus.analytics false` で止める）
+    /// 検索の行動を記録するか（`config.local.toml` の `[user] analytics = false` で止める）
     pub analytics: bool,
-    /// 読み込んだ設定ファイル（無ければ None）
-    pub config_file: Option<PathBuf>,
+    /// 読み込んだ設定ファイル（共通・人ごとの順。無いものは入らない）
+    pub config_files: Vec<PathBuf>,
 }
 
 fn clean_dir(dir: &str) -> Result<String> {
@@ -120,16 +134,26 @@ impl Config {
             None => std::env::current_dir()?,
         };
         let git = Git::discover(&start)?;
-        let file_path = git.root().join(CONFIG_FILE);
-        let file = read_file_config(&file_path)?;
-        let config_file = file.as_ref().map(|_| file_path);
-        let file = file.unwrap_or_default();
+        let mut config_files = Vec::new();
+        let mut read = |name: &str| -> Result<FileConfig> {
+            let path = git.root().join(name);
+            Ok(match read_file_config(&path)? {
+                Some(f) => {
+                    config_files.push(path);
+                    f
+                }
+                None => FileConfig::default(),
+            })
+        };
+        let shared = read(CONFIG_FILE)?;
+        let local = read(LOCAL_CONFIG_FILE)?;
+        let file = local.or(shared);
 
         let public_branch = file
             .docs
             .public_branch
-            .filter(|b| !b.trim().is_empty())
-            .or_else(|| git.config("docs-plus.branch"))
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
             .or_else(|| {
                 git.text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
                     .ok()
@@ -150,15 +174,15 @@ impl Config {
             docs_dirs: configured.clone(),
             docs_dir_source: "default",
             public_branch,
-            user: git
-                .config("docs-plus.user")
+            user: file
+                .user
+                .name
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
                 .or_else(|| git.config("user.name"))
                 .unwrap_or_else(|| "unknown".to_string()),
-            sync_strategy: file.sync.strategy.unwrap_or_default(),
-            analytics: git
-                .config("docs-plus.analytics")
-                .is_none_or(|v| !matches!(v.as_str(), "false" | "0" | "no" | "off")),
-            config_file,
+            analytics: file.user.analytics.unwrap_or(true),
+            config_files,
             git,
         };
 
@@ -191,14 +215,22 @@ impl Config {
             .map(|d| d.to_string())
     }
 
-    /// 読むときの基準のコミット: `origin/<公開ブランチ>`、無ければローカルの公開ブランチ（DECISIONS 2章）。
-    /// 返り値は（ref の名前, コミットの OID）。どちらも無ければ None。
+    /// 読み書きの基準のコミット: ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`。OPEN_DECISIONS #20）。
+    /// origin が先に進んでいることは status で伝え、`sync` で進める。
+    /// 返り値は（ref の名前, コミットの OID）。無ければ None。
     pub fn read_ref(&self) -> Option<(String, String)> {
-        let remote = format!("refs/remotes/{REMOTE}/{}", self.public_branch);
-        let local = format!("refs/heads/{}", self.public_branch);
-        [remote, local]
-            .into_iter()
-            .find_map(|r| self.git.resolve_commit(&r).map(|oid| (r, oid)))
+        let local = self.local_public_ref();
+        self.git.resolve_commit(&local).map(|oid| (local, oid))
+    }
+
+    /// ローカルの公開ブランチの ref（`refs/heads/<公開ブランチ>`）。
+    pub fn local_public_ref(&self) -> String {
+        format!("refs/heads/{}", self.public_branch)
+    }
+
+    /// origin の公開ブランチの ref（`refs/remotes/origin/<公開ブランチ>`）。
+    pub fn origin_public_ref(&self) -> String {
+        format!("refs/remotes/{REMOTE}/{}", self.public_branch)
     }
 
     /// 文書 ID（文書フォルダからの相対パス）をリポジトリのルートからのパスにする。
@@ -249,7 +281,7 @@ mod tests {
         assert_eq!(cfg.public_branch, "main");
         assert_eq!(cfg.user, "Test User");
         assert!(cfg.analytics);
-        assert_eq!(cfg.read_ref().unwrap().0, "refs/remotes/origin/main");
+        assert_eq!(cfg.read_ref().unwrap().0, "refs/heads/main");
         assert_eq!(cfg.repo_path("ops/a.md"), "Documents/ops/a.md");
         assert_eq!(cfg.doc_id("Documents/ops/a.md"), Some("ops/a.md"));
         assert_eq!(cfg.doc_id("src/a.md"), None);
@@ -257,25 +289,40 @@ mod tests {
     }
 
     #[test]
-    fn config_file_git_config_and_overrides() {
+    fn config_files_and_overrides() {
         let repo = TestRepo::new();
         repo.commit_files(
             &[(
                 CONFIG_FILE,
-                "[docs]\ndirs = [\"knowledge/\"]\npublic_branch = \"main\"\n[sync]\nstrategy = \"rebase\"\n",
+                "[docs]\ndirs = [\"knowledge/\"]\npublic_branch = \"main\"\n[user]\nname = \"shared\"\n",
             )],
             "config",
         );
-        git(&repo.clone, &["config", "docs-plus.user", "moto060314"]);
-        git(&repo.clone, &["config", "docs-plus.analytics", "false"]);
+        // git config はもう読まない
+        git(
+            &repo.clone,
+            &["config", "docs-plus.user", "from-git-config"],
+        );
         let cfg = load(&repo, None);
         assert_eq!(cfg.docs_dir, "knowledge");
         assert_eq!(cfg.docs_dir_source, "config");
-        assert_eq!(cfg.sync_strategy, SyncStrategy::Rebase);
+        assert_eq!(cfg.user, "shared");
+        assert!(cfg.analytics);
+        assert_eq!(cfg.config_files.len(), 1);
+
+        // 人ごとの値は config.local.toml が config.toml より優先する
+        std::fs::write(
+            repo.clone.join(LOCAL_CONFIG_FILE),
+            "[user]\nname = \"moto060314\"\nanalytics = false\n",
+        )
+        .unwrap();
+        let cfg = load(&repo, None);
         assert_eq!(cfg.user, "moto060314");
         assert!(!cfg.analytics);
-        assert!(cfg.config_file.is_some());
+        assert_eq!(cfg.docs_dir, "knowledge");
+        assert_eq!(cfg.config_files.len(), 2);
 
+        // 引数が最優先
         let cfg = load(&repo, Some("other"));
         assert_eq!(cfg.docs_dir, "other");
         assert_eq!(cfg.docs_dir_source, "option");

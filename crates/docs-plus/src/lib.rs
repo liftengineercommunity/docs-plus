@@ -14,5 +14,6 @@ pub mod paths;
 pub mod rules;
 pub mod search;
 pub mod state;
+pub mod sync;
 pub mod text;
 pub mod write;

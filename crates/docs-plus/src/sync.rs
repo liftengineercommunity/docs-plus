@@ -1,0 +1,316 @@
+//! ローカルの公開ブランチを origin に追いつかせる（`sync`。OPEN_DECISIONS #13）。
+//!
+//! - 進めるのはローカルの公開ブランチだけで、ff-only に限る。作業ブランチへの取り込み（merge / rebase）はしない。
+//!   開発者がふだんの git の操作で行う。
+//! - 公開ブランチをチェックアウトしていなければ `git fetch origin <公開>:<公開>` で、作業ツリーに触らずに進める。
+//! - チェックアウトしていれば、未コミットの変更が無いことを確かめてから `git merge --ff-only`。
+//! - 進められない（ローカルの公開ブランチに origin に無いコミットがある・未コミットの変更がある・
+//!   別の worktree でチェックアウトしている）ときは止めて、手順だけを返す。自動で reset / stash はしない。
+//! - 索引は公開ブランチの先頭が変わったことで、次の呼び出しのときに作り直される。
+
+use serde::Serialize;
+
+use crate::app::DocsPlus;
+use crate::config::REMOTE;
+use crate::error::{Code, Error, Result};
+use crate::write::WriteLock;
+
+/// origin の公開ブランチとローカルの公開ブランチの差（status の `origin_ahead`。OPEN_DECISIONS #21）。
+///
+/// 直近の fetch の時点の値。記録はしない。
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct OriginAhead {
+    /// origin の公開ブランチにあって、ローカルに無いコミットの数
+    pub commits: usize,
+    /// そのうち文書フォルダを変えたコミットの数
+    pub doc_commits: usize,
+    /// ローカルの公開ブランチにあって、origin に無いコミットの数（1以上なら sync は止まる）
+    pub local_only_commits: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncResult {
+    /// synced（進めた）/ up_to_date（既に同じ）/ dry_run（進められる。まだ進めていない）
+    pub status: &'static str,
+    /// 進める前のローカルの公開ブランチ（無ければ null。sync で作る）
+    pub from: Option<String>,
+    /// origin の公開ブランチ（進めた先）
+    pub to: String,
+    /// fetch（チェックアウトしていない）/ merge_ff_only（チェックアウトしている）
+    pub method: &'static str,
+    #[serde(flatten)]
+    pub ahead: OriginAhead,
+}
+
+impl DocsPlus {
+    fn count(&self, range: &str, paths: &[&str]) -> Result<usize> {
+        let mut args = vec!["rev-list", "--count", range];
+        if !paths.is_empty() {
+            args.push("--");
+            args.extend(paths);
+        }
+        Ok(self.cfg.git.text(&args)?.parse().unwrap_or(0))
+    }
+
+    /// origin の公開ブランチがローカルより何コミット先にあるか。どちらかが無ければ None。
+    pub fn origin_ahead(&self) -> Result<Option<OriginAhead>> {
+        let git = &self.cfg.git;
+        let (Some(local), Some(origin)) = (
+            git.resolve_commit(&self.cfg.local_public_ref()),
+            git.resolve_commit(&self.cfg.origin_public_ref()),
+        ) else {
+            return Ok(None);
+        };
+        if local == origin {
+            return Ok(Some(OriginAhead::default()));
+        }
+        let ahead = format!("{local}..{origin}");
+        let docs: Vec<&str> = if self.cfg.docs_dir.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.cfg.docs_dir.as_str()]
+        };
+        Ok(Some(OriginAhead {
+            commits: self.count(&ahead, &[])?,
+            doc_commits: if docs.is_empty() {
+                self.count(&ahead, &[])?
+            } else {
+                self.count(&ahead, &docs)?
+            },
+            local_only_commits: self.count(&format!("{origin}..{local}"), &[])?,
+        }))
+    }
+
+    /// 公開ブランチをチェックアウトしている worktree（無ければ None）。
+    fn public_checked_out_at(&self) -> Result<Option<String>> {
+        let out = self.cfg.git.text(&["worktree", "list", "--porcelain"])?;
+        let want = format!("branch {}", self.cfg.local_public_ref());
+        let mut current: Option<&str> = None;
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                current = Some(p);
+            } else if line == want {
+                return Ok(current.map(str::to_string));
+            }
+        }
+        Ok(None)
+    }
+
+    /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら調べるだけ。
+    pub fn sync(&self, dry_run: bool) -> Result<SyncResult> {
+        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        let git = &self.cfg.git;
+        let public = &self.cfg.public_branch;
+
+        let (fetch_error, origin) = self.fetch_origin()?;
+        if let Some(e) = fetch_error {
+            return Err(Error::new(
+                Code::Git,
+                format!("fetch に失敗したため、取り込めません。理由: {e}"),
+            ));
+        }
+        let Some(origin) = origin else {
+            return Err(Error::new(
+                Code::NotFound,
+                format!("origin に公開ブランチ {public} がありません"),
+            ));
+        };
+        let local = git.resolve_commit(&self.cfg.local_public_ref());
+        let ahead = self.origin_ahead()?.unwrap_or_default();
+        let checked_out = self.public_checked_out_at()?;
+        let here = git.root().to_string_lossy().into_owned();
+        let method = if checked_out.is_some() {
+            "merge_ff_only"
+        } else {
+            "fetch"
+        };
+        let result = |status| SyncResult {
+            status,
+            from: local.clone(),
+            to: origin.clone(),
+            method,
+            ahead: ahead.clone(),
+        };
+
+        if local.as_deref() == Some(origin.as_str()) {
+            return Ok(result("up_to_date"));
+        }
+        if ahead.local_only_commits > 0 {
+            return Err(Error::new(
+                Code::Conflict,
+                format!(
+                    "ローカルの {public} に、origin に無いコミットが {} 件あるため、ff-only で進められません。自動では直しません。\n\
+                     手順: git log {REMOTE}/{public}..{public} で中身を確かめる → 要るものは別のブランチに移して PR にする → \
+                     {public} を {REMOTE}/{public} にそろえる（利用者が判断して行う）",
+                    ahead.local_only_commits
+                ),
+            ));
+        }
+        if let Some(wt) = &checked_out {
+            if *wt != here {
+                return Err(Error::new(
+                    Code::Conflict,
+                    format!(
+                        "{public} は別の worktree（{wt}）でチェックアウトされています。手順: その worktree で git merge --ff-only {REMOTE}/{public}"
+                    ),
+                ));
+            }
+            let dirty = git.text(&["status", "--porcelain", "--untracked-files=no"])?;
+            if !dirty.is_empty() {
+                let files: Vec<&str> = dirty.lines().take(10).collect();
+                return Err(Error::new(
+                    Code::Conflict,
+                    format!(
+                        "{public} に未コミットの変更があるため、取り込みません（自動で stash / reset はしません）。\n\
+                         手順: 変更を commit するか退避してから、もう一度 sync してください。\n{}",
+                        files.join("\n")
+                    ),
+                ));
+            }
+        }
+        if dry_run {
+            return Ok(result("dry_run"));
+        }
+        match &checked_out {
+            Some(_) => {
+                git.run(&["merge", "--ff-only", "--quiet", &format!("{REMOTE}/{public}")])
+                    .map_err(|e| {
+                        Error::new(
+                            Code::Git,
+                            format!(
+                                "git merge --ff-only に失敗しました。自動では直しません。手順: git status で状態を確かめてから git merge --ff-only {REMOTE}/{public}。{}",
+                                e.message
+                            ),
+                        )
+                    })?;
+            }
+            None => {
+                let spec = format!("refs/heads/{public}:refs/heads/{public}");
+                git.run(&["fetch", "--quiet", REMOTE, &spec]).map_err(|e| {
+                    Error::new(
+                        Code::Git,
+                        format!(
+                            "git fetch {REMOTE} {public}:{public} に失敗しました（ff-only で進められない可能性があります）。{}",
+                            e.message
+                        ),
+                    )
+                })?;
+            }
+        }
+        Ok(result("synced"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::DocsPlus;
+    use crate::config::{Config, Overrides};
+    use crate::error::Code;
+    use crate::git::testutil::{TestRepo, git};
+    use crate::state;
+
+    fn open(repo: &TestRepo) -> DocsPlus {
+        let cfg = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        DocsPlus::with_db(cfg, state::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// origin の main を、clone とは別の clone から進める。
+    fn push_from_elsewhere(repo: &TestRepo, files: &[(&str, &str)]) {
+        let other = repo.clone.parent().unwrap().join("other");
+        if !other.exists() {
+            git(
+                repo.clone.parent().unwrap(),
+                &["clone", "-q", repo.origin.to_str().unwrap(), "other"],
+            );
+            git(&other, &["config", "user.name", "Other"]);
+            git(&other, &["config", "user.email", "other@example.com"]);
+        }
+        git(&other, &["pull", "-q", "--ff-only"]);
+        for (p, c) in files {
+            let path = other.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, c).unwrap();
+        }
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "-m", "elsewhere"]);
+        git(&other, &["push", "-q", "origin", "main"]);
+    }
+
+    #[test]
+    fn sync_fast_forwards_without_touching_the_work_branch() {
+        let repo = TestRepo::new();
+        repo.commit_files(&[("documents/a.md", "---\ntitle: A\n---\n")], "a");
+        // 開発者は作業ブランチにいて、未コミットの変更も持っている
+        git(&repo.clone, &["switch", "-q", "-c", "feat/x"]);
+        std::fs::write(repo.clone.join("README.md"), "wip\n").unwrap();
+        push_from_elsewhere(
+            &repo,
+            &[("documents/b.md", "---\ntitle: B\n---\n"), ("src.rs", "x")],
+        );
+        push_from_elsewhere(&repo, &[("src2.rs", "y")]);
+
+        let dp = open(&repo);
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        let ahead = dp.origin_ahead().unwrap().unwrap();
+        assert_eq!(ahead.commits, 2);
+        assert_eq!(ahead.doc_commits, 1);
+        assert_eq!(ahead.local_only_commits, 0);
+        let (status, _) = dp.status().unwrap();
+        assert_eq!(status.origin_ahead.unwrap().commits, 2);
+        // 読むのはローカルの公開ブランチ
+        assert!(dp.index().unwrap().get("b.md").is_none());
+
+        let r = dp.sync(true).unwrap();
+        assert_eq!(r.status, "dry_run");
+        assert_eq!(r.method, "fetch");
+        assert!(dp.index().unwrap().get("b.md").is_none());
+
+        let r = dp.sync(false).unwrap();
+        assert_eq!(r.status, "synced");
+        assert!(dp.index().unwrap().get("b.md").is_some());
+        assert_eq!(dp.origin_ahead().unwrap().unwrap().commits, 0);
+        // 作業ブランチと作業ツリーはそのまま
+        let head = git(&repo.clone, &["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(head.trim(), "feat/x");
+        assert_eq!(
+            std::fs::read_to_string(repo.clone.join("README.md")).unwrap(),
+            "wip\n"
+        );
+        assert_eq!(dp.sync(false).unwrap().status, "up_to_date");
+    }
+
+    #[test]
+    fn sync_on_checked_out_public_branch_requires_clean_tree() {
+        let repo = TestRepo::new();
+        push_from_elsewhere(&repo, &[("documents/b.md", "---\ntitle: B\n---\n")]);
+        let dp = open(&repo);
+
+        std::fs::write(repo.clone.join("README.md"), "wip\n").unwrap();
+        let e = dp.sync(false).unwrap_err();
+        assert_eq!(e.code, Code::Conflict);
+        assert!(e.message.contains("未コミット"));
+
+        git(&repo.clone, &["checkout", "-q", "--", "README.md"]);
+        let r = dp.sync(false).unwrap();
+        assert_eq!(r.method, "merge_ff_only");
+        assert_eq!(r.status, "synced");
+        assert!(repo.clone.join("documents/b.md").exists());
+    }
+
+    #[test]
+    fn sync_stops_when_local_public_has_own_commits() {
+        let repo = TestRepo::new();
+        push_from_elsewhere(&repo, &[("documents/b.md", "---\ntitle: B\n---\n")]);
+        std::fs::write(repo.clone.join("local.txt"), "x").unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-q", "-m", "local"]);
+        let dp = open(&repo);
+        let e = dp.sync(false).unwrap_err();
+        assert_eq!(e.code, Code::Conflict);
+        assert!(e.message.contains("ff-only"));
+    }
+}

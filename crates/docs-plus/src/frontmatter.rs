@@ -15,7 +15,7 @@ pub type Mapping = IndexMap<String, Value>;
 /// docs+ が意味を知っている項目。書くときはこの順に並べる。
 pub const KNOWN_KEYS: [&str; 6] = ["title", "tags", "summary", "status", "related", "sources"];
 
-/// `status` の値: ふだんの検索から外す（DECISIONS 5章）。
+/// `status` の値: ふだんの検索から外す（OPEN_DECISIONS #14）。
 pub const STATUS_ARCHIVED: &str = "archived";
 
 #[derive(Debug, Clone, PartialEq, Default)]

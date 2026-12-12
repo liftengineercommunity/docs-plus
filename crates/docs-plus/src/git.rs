@@ -2,7 +2,7 @@
 //!
 //! 読むときは作業ツリーではなく git オブジェクト（`ls-tree` と `cat-file`）から読む（SPEC 5.2）。
 //! 書くときも作業ツリーと今いるブランチには触らず、配管コマンド（`hash-object`・一時 index・
-//! `commit-tree`・`update-ref`）だけでコミットを作る（DECISIONS 2章）。
+//! `commit-tree`・`update-ref`）だけでコミットを作る（OPEN_DECISIONS #12）。
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -261,7 +261,7 @@ impl Git {
             .remove(&oid)
     }
 
-    /// `dir` 以下の各ファイルの最終コミット日時（UNIX 秒）。`git log` 1回でまとめて取る（DECISIONS 8章）。
+    /// `dir` 以下の各ファイルの最終コミット日時（UNIX 秒）。`git log` 1回でまとめて取る（OPEN_DECISIONS #16）。
     pub fn last_commit_times(&self, commit: &str, dir: &str) -> Result<HashMap<String, i64>> {
         let mut args = vec!["log", "--format=%x01%ct", "--name-only", "-z", commit];
         if !dir.is_empty() {
