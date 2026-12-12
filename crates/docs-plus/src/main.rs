@@ -58,7 +58,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 導入する: .docs-plus/config.toml を作り、.gitignore に .docs-plus/config.local.toml を足す（すでにあれば触らない）
+    /// 導入する: 設定ファイルを作り、前提（コミット・公開ブランチ・origin）を確かめて手順を案内する
     Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
