@@ -12,9 +12,12 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::day::parse_day_key;
+use crate::app::DocsPlus;
+
+use super::day::{day_index, parse_day_key};
 use super::log::{ActorDay, UserLog};
-use super::{AI_WEIGHT, BOOST_CAP, BOOST_Q, BOOST_R, WINDOW_DAYS};
+use super::store::read_local;
+use super::{AI_WEIGHT, BOOST_CAP, BOOST_Q, BOOST_R, LOCAL_REF, WINDOW_DAYS};
 
 /// 各ヒットに添える、順位に使った行動の値（MCP の `search` の `signals`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -143,6 +146,42 @@ pub fn combined_boost(recency: f64, behavior: f64) -> f64 {
 pub struct Cache {
     pub key: Option<(Option<String>, i64)>,
     pub signals: Arc<Signals>,
+}
+
+impl DocsPlus {
+    /// 順位に使う表を返す。自分のローカルの記録（#28・#29）から作る。
+    ///
+    /// 鍵（ローカル記録の先頭, 今日）が変わったときだけ読み直す。記録が読めない（壊れている・
+    /// git の失敗）ときは warn を出して空の表を返す（検索は止めない。失敗は覚えず、次も試す）。
+    /// `[user] analytics = false` なら空の表。
+    pub fn ranking_signals(&self, now_ms: i64) -> Arc<Signals> {
+        if !self.cfg.analytics {
+            return Arc::new(Signals::default());
+        }
+        let today = day_index(now_ms);
+        let tip = self.cfg.git.resolve_commit(LOCAL_REF);
+        let key = (tip, today);
+        let Ok(mut cache) = self.analytics().ranking.lock() else {
+            tracing::warn!("順位の表のロックが壊れています");
+            return Arc::new(Signals::default());
+        };
+        if cache.key.as_ref() == Some(&key) {
+            return Arc::clone(&cache.signals);
+        }
+        match read_local(&self.cfg.git, &self.cfg.user) {
+            Ok(local) => {
+                let user = crate::write::user_slug(&self.cfg.user);
+                let signals = Arc::new(Signals::build(&[(user, local.log)], today));
+                cache.key = Some(key);
+                cache.signals = Arc::clone(&signals);
+                signals
+            }
+            Err(e) => {
+                tracing::warn!("検索の順位に使う記録を読めません: {}", e.message);
+                Arc::new(Signals::default())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +321,135 @@ mod tests {
         assert_eq!(s.reads_30d("a.md"), 0.0);
         assert!(s.query_opens_for("決済").is_empty());
         assert_eq!(HitSignals::default().reads_30d, 0.0);
+    }
+
+    mod ranking {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        use super::*;
+        use crate::analytics::recorder::RecordOutcome;
+        use crate::config::Overrides;
+        use crate::git::testutil::{TestRepo, git};
+
+        const NOW: i64 = 1_796_990_400_000; // 2026-12-11T12:00:00Z
+
+        fn open_dp(repo: &TestRepo) -> DocsPlus {
+            DocsPlus::open(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: None,
+            })
+            .unwrap()
+        }
+
+        fn repo() -> TestRepo {
+            let repo = TestRepo::new();
+            repo.commit_files(
+                &[(
+                    "documents/ops/a.md",
+                    "---\ntitle: A\ntags: [ops]\nsummary: s\n---\n本文\n",
+                )],
+                "docs",
+            );
+            repo
+        }
+
+        fn record(dp: &DocsPlus, now_ms: i64) {
+            let ev = vec![Event::SearchOpen {
+                query: "デプロイ".into(),
+                path: "ops/a.md".into(),
+            }];
+            let out = dp.record_events(Actor::Ai, ev, now_ms);
+            assert!(matches!(out, RecordOutcome::Written(_)), "{out:?}");
+        }
+
+        #[test]
+        fn no_record_gives_empty_table() {
+            let repo = repo();
+            let dp = open_dp(&repo);
+            let s = dp.ranking_signals(NOW);
+            assert_eq!(s.reads_30d("ops/a.md"), 0.0);
+            assert!(s.query_opens_for("デプロイ").is_empty());
+        }
+
+        #[test]
+        fn builds_from_local_log_and_reloads_only_on_change() {
+            let repo = repo();
+            let dp = open_dp(&repo);
+            record(&dp, NOW);
+            let s1 = dp.ranking_signals(NOW);
+            assert_eq!(s1.reads_30d("ops/a.md"), 0.5);
+            assert_eq!(s1.query_opens_for("デプロイ").get("ops/a.md"), Some(&0.5));
+            // 変わらなければ同じ表を使い回す。
+            let s2 = dp.ranking_signals(NOW + 1000);
+            assert!(Arc::ptr_eq(&s1, &s2));
+            // 日が変われば作り直す（30 日の窓が動く）。
+            let s3 = dp.ranking_signals(NOW + 86_400_000);
+            assert!(!Arc::ptr_eq(&s1, &s3));
+            assert_eq!(s3.reads_30d("ops/a.md"), 0.5);
+            // 記録が増えれば作り直す。
+            let before = dp.ranking_signals(NOW);
+            let ev = vec![Event::Open {
+                path: "ops/b.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, NOW);
+            let after = dp.ranking_signals(NOW);
+            assert!(!Arc::ptr_eq(&before, &after));
+            assert_eq!(after.reads_30d("ops/b.md"), 1.0);
+            // 30 日たてば消える。
+            let far = dp.ranking_signals(NOW + 40 * 86_400_000);
+            assert_eq!(far.reads_30d("ops/a.md"), 0.0);
+        }
+
+        #[test]
+        fn broken_log_gives_empty_table_without_failing() {
+            let repo = repo();
+            let dp = open_dp(&repo);
+            let hash = Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    c.stdin.take().unwrap().write_all(b"{ broken")?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            let oid = String::from_utf8_lossy(&hash.stdout).trim().to_string();
+            let mk = Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .arg("mktree")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    c.stdin
+                        .take()
+                        .unwrap()
+                        .write_all(format!("100644 blob {oid}\tTest-User.json\n").as_bytes())?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            let tree = String::from_utf8_lossy(&mk.stdout).trim().to_string();
+            let commit = git(&repo.clone, &["commit-tree", &tree, "-m", "broken"]);
+            git(
+                &repo.clone,
+                &["update-ref", "refs/heads/docs-plus-analytics", &commit],
+            );
+            let s = dp.ranking_signals(NOW);
+            assert_eq!(s.reads_30d("ops/a.md"), 0.0);
+            // 検索は動き、signals は 0 で付く。
+            let (r, _) = dp
+                .search(&crate::search::SearchParams {
+                    query: "本文".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r.hits[0].doc.path, "ops/a.md");
+            assert_eq!(r.hits[0].signals, Some(HitSignals::default()));
+        }
     }
 }

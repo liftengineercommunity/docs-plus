@@ -92,7 +92,7 @@ pub fn tools() -> Vec<Tool> {
     });
     let mut search_props = filters.clone();
     search_props["query"] = json!({ "type": "string", "description": "検索語。空白区切りはすべてを含む（AND）。[api] のように書くとタグでの絞り込み" });
-    search_props["rank"] = json!({ "type": "string", "enum": ["default", "relevance"], "description": "既定は関連度に更新の新しさを少し掛ける。relevance は一致の強さだけで並べる" });
+    search_props["rank"] = json!({ "type": "string", "enum": ["default", "relevance"], "description": "既定は関連度に、更新の新しさと自分の閲覧の記録を掛ける（合計で最大 2.0 倍）。relevance は一致の強さだけで並べる（記録も掛けない）" });
     let mut list_props = filters;
     list_props["sort"] =
         json!({ "type": "string", "enum": ["path", "newest"], "description": "既定は path" });
@@ -119,7 +119,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             "search",
-            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。",
+            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。関連度の差はひっくり返らない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。",
             json!({ "type": "object", "properties": search_props }),
             read_only(),
         ),
@@ -741,5 +741,64 @@ mod tests {
         assert!(call(&dp, "nope", &args(json!({}))).is_err());
         let v = call(&dp, "list_conflicts", &args(json!({}))).unwrap();
         assert_eq!(v["result"]["conflicts"], json!([]));
+    }
+
+    #[test]
+    fn opened_doc_rises_on_next_search_with_signals() {
+        let repo = TestRepo::new();
+        let x = format!(
+            "---\ntitle: X\ntags: [ops]\nsummary: s\n---\n{}",
+            "デプロイ ".repeat(8)
+        );
+        let y = format!(
+            "---\ntitle: Y\ntags: [ops]\nsummary: s\n---\n{}",
+            "デプロイ ".repeat(7)
+        );
+        repo.commit_files(&[("documents/x.md", &x), ("documents/y.md", &y)], "docs");
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        let args = |v: Value| v.as_object().unwrap().clone();
+        let paths = |v: &Value| -> Vec<String> {
+            v["result"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // 記録が無いうちは今までの並び・スコアのまま（signals は 0）。
+        let v = call(&dp, "search", &args(json!({ "query": "デプロイ" }))).unwrap();
+        assert_eq!(paths(&v), ["x.md", "y.md"]);
+        let plain = crate::search::search(
+            &dp.index().unwrap(),
+            &crate::search::SearchParams {
+                query: "デプロイ".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(v["result"]["hits"][0]["score"], plain.hits[0].score);
+        assert_eq!(v["result"]["hits"][0]["signals"]["reads_30d"], 0.0);
+        assert_eq!(v["result"]["hits"][0]["signals"]["query_opens"], 0.0);
+
+        // y を get（AI が開いた = 0.5 人日）→ 同じ語で再検索すると y が上。
+        call(&dp, "get", &args(json!({ "paths": ["y.md"] }))).unwrap();
+        let v = call(&dp, "search", &args(json!({ "query": "デプロイ" }))).unwrap();
+        assert_eq!(paths(&v), ["y.md", "x.md"]);
+        assert_eq!(v["result"]["hits"][0]["signals"]["query_opens"], 0.5);
+        assert_eq!(v["result"]["hits"][0]["signals"]["reads_30d"], 0.5);
+
+        // relevance では並びも signals も変わらない。
+        let v = call(
+            &dp,
+            "search",
+            &args(json!({ "query": "デプロイ", "rank": "relevance" })),
+        )
+        .unwrap();
+        assert_eq!(paths(&v), ["x.md", "y.md"]);
+        assert!(v["result"]["hits"][0].get("signals").is_none());
     }
 }
