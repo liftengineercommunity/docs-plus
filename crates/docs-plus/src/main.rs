@@ -260,13 +260,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ..Default::default()
             };
             let (r, as_of) = dp.get(&p)?;
-            // 開いた文書の記録。失敗しても get の結果は変えない（warn ログだけ）。
-            dp.record_get(
-                docs_plus::analytics::Actor::Human,
-                &p,
-                &r,
-                docs_plus::state::now_ms(),
-            );
+            // 開いた文書の記録。失敗しても get の結果・終了コードは変えない。
+            // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
+            // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
+            let now = docs_plus::state::now_ms();
+            let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
+            if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
+                outcome = dp.flush_pending(std::time::Duration::from_secs(10), now);
+            }
+            if let docs_plus::analytics::recorder::RecordOutcome::Failed(msg) = outcome {
+                eprintln!("docs+: 検索の記録に失敗しました: {msg}");
+            }
             if as_json {
                 json(&r, &as_of)?;
             } else {

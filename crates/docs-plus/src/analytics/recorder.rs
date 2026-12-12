@@ -10,8 +10,20 @@ use crate::write::WriteLock;
 
 use super::day::{day_index, day_key};
 use super::log::UserLog;
-use super::store::{read_local, write_local};
+use super::store::{is_broken_log_error, read_local, write_local};
 use super::{Actor, Event, KEEP_DAYS, Pending, RECORD_LOCK_WAIT};
+
+/// 保留分の上限。超えたら古いものから捨てる。
+const MAX_PENDING: usize = 1000;
+
+/// 保留分が上限を超えていたら、古いものから捨てる。
+fn cap_pending(pending: &mut Vec<Pending>) {
+    if pending.len() > MAX_PENDING {
+        let over = pending.len() - MAX_PENDING;
+        pending.drain(..over);
+        tracing::warn!("記録の保留が多すぎるため、古い {over} 件を捨てました");
+    }
+}
 
 /// 記録の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +48,14 @@ impl DocsPlus {
         }
         let day = day_key(day_index(now_ms));
         match self.analytics().pending.lock() {
-            Ok(mut pending) => pending.extend(events.into_iter().map(|event| Pending {
-                day: day.clone(),
-                actor,
-                event,
-            })),
+            Ok(mut pending) => {
+                pending.extend(events.into_iter().map(|event| Pending {
+                    day: day.clone(),
+                    actor,
+                    event,
+                }));
+                cap_pending(&mut pending);
+            }
             Err(_) => return fail("記録の保留のロックが壊れています".to_string()),
         }
         let dir = match self.cfg.state_dir() {
@@ -48,6 +63,31 @@ impl DocsPlus {
             Err(e) => return fail(e.to_string()),
         };
         match WriteLock::try_acquire(&dir, RECORD_LOCK_WAIT) {
+            Ok(Some(lock)) => match self.write_pending_locked(&lock, now_ms) {
+                Ok(outcome) => outcome,
+                Err(e) => fail(e.to_string()),
+            },
+            Ok(None) => {
+                tracing::debug!("記録のロックが取れないため、保留に残しました");
+                RecordOutcome::Deferred
+            }
+            Err(e) => fail(e.to_string()),
+        }
+    }
+
+    /// 保留分があれば、ロックを `wait` まで待って書く（CLI の終わりや MCP の終了時用）。
+    /// 保留分が無ければ `Unchanged`。ロックが取れなければ `Deferred`（保留は残る）。
+    pub fn flush_pending(&self, wait: std::time::Duration, now_ms: i64) -> RecordOutcome {
+        match self.analytics().pending.lock() {
+            Ok(p) if p.is_empty() => return RecordOutcome::Unchanged,
+            Ok(_) => {}
+            Err(_) => return fail("記録の保留のロックが壊れています".to_string()),
+        }
+        let dir = match self.cfg.state_dir() {
+            Ok(d) => d,
+            Err(e) => return fail(e.to_string()),
+        };
+        match WriteLock::try_acquire(&dir, wait) {
             Ok(Some(lock)) => match self.write_pending_locked(&lock, now_ms) {
                 Ok(outcome) => outcome,
                 Err(e) => fail(e.to_string()),
@@ -89,7 +129,9 @@ impl DocsPlus {
     }
 
     /// 保留分を全部ローカルの記録に書く。呼び出し側が `WriteLock` を持っていること。
-    /// 保留分を取り出してから書くので、失敗したときその分は戻さない（壊れた記録は利用者が作り直す）。
+    /// 保留分は書けてから消す。一時的な失敗なら保留に戻す（上限あり）。
+    /// ローカルの記録が壊れている（作り直すまで読めない）ときだけ、戻さずに捨てる
+    /// （戻すと増え続けるため）。
     pub(crate) fn write_pending_locked(
         &self,
         _lock: &WriteLock,
@@ -106,11 +148,26 @@ impl DocsPlus {
         if pending.is_empty() {
             return Ok(RecordOutcome::Unchanged);
         }
+        let result = self.write_pending_batch(&pending, now_ms);
+        if let Err(e) = &result
+            && !is_broken_log_error(e)
+            && let Ok(mut guard) = self.analytics().pending.lock()
+        {
+            // 取り出している間に増えた分は後ろに回す。
+            let newer = std::mem::take(&mut *guard);
+            *guard = pending;
+            guard.extend(newer);
+            cap_pending(&mut guard);
+        }
+        result
+    }
+
+    fn write_pending_batch(&self, pending: &[Pending], now_ms: i64) -> Result<RecordOutcome> {
         let git = &self.cfg.git;
         let local = read_local(git, &self.cfg.user)?;
         let mut log = local.log;
         let mut changed = false;
-        for p in &pending {
+        for p in pending {
             changed |= log.add(&p.day, p.actor, &p.event);
         }
         if !changed {
@@ -371,6 +428,95 @@ mod tests {
             other => panic!("Failed になるはず: {other:?}"),
         }
         assert_eq!(tip(&repo), Some(commit));
+    }
+
+    #[test]
+    fn flush_pending_writes_deferred_and_is_unchanged_when_empty() {
+        let repo = repo();
+        let dp = open(&repo);
+        assert_eq!(
+            dp.flush_pending(Duration::from_millis(10), NOW),
+            RecordOutcome::Unchanged
+        );
+        let dir = dp.cfg.state_dir().unwrap();
+        let held = WriteLock::acquire(&dir).unwrap();
+        let (p, r) = get(&dp, &["ops/release.md"], None);
+        assert_eq!(
+            dp.record_get(Actor::Human, &p, &r, NOW),
+            RecordOutcome::Deferred
+        );
+        // ロックが続く間は Deferred のまま、保留は残る。
+        assert_eq!(
+            dp.flush_pending(Duration::from_millis(50), NOW),
+            RecordOutcome::Deferred
+        );
+        assert_eq!(dp.analytics().pending.lock().unwrap().len(), 1);
+        drop(held);
+        assert!(matches!(
+            dp.flush_pending(Duration::from_secs(1), NOW),
+            RecordOutcome::Written(_)
+        ));
+        assert!(log_json(&repo).contains("ops/release.md"));
+        assert!(dp.analytics().pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn transient_failure_keeps_pending_and_caps_it() {
+        let repo = repo();
+        let dp = open(&repo);
+        let git = &dp.cfg.git;
+        let c1 = write_local(
+            git,
+            &dp.cfg.user,
+            None,
+            &UserLog::new(&crate::write::user_slug(&dp.cfg.user)),
+            "init",
+        )
+        .unwrap();
+        crate::analytics::store::tests::break_tree(&repo, &c1);
+        let (p, r) = get(&dp, &["ops/release.md"], None);
+        assert!(matches!(
+            dp.record_get(Actor::Ai, &p, &r, NOW),
+            RecordOutcome::Failed(_)
+        ));
+        assert_eq!(dp.analytics().pending.lock().unwrap().len(), 1, "戻す");
+        assert_eq!(tip(&repo), Some(c1));
+
+        let many: Vec<Event> = (0..1005)
+            .map(|i| Event::Open {
+                path: format!("ops/{i}.md"),
+            })
+            .collect();
+        assert!(matches!(
+            dp.record_events(Actor::Ai, many, NOW),
+            RecordOutcome::Failed(_)
+        ));
+        let pending = dp.analytics().pending.lock().unwrap();
+        assert_eq!(pending.len(), MAX_PENDING);
+        // 古いものから捨てる（最後は新しいもの）。
+        assert!(matches!(
+            &pending.last().unwrap().event,
+            Event::Open { path } if path == "ops/1004.md"
+        ));
+    }
+
+    #[test]
+    fn broken_json_discards_pending() {
+        let repo = repo();
+        let dp = open(&repo);
+        let git = &dp.cfg.git;
+        let blob = git.hash_object(b"{ broken", true).unwrap();
+        let file = crate::analytics::store::user_file(&dp.cfg.user);
+        let tree = git.mktree_blobs(&[(file.as_str(), blob.as_str())]).unwrap();
+        let c = git.commit_tree(&tree, &[], "broken", true).unwrap();
+        git.update_ref(crate::analytics::LOCAL_REF, &c, None, "test")
+            .unwrap();
+        let (p, r) = get(&dp, &["ops/release.md"], None);
+        assert!(matches!(
+            dp.record_get(Actor::Ai, &p, &r, NOW),
+            RecordOutcome::Failed(_)
+        ));
+        assert!(dp.analytics().pending.lock().unwrap().is_empty(), "捨てる");
     }
 
     fn mcp_get(dp: &DocsPlus, v: serde_json::Value) -> serde_json::Value {

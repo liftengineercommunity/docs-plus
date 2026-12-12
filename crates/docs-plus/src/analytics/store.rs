@@ -20,10 +20,18 @@ pub fn user_file(user: &str) -> String {
     format!("{}.json", user_slug(user))
 }
 
+const BROKEN_HINT: &str = "`git branch -D docs-plus-analytics` で作り直せます";
+
 fn broken_message(detail: &str) -> String {
     format!(
-        "ローカルの記録を読めません（{detail}）。`git branch -D docs-plus-analytics` で作り直せます（push 済みの分は main に残っています）"
+        "ローカルの記録を読めません（{detail}）。{BROKEN_HINT}（push 済みの分は main に残っています）"
     )
+}
+
+/// `read_local` の Err が「記録そのものが壊れている（作り直すまで読めない）」ものか。
+/// git の一時的な失敗（ロック・I/O）は false。
+pub fn is_broken_log_error(e: &Error) -> bool {
+    e.message.contains(BROKEN_HINT)
 }
 
 /// ローカルの記録を読む。ブランチや自分のファイルが無ければ空の記録（ブランチが無ければ tip=None）。
@@ -37,7 +45,13 @@ pub fn read_local(git: &Git, user: &str) -> Result<LocalLog> {
         });
     };
     let file = user_file(user);
-    let Some(oid) = git.blob_oid(&tip, &file) else {
+    // ls-tree の失敗は「ファイルが無い」ではない（空の記録で上書きしないよう Err で返す）。
+    let oid = git
+        .ls_tree(&tip, &file)?
+        .into_iter()
+        .find(|e| e.path == file && e.is_file())
+        .map(|e| e.oid);
+    let Some(oid) = oid else {
         return Ok(LocalLog {
             tip: Some(tip),
             log: UserLog::new(&slug),
@@ -86,7 +100,7 @@ pub fn write_local(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::analytics::{Actor, Event};
     use crate::git::testutil::{TestRepo, git as run_git};
@@ -256,6 +270,47 @@ mod tests {
             write_raw(&git, "alice", body.as_bytes());
             assert!(read_local(&git, "alice").is_err(), "ケース {i}");
         }
+    }
+
+    #[test]
+    fn ls_tree_failure_is_err_not_empty_log() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let c1 = write_local(&git, "alice", None, &sample("alice"), "1").unwrap();
+        break_tree(&repo, &c1);
+        let e = read_local(&git, "alice").unwrap_err();
+        assert!(!is_broken_log_error(&e), "{}", e.message);
+        // 空の記録で上書きしない
+        assert!(read_local(&git, "bob").is_err());
+        assert_eq!(
+            run_git(&repo.clone, &["rev-parse", LOCAL_REF]),
+            c1,
+            "先頭は動かない"
+        );
+    }
+
+    /// コミットの木のオブジェクトを消して、ls-tree を失敗させる（コミット自体は解決できる）。
+    pub(crate) fn break_tree(repo: &TestRepo, commit: &str) {
+        let tree = run_git(&repo.clone, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        let path = repo
+            .clone
+            .join(".git/objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&path, perm).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn broken_json_error_is_marked_broken() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        write_raw(&git, "alice", b"{ not json");
+        let e = read_local(&git, "alice").unwrap_err();
+        assert!(is_broken_log_error(&e));
     }
 
     #[test]
