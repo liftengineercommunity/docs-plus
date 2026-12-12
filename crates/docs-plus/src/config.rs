@@ -103,7 +103,7 @@ pub struct Config {
     pub config_files: Vec<PathBuf>,
 }
 
-fn clean_dir(dir: &str) -> Result<String> {
+pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
     if d.split('/').any(|seg| seg == ".." || seg == ".")
         || Path::new(&d).is_absolute()
@@ -201,7 +201,7 @@ impl Config {
     }
 
     /// 公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
-    fn detect_docs_dir(&self) -> Option<String> {
+    pub(crate) fn detect_docs_dir(&self) -> Option<String> {
         let names: Vec<String> = match self.read_ref() {
             Some((_, oid)) => self.git.top_level_names(&oid).ok()?,
             None => std::fs::read_dir(self.git.root())

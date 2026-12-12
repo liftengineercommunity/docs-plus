@@ -9,6 +9,7 @@ pub mod error;
 pub mod frontmatter;
 pub mod git;
 pub mod index;
+pub mod init;
 pub mod mcp;
 pub mod paths;
 pub mod rules;
