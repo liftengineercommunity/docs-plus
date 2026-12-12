@@ -143,7 +143,10 @@ mod tests {
 
     #[test]
     fn query_is_order_independent() {
-        assert_eq!(normalize_query("決済 エラー"), normalize_query("エラー  決済"));
+        assert_eq!(
+            normalize_query("決済 エラー"),
+            normalize_query("エラー  決済")
+        );
         assert_eq!(fold("ＡＰＩ"), "api");
     }
 }
