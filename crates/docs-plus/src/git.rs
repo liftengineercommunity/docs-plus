@@ -157,6 +157,13 @@ impl Git {
         .filter(|s| !s.is_empty())
     }
 
+    /// `<rev>:<path>` のオブジェクト ID（フォルダならツリー ID）。無ければ None。
+    pub fn object_at(&self, rev: &str, path: &str) -> Option<String> {
+        self.text(&["rev-parse", "--verify", "-q", &format!("{rev}:{path}")])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
     /// git config の値。無ければ None。
     pub fn config(&self, key: &str) -> Option<String> {
         self.text(&["config", "--get", key])
