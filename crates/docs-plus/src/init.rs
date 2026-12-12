@@ -26,7 +26,8 @@ pub enum DocsDirFrom {
     Arg,
     /// 公開ブランチの直下（無ければ作業ツリー）で見つけた
     Found,
-    /// 見つからないので既定（`DEFAULT_DOCS_DIRS[0]` = documents）
+    /// 見つからないので既定（`DEFAULT_DOCS_DIRS[0]` = documents）。
+    /// `config.toml` には `dirs` を書かず（コメントアウト）、`Config::load` の自動判定に任せる
     Default,
 }
 
@@ -66,6 +67,8 @@ pub enum GitignoreOutcome {
     Appended,
     /// すでにあったので足さなかった
     AlreadyPresent,
+    /// UTF-8 として読めない（UTF-16 など）ので、触らなかった。手で足してもらう
+    NotUtf8,
 }
 
 /// init の結果。表示は `render` で作る。
@@ -75,6 +78,10 @@ pub struct InitReport {
     pub root: PathBuf,
     pub config: ConfigOutcome,
     pub gitignore: GitignoreOutcome,
+    /// `--docs-dir` が指定されたが、設定ファイルがすでにあるので使わなかった
+    pub docs_dir_arg_unused: bool,
+    /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
+    pub ignore_warnings: Vec<String>,
     // #19 で `pub prereqs: Prereqs` を足す
 }
 
@@ -98,11 +105,27 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
             ConfigOutcome::AlreadyExists
         }
     };
-    let gitignore = ensure_gitignore(&root)?;
+    let gitignore = match ensure_gitignore(&root) {
+        Ok(g) => g,
+        Err(e) => {
+            // 途中で失敗したとき、何ができているかが分かるようにする
+            return Err(match &config {
+                ConfigOutcome::Created(_) => {
+                    Error::internal(format!("{}（{CONFIG_FILE} は作りました）", e.message))
+                }
+                ConfigOutcome::AlreadyExists => e,
+            });
+        }
+    };
+    let docs_dir_arg_unused =
+        o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
+    let ignore_warnings = check_ignore(&root);
     Ok(InitReport {
         root,
         config,
         gitignore,
+        docs_dir_arg_unused,
+        ignore_warnings,
     })
 }
 
@@ -158,16 +181,25 @@ fn toml_str(s: &str) -> String {
 }
 
 fn config_toml(d: &Detected) -> String {
+    // 見つからなかったときは dirs を固定しない（あとで documents/ ができても自動で探せるように）
+    let dirs = if d.docs_dir_from == DocsDirFrom::Default {
+        format!(
+            "# 書かなければ自動で探します（documents/ か Documents/）。決めたいときは外して書きます\n\
+             # dirs = [{}]\n",
+            toml_str(&d.docs_dir)
+        )
+    } else {
+        format!("dirs = [{}]\n", toml_str(&d.docs_dir))
+    };
     format!(
         "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
          # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
          \n\
          [docs]\n\
          # 文書フォルダ（リポジトリのルートからの相対パス）\n\
-         dirs = [{}]\n\
+         {dirs}\
          # 公開ブランチ（正本として読むブランチ）\n\
          public_branch = {}\n",
-        toml_str(&d.docs_dir),
         toml_str(&d.public_branch)
     )
 }
@@ -198,6 +230,8 @@ fn gitignore_addition(existing: Option<&str>) -> Option<String> {
     let Some(text) = existing else {
         return Some(format!("{LOCAL_CONFIG_FILE}\n"));
     };
+    // 先頭の BOM は行の一部ではない
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let present = text
         .lines()
         .map(str::trim)
@@ -219,7 +253,10 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
     use std::io::Write;
     let path = root.join(GITIGNORE_FILE);
     let existing = match std::fs::read(&path) {
-        Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+        Ok(b) => match String::from_utf8(b) {
+            Ok(s) => Some(s),
+            Err(_) => return Ok(GitignoreOutcome::NotUtf8),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(Error::internal(format!(
@@ -243,6 +280,42 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
     } else {
         GitignoreOutcome::Appended
     })
+}
+
+/// `git check-ignore -q` の結果。無視される = Some(true)、されない = Some(false)、分からない = None。
+fn is_ignored(root: &Path, rel: &str) -> Option<bool> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    match out.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// `.gitignore`（と他の除外設定）の結果、`config.toml` がコミットでき、`config.local.toml` がコミットされないかを確かめる。
+/// おかしければ警告の文を返す（ファイルは書き換えない）。
+fn check_ignore(root: &Path) -> Vec<String> {
+    let mut w = Vec::new();
+    if is_ignored(root, CONFIG_FILE) == Some(true) {
+        w.push(format!(
+            "{CONFIG_FILE} が git に無視されます（.gitignore の {} のような広い書き方に注意）。チームで共有するため、.gitignore を直して無視されないようにしてください",
+            ".docs-plus/"
+        ));
+    }
+    if is_ignored(root, LOCAL_CONFIG_FILE) == Some(false) {
+        w.push(format!(
+            "{LOCAL_CONFIG_FILE} が git に無視されません（後ろの行の否定などが原因かもしれません）。人ごとの設定を誤ってコミットしないよう、.gitignore を確かめてください"
+        ));
+    }
+    w
 }
 
 /// 結果を表示用の文字列にする（節ごとの行を空行でつなぐ。最後は改行で終わる）。
@@ -269,7 +342,9 @@ fn docs_dir_label(d: &Detected) -> String {
     let from = match d.docs_dir_from {
         DocsDirFrom::Arg => "--docs-dir の値",
         DocsDirFrom::Found => "自動で見つけました",
-        DocsDirFrom::Default => "見つからないので既定",
+        DocsDirFrom::Default => {
+            return "見つからないので既定（設定には書かず、自動で探します）".to_string();
+        }
     };
     format!("{dir}（{from}）")
 }
@@ -285,27 +360,34 @@ fn branch_label(d: &Detected) -> String {
 /// 「設定ファイル」の節の行。
 fn files_lines(r: &InitReport) -> Vec<String> {
     let mut lines = vec!["設定ファイル:".to_string()];
-    let mut changed = false;
+    let mut to_commit: Vec<&str> = Vec::new();
     match &r.config {
         ConfigOutcome::Created(d) => {
-            changed = true;
+            to_commit.push(CONFIG_FILE);
             lines.push(format!("  作りました: {CONFIG_FILE}"));
             lines.push(format!("    文書フォルダ: {}", docs_dir_label(d)));
             lines.push(format!("    公開ブランチ: {}", branch_label(d)));
         }
-        ConfigOutcome::AlreadyExists => lines.push(format!(
-            "  作りませんでした: {CONFIG_FILE} はすでにあります（上書きしません）"
-        )),
+        ConfigOutcome::AlreadyExists => {
+            lines.push(format!(
+                "  作りませんでした: {CONFIG_FILE} はすでにあります（上書きしません）"
+            ));
+            if r.docs_dir_arg_unused {
+                lines.push(
+                    "  --docs-dir は使いませんでした（設定ファイルがすでにあるため）".to_string(),
+                );
+            }
+        }
     }
     match r.gitignore {
         GitignoreOutcome::Created => {
-            changed = true;
+            to_commit.push(GITIGNORE_FILE);
             lines.push(format!(
                 "  作りました: {GITIGNORE_FILE}（{LOCAL_CONFIG_FILE} の1行）"
             ));
         }
         GitignoreOutcome::Appended => {
-            changed = true;
+            to_commit.push(GITIGNORE_FILE);
             lines.push(format!(
                 "  足しました: {GITIGNORE_FILE} に {LOCAL_CONFIG_FILE}"
             ));
@@ -313,10 +395,22 @@ fn files_lines(r: &InitReport) -> Vec<String> {
         GitignoreOutcome::AlreadyPresent => lines.push(format!(
             "  足しませんでした: {GITIGNORE_FILE} にはすでに {LOCAL_CONFIG_FILE} があります"
         )),
+        GitignoreOutcome::NotUtf8 => lines.push(format!(
+            "  足せませんでした: {GITIGNORE_FILE} が UTF-8 として読めません。手で {LOCAL_CONFIG_FILE} の1行を足してください"
+        )),
     }
-    if changed {
+    for w in &r.ignore_warnings {
+        lines.push(format!("  注意: {w}"));
+    }
+    if !to_commit.is_empty() {
+        let tail = if to_commit.contains(&CONFIG_FILE) {
+            format!("（{CONFIG_FILE} はチームで共通の設定です）")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "  作ったファイル・足した行はコミットしてください（{CONFIG_FILE} はチームで共通の設定です）"
+            "  コミットしてください: {}{tail}",
+            to_commit.join("、")
         ));
     }
     lines
@@ -542,6 +636,8 @@ mod tests {
             root: PathBuf::from("/tmp/work"),
             config,
             gitignore,
+            docs_dir_arg_unused: false,
+            ignore_warnings: Vec::new(),
         }
     }
 
@@ -578,5 +674,122 @@ mod tests {
         assert!(out.contains("すでにあります"), "{out}");
         assert!(out.contains("足しませんでした"), "{out}");
         assert!(!out.contains("コミットしてください"), "{out}");
+    }
+
+    #[test]
+    fn default_docs_dir_is_not_pinned_in_config() {
+        let repo = TestRepo::new();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(created(&r).docs_dir_from, DocsDirFrom::Default);
+        let text = std::fs::read_to_string(repo.clone.join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("# dirs = [\"documents\"]"), "{text}");
+        assert!(text.contains("自動で探します"), "{text}");
+        let t: toml::Table = text.parse().unwrap();
+        assert!(t["docs"].as_table().unwrap().get("dirs").is_none());
+        // dirs が無くても読め、自動判定が続く
+        let cfg = Config::load(&ov(&repo.clone)).unwrap();
+        assert_eq!(cfg.docs_dir_source, "default");
+        repo.commit_files(&[("Documents/a.md", "# a\n")], "docs");
+        let cfg = Config::load(&ov(&repo.clone)).unwrap();
+        assert_eq!(cfg.docs_dir, "Documents");
+        let out = render(&r);
+        assert!(
+            out.contains("見つからないので既定（設定には書かず、自動で探します）"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn gitignore_addition_ignores_bom() {
+        let l = LOCAL_CONFIG_FILE;
+        assert_eq!(gitignore_addition(Some(&format!("\u{feff}{l}\n"))), None);
+        assert_eq!(
+            gitignore_addition(Some("\u{feff}target/\n")),
+            Some(format!("{l}\n"))
+        );
+        assert_eq!(gitignore_addition(Some("\u{feff}")), Some(format!("{l}\n")));
+    }
+
+    #[test]
+    fn ensure_gitignore_leaves_non_utf8_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join(GITIGNORE_FILE);
+        // BOM（FF FE）付きの UTF-16LE
+        let mut bytes: Vec<u8> = vec![0xff, 0xfe];
+        bytes.extend("target/\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        std::fs::write(&p, &bytes).unwrap();
+        assert_eq!(
+            ensure_gitignore(tmp.path()).unwrap(),
+            GitignoreOutcome::NotUtf8
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        let out = render(&sample_report(
+            ConfigOutcome::AlreadyExists,
+            GitignoreOutcome::NotUtf8,
+        ));
+        assert!(out.contains("UTF-8 として読めません"), "{out}");
+        assert!(!out.contains("コミットしてください"), "{out}");
+    }
+
+    #[test]
+    fn reports_created_config_when_gitignore_fails() {
+        let repo = TestRepo::new();
+        // .gitignore がフォルダだと読めない
+        std::fs::create_dir(repo.clone.join(GITIGNORE_FILE)).unwrap();
+        let e = run(&ov(&repo.clone)).unwrap_err();
+        assert!(
+            e.message.contains(".docs-plus/config.toml は作りました"),
+            "{}",
+            e.message
+        );
+        assert!(repo.clone.join(CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn notes_unused_docs_dir_when_config_exists() {
+        let repo = TestRepo::new();
+        run(&ov(&repo.clone)).unwrap();
+        let o = Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("knowledge".into()),
+        };
+        let r = run(&o).unwrap();
+        assert!(r.docs_dir_arg_unused);
+        assert!(
+            render(&r).contains("--docs-dir は使いませんでした（設定ファイルがすでにあるため）")
+        );
+        assert!(!run(&ov(&repo.clone)).unwrap().docs_dir_arg_unused);
+    }
+
+    #[test]
+    fn render_lists_only_changed_files_to_commit() {
+        // config.toml は作らず .gitignore だけ足した
+        let out = render(&sample_report(
+            ConfigOutcome::AlreadyExists,
+            GitignoreOutcome::Appended,
+        ));
+        let line = out
+            .lines()
+            .find(|l| l.contains("コミットしてください"))
+            .unwrap();
+        assert!(line.contains(".gitignore"), "{line}");
+        assert!(!line.contains("config.toml"), "{line}");
+        // config.toml だけ作った
+        let d = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Found,
+            public_branch: "main".into(),
+            branch_from: BranchFrom::OriginHead,
+        };
+        let out = render(&sample_report(
+            ConfigOutcome::Created(d),
+            GitignoreOutcome::AlreadyPresent,
+        ));
+        let line = out
+            .lines()
+            .find(|l| l.contains("コミットしてください"))
+            .unwrap();
+        assert!(line.contains(".docs-plus/config.toml"), "{line}");
+        assert!(!line.contains(".gitignore"), "{line}");
     }
 }

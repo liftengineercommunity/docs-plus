@@ -90,4 +90,71 @@ mod 設定ファイルを作る {
         assert!(!sb.work.join(".docs-plus").exists(), "{msg}");
         assert!(!sb.work.join(".gitignore").exists(), "{msg}");
     }
+
+    #[test]
+    fn gitignore_が広いと_config_toml_がコミットできないので警告する() {
+        // 前提: `.gitignore` に `.docs-plus/` のような広いルールがあり、設定ファイルがすでにある
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(".gitignore", ".docs-plus/\n");
+        sb.write(".docs-plus/config.toml", "[docs]\n");
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 0 で、config.toml が無視されるという警告が出る（ファイルは書き換えない）
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("注意: .docs-plus/config.toml が git に無視されます"),
+            "{msg}"
+        );
+        assert!(
+            !r.stdout
+                .contains("config.local.toml が git に無視されません"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn 普通の_gitignore_なら警告しない() {
+        // 前提: 普通のリポジトリ
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 警告は出ない
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(!r.stdout.contains("注意:"), "{msg}");
+    }
+
+    #[test]
+    fn gitignore_の否定で_config_local_toml_が無視されないと警告する() {
+        // 前提: `.gitignore` の後ろの行が `config.local.toml` の無視を打ち消している
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(
+            ".gitignore",
+            ".docs-plus/config.local.toml\n!.docs-plus/config.local.toml\n",
+        );
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する（行はあるので足されない）
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 無視されていないという警告が出る
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("config.local.toml が git に無視されません"),
+            "{msg}"
+        );
+    }
 }
