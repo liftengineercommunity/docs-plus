@@ -14,7 +14,7 @@ SQLiteは1クローンにつき1ファイルとし、同じクローンの全MCP
 
 ## テーブルとキー
 
-実行用DDLは [db_schema.sql](db_schema.sql) に記載する。OIDはGitのオブジェクトIDの完全形。Git側でSHA-1またはSHA-256の表記を取得し、同じクローンに異なる形式を混在させない。
+実行用DDLは [db_schema.sql](db_schema.sql) に記載する（`user_version = 1`）。`conflict` と `write_check` は実装の2つ目のmigration（`crates/docs-plus/src/state.rs`、`user_version = 2`）で作る。OIDはGitのオブジェクトIDの完全形。Git側でSHA-1またはSHA-256の表記を取得し、同じクローンに異なる形式を混在させない。
 
 | テーブル | 主キーと外部キー | 保持する情報 |
 | --- | --- | --- |
@@ -23,6 +23,8 @@ SQLiteは1クローンにつき1ファイルとし、同じクローンの全MCP
 | `change_file` | PK `(base_key, head_oid, path)`、FK `(base_key, head_oid)` → `change_set` | パスごとの前後のオブジェクトID・Gitモード・増減行数。バイナリなど行数が取れない場合は両方 `NULL` |
 | `inbox_entry` | PK `(branch_ref, head_oid)`、FK `(base_key, head_oid)` → `change_set` | ブランチ先頭ごとの初回検知時刻、既読・無視、他の先頭に更新されたか、リモートから消えたか |
 | `owned_revision` | PK `(branch_ref, head_oid)`、FK `(base_key, head_oid)` → `change_set` | 自分の作業ブランチのコミットごとの比較元と、該当コミットをpushできたと確認した時刻。オフラインの新規作成も記録できる |
+| `conflict` | PK `id` | 文書どうしの食い違い。2つのパス、判断したときのそれぞれのblob、説明、判断（`align_old`・`keep_both`・`drop_new`・`defer`。未判断は `NULL`）、メモ、報告・判断の時刻。`defer` は未解決として残す（[MCP_DESIGN.md](MCP_DESIGN.md) 5章） |
+| `write_check` | PK `token` | 書く前の確認の `check_token`。操作、書こうとした内容の指紋、確認を求めた候補のパス、`align_old` のときの `group`、発行時刻（1時間で無効。MCP_DESIGN 4章） |
 
 ```mermaid
 erDiagram

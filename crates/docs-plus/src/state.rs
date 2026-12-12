@@ -1,4 +1,4 @@
-//! ローカルの状態データ（SQLite・WAL）。clone ごとに `.git/docs-plus/state.db` に置く（リポジトリには入らない）。
+//! ローカルの状態データ（SQLite・WAL）。clone ごとに `.git/docs-plus/state.sqlite3` に置く（リポジトリには入らない）。
 //!
 //! - v1: [documents/db_schema.sql](../../../documents/db_schema.sql) をそのまま流す（DB_DESIGN と実装を1つにする）。
 //! - v2: 食い違いの判断（`conflict`）と書く前の確認（`write_check`）。OPEN_DECISIONS #4 の提案どおり。
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn reopening_keeps_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x/state.db");
+        let path = dir.path().join("x/state.sqlite3");
         let conn = open(&path).unwrap();
         record_fetch(&conn, Err("offline")).unwrap();
         drop(conn);

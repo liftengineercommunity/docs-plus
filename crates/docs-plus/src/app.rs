@@ -98,7 +98,7 @@ pub struct DocsPlus {
 impl DocsPlus {
     pub fn open(o: &Overrides) -> Result<Self> {
         let cfg = Config::load(o)?;
-        let db = cfg.state_dir()?.join("state.db");
+        let db = cfg.state_dir()?.join("state.sqlite3");
         Self::with_db(cfg, state::open(&db)?)
     }
 
