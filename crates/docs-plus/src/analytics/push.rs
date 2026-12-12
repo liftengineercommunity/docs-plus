@@ -17,7 +17,7 @@ use crate::write::WriteLock;
 use super::day::{day_index, day_key};
 use super::log::UserLog;
 use super::store::{read_local, user_file};
-use super::{ANALYTICS_DIR, KEEP_DAYS, PUSH_ATTEMPTS};
+use super::{ANALYTICS_DIR, KEEP_DAYS, PUSH_ATTEMPTS, PUSH_INTERVAL_MS};
 
 /// state_dir の下に置く、push の結果のファイル名。
 pub const PUSH_STATE_FILE: &str = "analytics-push.json";
@@ -106,6 +106,36 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
 
 #[allow(dead_code)] // T-31-5 で fetch_origin から使う
 impl DocsPlus {
+    /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を見て push する。
+    /// 呼び出し元がロックを持っていること（ここでは取り直さない）。
+    pub(crate) fn analytics_after_fetch(
+        &self,
+        lock: &WriteLock,
+        fetched: bool,
+        now_ms: i64,
+    ) -> PushOutcome {
+        if !self.cfg.analytics {
+            return PushOutcome::Disabled;
+        }
+        // 保留分は push しない場合でもここで書く（ロックを持っているので）。
+        if let Err(e) = self.write_pending_locked(lock, now_ms) {
+            tracing::warn!("検索の行動の記録（保留分）を書けませんでした: {e}");
+        }
+        if !fetched {
+            return PushOutcome::Skipped;
+        }
+        let Ok(dir) = self.cfg.state_dir() else {
+            return PushOutcome::Skipped;
+        };
+        let state = load_push_state(&dir);
+        if let Some(last) = state.last_attempt_at_ms
+            && now_ms.saturating_sub(last) < PUSH_INTERVAL_MS
+        {
+            return PushOutcome::NotDue;
+        }
+        self.push_analytics(lock, now_ms)
+    }
+
     /// ローカルの記録を main の `.docs-plus/analytics/<利用者>.json` に push する。
     /// 呼び出し元がロックを持っていること。Pushed か Failed のときだけ PushState を保存する。
     pub(crate) fn push_analytics(&self, lock: &WriteLock, now_ms: i64) -> PushOutcome {
@@ -564,5 +594,148 @@ mod push_tests {
         assert_eq!(s.last_success_at_ms, Some(NOW + 5));
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
         assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod after_fetch_tests {
+    use super::push_tests::*;
+    use super::*;
+
+    const HOUR: i64 = PUSH_INTERVAL_MS;
+
+    #[test]
+    fn 一時間の条件で_push_する() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        // 1 回目は push
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        // 30 分後は NotDue（新しい記録があっても送らない）
+        drop(l);
+        record(&dp, vec![open_event("ops/oncall.md")], NOW + HOUR / 2);
+        let l = lock(&dp);
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR / 2),
+            PushOutcome::NotDue
+        );
+        // ちょうど 1 時間後は送る
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR),
+            PushOutcome::Pushed { .. }
+        ));
+        // 61 分後に新しい記録が無ければ NothingToPush で状態は変わらない
+        let before = load_push_state(&dir);
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, NOW + 2 * HOUR + 60_000),
+            PushOutcome::NothingToPush
+        );
+        assert_eq!(load_push_state(&dir), before);
+    }
+
+    #[test]
+    fn 失敗は残り_ローカルは消えず_権限が戻れば送られる() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        repo.reject_pushes("権限がありません");
+        let l = lock(&dp);
+        let out = dp.analytics_after_fetch(&l, true, NOW);
+        assert!(
+            matches!(out, PushOutcome::Failed(ref m) if m.contains("権限がありません")),
+            "{out:?}"
+        );
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("failed"));
+        assert!(
+            s.last_error
+                .as_deref()
+                .unwrap()
+                .contains("権限がありません")
+        );
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, None);
+        // 失敗でも 1 時間は NotDue（D15）
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR - 1),
+            PushOutcome::NotDue
+        );
+        // ローカルの記録は残っている
+        assert!(
+            !super::read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .is_empty()
+        );
+        // 権限が戻って 1 時間たてば送られる
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR),
+            PushOutcome::Pushed { .. }
+        ));
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_success_at_ms, Some(NOW + HOUR));
+    }
+
+    #[test]
+    fn fetch_が失敗したら_skipped_で状態は変わらない() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert_eq!(
+            dp.analytics_after_fetch(&l, false, NOW),
+            PushOutcome::Skipped
+        );
+        assert_eq!(
+            load_push_state(&dp.cfg.state_dir().unwrap()),
+            PushState::default()
+        );
+    }
+
+    #[test]
+    fn opt_out_なら_disabled() {
+        let repo = repo();
+        let mut dp = open(&repo);
+        dp.cfg.analytics = false;
+        let l = lock(&dp);
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Disabled
+        );
+    }
+
+    #[test]
+    fn 保留分は_fetch_が失敗しても書かれる() {
+        let repo = repo();
+        let dp = open(&repo);
+        let l = lock(&dp);
+        // ロックを持っている間の記録は保留になる
+        let out = dp.record_events(
+            crate::analytics::Actor::Human,
+            vec![open_event("ops/release.md")],
+            NOW,
+        );
+        assert_eq!(out, crate::analytics::recorder::RecordOutcome::Deferred);
+        assert_eq!(
+            dp.analytics_after_fetch(&l, false, NOW),
+            PushOutcome::Skipped
+        );
+        assert!(
+            !super::read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .is_empty()
+        );
     }
 }
