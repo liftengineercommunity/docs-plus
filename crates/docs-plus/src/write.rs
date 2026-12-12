@@ -161,7 +161,8 @@ pub struct WriteResult {
     /// 書き込みは行ったが、確かめてほしいこと
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// AI が次にすること
+    /// AI が次にすること（MCP では応答の外枠の next_step に移す）
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_step: Option<String>,
 }
 
