@@ -1,9 +1,11 @@
 //! `docs+ init`（SPEC 5.9）。導入の最初の一歩: `.docs-plus/config.toml` を作り、
 //! `.docs-plus/config.local.toml` を `.gitignore` に足す。
 //!
-//! - `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
+//! - 設定ファイルを作るところは `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
 //!   自動判定は `Config` と同じ判定を使う（文書フォルダは `Config::detect_docs_dir`、公開ブランチは origin/HEAD → main）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
+//! - 前提（コミット・公開ブランチ・origin・設定ファイル）を確かめ、足りなければ手順を案内する。前提が欠けていてもエラーにしない。
+//!   `Config::load` は設定ファイルを作った後の `check_prereqs` の中だけで呼び、失敗しても止めない。
 //! - ネットワークに出ない（fetch・push をしない）。状態 DB（`.git/docs-plus/`）も作らない。
 
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{
     self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, LOCAL_CONFIG_FILE, Overrides, REMOTE,
 };
-use crate::error::{Error, Result};
+use crate::error::{Code, Error, Result};
 use crate::git::Git;
 
 /// `.gitignore` の場所（リポジトリのルートから）。
@@ -116,7 +118,13 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
         Some(p) => p.clone(),
         None => std::env::current_dir()?,
     };
-    let git = Git::discover(&start)?;
+    let git = Git::discover(&start).map_err(|e| {
+        if e.code == Code::InvalidArgument {
+            Error::invalid(format!("{}\n{NOT_A_REPO_HINT}", e.message))
+        } else {
+            e
+        }
+    })?;
     let docs_dir_arg = o.docs_dir.as_deref().map(config::clean_dir).transpose()?;
     let root = git.root().to_path_buf();
 
@@ -469,6 +477,9 @@ fn files_lines(r: &InitReport) -> Vec<String> {
     }
     lines
 }
+
+/// git のリポジトリの外で実行されたときに、エラーの文に足す始め方。
+const NOT_A_REPO_HINT: &str = "docs+ はコードのリポジトリの中に置きます。新しく始めるなら git init -b main（または GitHub でリポジトリを作って git clone）してから、もう一度 docs-plus init を実行してください";
 
 /// 手順の字下げ（項目より深く）。
 const STEP: &str = "       ";
