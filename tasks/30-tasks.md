@@ -6,8 +6,8 @@
 
 | ID | 内容 | 触るファイル | 依存 | 並列 | 状態 |
 |---|---|---|---|---|---|
-| T-30-1 | Q・R の表と倍率（Signals、HitSignals、behavior_boost、combined_boost） | `src/analytics/signals.rs` | #29 | 不可 | 未着手 |
-| T-30-2 | 検索スコアに倍率を掛ける（search_with、SearchHit.signals） | `src/search.rs` | T-30-1 | 不可 | 未着手 |
+| T-30-1 | Q・R の表と倍率（Signals、HitSignals、behavior_boost、combined_boost） | `src/analytics/signals.rs` | #29 | 不可 | 完了 |
+| T-30-2 | 検索スコアに倍率を掛ける（search_with、SearchHit.signals） | `src/search.rs` | T-30-1 | 不可 | 完了 |
 | T-30-3 | ローカル記録から表を作り MCP と CLI に出す（ranking_signals、app.rs の search、mcp.rs の説明文、main.rs の「★ N 人日」） | `src/analytics/signals.rs`, `src/app.rs`, `src/mcp.rs`, `src/main.rs` | T-30-2 | 不可 | 未着手 |
 | T-30-4 | #16 の決定を設計書に書き残す | - | - | - | やらない（設計書は変えない方針。PROGRESS.md に残す） |
 
