@@ -376,6 +376,7 @@ pub fn render(r: &InitReport) -> String {
     let sections: Vec<Vec<String>> = vec![
         vec![format!("docs+ init: {}", r.root.display())],
         files_lines(r),
+        prereq_lines(&r.prereqs),
     ];
     let mut out = sections
         .iter()
@@ -467,6 +468,127 @@ fn files_lines(r: &InitReport) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// 手順の字下げ（項目より深く）。
+const STEP: &str = "       ";
+
+/// 「前提の確認」の節の行。上から順に実行すれば済む並び（コミット → 公開ブランチ → origin → 設定ファイル）にする。
+fn prereq_lines(p: &Prereqs) -> Vec<String> {
+    let b = &p.public_branch;
+    let mut l = vec!["前提の確認:".to_string()];
+    let step = |l: &mut Vec<String>, depth: usize, text: String| {
+        l.push(format!("{STEP}{}{text}", "  ".repeat(depth)));
+    };
+
+    // コミット
+    if p.has_commits {
+        l.push("  [済] コミットがあります".to_string());
+    } else {
+        l.push("  [未] コミットがありません（空のリポジトリ）".to_string());
+        step(
+            &mut l,
+            0,
+            "初期コミットを作る手順（README.md なども一緒にコミットしてかまいません）:".into(),
+        );
+        step(&mut l, 1, format!("git add {GITIGNORE_FILE} {CONFIG_FILE}"));
+        step(&mut l, 1, "git commit -m \"docs+ を導入する\"".into());
+        step(&mut l, 1, format!("git branch -M {b}"));
+        if p.has_origin {
+            step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+        }
+        step(
+            &mut l,
+            0,
+            format!(
+                "初期コミットは「変更は PR を通す」の例外です（SPEC 5.9）。ブランチ保護などで直接 push できないときは、GitHub の画面で README を作って最初のコミットにし、git pull {REMOTE} {b} で取り込んでください"
+            ),
+        );
+    }
+
+    // 公開ブランチ
+    if !p.has_commits {
+        l.push(format!(
+            "  [未] 公開ブランチ {b} はまだありません（初期コミットで作られます）"
+        ));
+    } else if p.local_public {
+        l.push(format!("  [済] 公開ブランチ {b} があります"));
+    } else if p.origin_public {
+        l.push(format!(
+            "  [未] 公開ブランチ {b} がローカルにありません（{REMOTE}/{b} はあります）"
+        ));
+        step(&mut l, 0, "ローカルに作る手順:".into());
+        step(&mut l, 1, "docs-plus sync".into());
+    } else {
+        l.push(format!("  [未] 公開ブランチ {b} がありません"));
+        step(&mut l, 0, "作る手順（今のブランチから作る場合）:".into());
+        step(&mut l, 1, format!("git branch {b}"));
+        if p.has_origin {
+            step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+        }
+        step(
+            &mut l,
+            0,
+            format!(
+                "別のブランチを公開ブランチにするときは、{CONFIG_FILE} の public_branch を書き換えてください"
+            ),
+        );
+    }
+
+    // origin
+    if p.has_origin {
+        l.push(format!("  [済] {REMOTE} があります"));
+    } else {
+        l.push(format!(
+            "  [未] {REMOTE} がありません（docs+ は remote に {REMOTE} を使います）"
+        ));
+        step(&mut l, 0, "追加する手順:".into());
+        step(
+            &mut l,
+            1,
+            format!("git remote add {REMOTE} <GitHub のリポジトリの URL>"),
+        );
+        step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
+    }
+
+    // 設定ファイル
+    match &p.config_error {
+        None => l.push("  [済] 設定ファイルを読めます".to_string()),
+        Some(e) => {
+            // 2行目以降は手順と同じ深さに字下げして続ける
+            let mut it = e.lines();
+            l.push(format!(
+                "  [未] 設定ファイルを読めません: {}",
+                it.next().unwrap_or("")
+            ));
+            for rest in it {
+                l.push(format!("{STEP}{rest}"));
+            }
+            step(
+                &mut l,
+                0,
+                format!(
+                    "直すか、消してから docs-plus init をやり直してください。ほかの前提は、自動で決めた公開ブランチ {b} で確かめました"
+                ),
+            );
+        }
+    }
+
+    l.push(String::new());
+    l.push(if p.ok() {
+        "  前提は済んでいます（自分で確かめることは下にあります）".to_string()
+    } else {
+        "  足りない前提があります。上の手順のあとで docs-plus init をもう一度実行すると、確かめ直せます".to_string()
+    });
+    l.push(String::new());
+    l.push("  自分で確かめること:".to_string());
+    l.push("    - git の認証が済んでいて、origin に push できること（docs+ は資格情報を持たず、git の設定をそのまま使います）".to_string());
+    l.push("    - レビュー担当者（リーダー）が決まっていること".to_string());
+    l.push(String::new());
+    l.push("  ブランチ保護について:".to_string());
+    l.push(format!("    - 検索の行動の記録は、.docs-plus/analytics/ の変更を公開ブランチ {b} に直接 push します（「変更は PR を通す」の例外。SPEC 5.10）"));
+    l.push(format!("    - ブランチ保護で {b} への push を PR 必須にしているときは、.docs-plus/analytics/ への push を許す設定が要ります。記録を止める人は {LOCAL_CONFIG_FILE} に [user] analytics = false と書きます"));
+    l
 }
 
 #[cfg(test)]
@@ -913,5 +1035,123 @@ mod tests {
         assert_eq!(pr.public_branch, "release");
         assert!(!pr.local_public);
         assert!(pr.origin_public);
+    }
+
+    fn lines_of(p: &Prereqs) -> String {
+        prereq_lines(p).join("\n")
+    }
+
+    fn pos(text: &str, needle: &str) -> usize {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle} が無い:\n{text}"))
+    }
+
+    #[test]
+    fn all_ok_says_done_and_guides_branch_protection() {
+        let t = lines_of(&ok_prereqs());
+        assert!(t.contains("前提は済んでいます"), "{t}");
+        assert_eq!(t.matches("[済]").count(), 4, "{t}");
+        assert!(!t.contains("[未]"), "{t}");
+        for want in [
+            "自分で確かめること",
+            "レビュー担当者",
+            "ブランチ保護",
+            ".docs-plus/analytics/",
+        ] {
+            assert!(t.contains(want), "{want} が無い:\n{t}");
+        }
+    }
+
+    #[test]
+    fn empty_repo_without_origin_lists_steps_in_runnable_order() {
+        let t = lines_of(&Prereqs {
+            has_commits: false,
+            local_public: false,
+            origin_public: false,
+            has_origin: false,
+            ..ok_prereqs()
+        });
+        for want in [
+            "コミットがありません",
+            "はまだありません（初期コミットで作られます）",
+            "origin がありません",
+        ] {
+            assert!(t.contains(want), "{want} が無い:\n{t}");
+        }
+        let commit = pos(&t, "git commit");
+        let add = pos(&t, "git remote add origin");
+        let push = pos(&t, "git push -u origin main");
+        assert!(commit < add && add < push, "{t}");
+        assert_eq!(t.matches("git push -u origin main").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn empty_repo_with_origin_pushes_initial_commit() {
+        let t = lines_of(&Prereqs {
+            has_commits: false,
+            local_public: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        assert_eq!(t.matches("git push -u origin main").count(), 1, "{t}");
+        assert!(pos(&t, "git commit") < pos(&t, "git push -u origin main"));
+        assert!(!t.contains("origin がありません"), "{t}");
+    }
+
+    #[test]
+    fn public_branch_only_on_origin_suggests_sync() {
+        let t = lines_of(&Prereqs {
+            local_public: false,
+            origin_public: true,
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains("ローカルにありません（origin/main はあります）"),
+            "{t}"
+        );
+        assert!(t.contains("docs-plus sync"), "{t}");
+    }
+
+    #[test]
+    fn missing_public_branch_suggests_branch_or_config_edit() {
+        let t = lines_of(&Prereqs {
+            local_public: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        for want in [
+            "公開ブランチ main がありません",
+            "git branch main",
+            "git push -u origin main",
+            "public_branch を書き換えて",
+        ] {
+            assert!(t.contains(want), "{want} が無い:\n{t}");
+        }
+        assert_eq!(t.matches("git push -u origin main").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn config_error_is_shown_and_indented() {
+        let t = lines_of(&Prereqs {
+            config_error: Some("X を読めません: line1\nline2".into()),
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains("設定ファイルを読めません: X を読めません: line1"),
+            "{t}"
+        );
+        let l2 = t.lines().find(|l| l.contains("line2")).unwrap();
+        assert!(l2.starts_with(' '), "{t}");
+        assert!(t.contains("自動で決めた公開ブランチ main"), "{t}");
+    }
+
+    #[test]
+    fn missing_prereq_is_not_done() {
+        let t = lines_of(&Prereqs {
+            has_origin: false,
+            ..ok_prereqs()
+        });
+        assert!(t.contains("足りない前提があります"), "{t}");
+        assert!(!t.contains("前提は済んでいます"), "{t}");
     }
 }
