@@ -8,10 +8,11 @@ use serde::Serialize;
 
 use crate::app::{DocsPlus, iso8601};
 
-use super::ANALYTICS_DIR;
+use super::day::day_index;
 use super::log::UserLog;
-use super::push::{PushState, load_push_state};
+use super::push::{PushState, load_push_state, sanitize_push_error};
 use super::store::{read_local, user_file};
+use super::{ANALYTICS_DIR, KEEP_DAYS};
 
 /// `status` の `analytics`。
 #[derive(Debug, Clone, Serialize)]
@@ -45,7 +46,7 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
         last_push_at: s.last_success_at_ms.map(iso8601),
         last_push_status,
         last_push_error: if last_push_status == "failed" {
-            s.last_error.clone()
+            s.last_error.as_deref().map(sanitize_push_error)
         } else {
             None
         },
@@ -58,28 +59,44 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
 impl DocsPlus {
     /// push の状況。Err にしない（読めないものは既定値・null に落とす）。
     pub fn analytics_status(&self) -> AnalyticsStatus {
+        self.analytics_status_at(crate::state::now_ms())
+    }
+
+    /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
+    pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
         let state = match self.cfg.state_dir() {
             Ok(dir) => load_push_state(&dir),
             Err(_) => PushState::default(),
         };
         let mut st = from_push_state(self.cfg.analytics, &state);
         if self.cfg.analytics {
-            st.unpushed = self.count_unpushed();
+            st.unpushed = self.count_unpushed(now_ms);
         }
         st
     }
 
     /// origin の公開ブランチの自分のファイルに無い、ローカルの記録の件数（git は 4 回前後）。
-    /// origin に公開ブランチが無い・ファイルが壊れている・ローカルが読めないときは None。
+    /// origin に公開ブランチが無い・読み込みに失敗した・ファイルが壊れている・ローカルが読めないときは None
+    /// （git の失敗を「全部未 push」と見せない）。ファイルが本当に無いときだけ空と比べる。
+    /// push と同じ規則で、90 日より古い日は数えない。
     /// まだ書かれていない保留分は数えない（ロックを取らず、書き込みもしない）。
-    fn count_unpushed(&self) -> Option<usize> {
+    fn count_unpushed(&self, now_ms: i64) -> Option<usize> {
         let git = &self.cfg.git;
-        let local = read_local(git, &self.cfg.user).ok()?.log;
+        let mut local = read_local(git, &self.cfg.user).ok()?.log;
+        local.prune(day_index(now_ms), KEEP_DAYS);
         let base = git.resolve_commit(&self.cfg.origin_public_ref())?;
         let file = format!("{ANALYTICS_DIR}/{}", user_file(&self.cfg.user));
-        let remote = match git.read_file(&base, &file) {
+        let entries = git.ls_tree(&base, ANALYTICS_DIR).ok()?;
+        let oid = entries
+            .iter()
+            .find(|e| e.path == file && e.is_file())
+            .map(|e| e.oid.clone());
+        let remote = match oid {
             None => UserLog::new(&crate::write::user_slug(&self.cfg.user)),
-            Some(bytes) => UserLog::parse(&bytes).ok()?,
+            Some(oid) => {
+                let blobs = git.read_blobs(std::slice::from_ref(&oid)).ok()?;
+                UserLog::parse(blobs.get(&oid)?).ok()?
+            }
         };
         Some(local.count_missing_from(&remote))
     }
@@ -178,7 +195,7 @@ mod tests {
     fn 記録が無ければ_not_yet_で未_push_は_0() {
         let repo = repo();
         let dp = open(&repo);
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert!(s.enabled);
         assert_eq!(s.last_push_status, "not_yet");
         assert_eq!(s.last_push_at, None);
@@ -192,7 +209,7 @@ mod tests {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md", "ops/oncall.md"]);
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert_eq!(s.last_push_status, "not_yet");
         assert_eq!(s.last_push_at, None);
         assert_eq!(s.unpushed, Some(2));
@@ -205,7 +222,7 @@ mod tests {
         record(&dp, &["ops/release.md"]);
         let out = push(&dp, NOW);
         assert!(matches!(out, PushOutcome::Pushed { .. }), "{out:?}");
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert_eq!(s.last_push_status, "ok");
         assert_eq!(s.last_push_at.as_deref(), Some("2026-12-11T12:00:00Z"));
         assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
@@ -213,7 +230,7 @@ mod tests {
         assert_eq!(s.unpushed, Some(0));
         // push 後に記録が増えたら、その分だけ未 push
         record(&dp, &["ops/oncall.md"]);
-        assert_eq!(dp.analytics_status().unpushed, Some(1));
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, Some(1));
     }
 
     #[test]
@@ -224,7 +241,7 @@ mod tests {
         repo.reject_pushes("push は許可されていません");
         let out = push(&dp, NOW);
         assert!(matches!(out, PushOutcome::Failed(_)), "{out:?}");
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert_eq!(s.last_push_status, "failed");
         assert!(
             s.last_push_error
@@ -243,7 +260,7 @@ mod tests {
         let mut dp = open(&repo);
         record(&dp, &["ops/release.md"]);
         dp.cfg.analytics = false;
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert!(!s.enabled);
         assert_eq!(s.unpushed, None);
         assert_eq!(s.last_push_status, "not_yet");
@@ -259,15 +276,125 @@ mod tests {
             "bad",
         );
         crate::git::testutil::git(&repo.clone, &["fetch", "origin"]);
-        let s = dp.analytics_status();
+        let s = dp.analytics_status_at(NOW);
         assert_eq!(s.unpushed, None);
+    }
+
+    #[test]
+    fn origin_の読み込みに失敗したら未_push_は_null() {
+        use crate::analytics::day::{day_index, day_key};
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        // main に自分のファイルを置いてから、その blob を壊す（git が読めない）
+        let mut other = UserLog::new("Test-User");
+        other.add(
+            &day_key(day_index(NOW)),
+            Actor::Human,
+            &Event::Open {
+                path: "ops/oncall.md".into(),
+            },
+        );
+        repo.push_from_other(
+            &[(".docs-plus/analytics/Test-User.json", &other.to_json())],
+            "x",
+        );
+        crate::git::testutil::git(&repo.clone, &["fetch", "-q", "origin"]);
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, Some(1));
+        let base = dp
+            .cfg
+            .git
+            .resolve_commit(&dp.cfg.origin_public_ref())
+            .unwrap();
+        let entries = dp.cfg.git.ls_tree(&base, ANALYTICS_DIR).unwrap();
+        let oid = &entries
+            .iter()
+            .find(|e| e.path.ends_with("Test-User.json"))
+            .unwrap()
+            .oid;
+        let obj = repo
+            .clone
+            .join(".git")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..]);
+        if obj.exists() {
+            let mut perm = std::fs::metadata(&obj).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(&obj, perm).unwrap();
+            std::fs::write(&obj, b"broken").unwrap();
+            assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+        } else {
+            // pack に入っているときは、origin への参照を消して読めない状態にする
+            crate::git::testutil::git(
+                &repo.clone,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+            );
+            assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+        }
+    }
+
+    #[test]
+    fn 公開ブランチに記録のフォルダが無ければ_全部が未_push() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md", "ops/oncall.md"]);
+        // main に自分のファイルが無い（フォルダごと無い）のは「本当に無い」
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, Some(2));
+    }
+
+    #[test]
+    fn 九十日より古い日は未_push_に数えない() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/oncall.md"]);
+        let dir_now = NOW;
+        // 100 日前の記録を足す
+        let out = dp.record_events(
+            Actor::Human,
+            vec![Event::Open {
+                path: "ops/release.md".into(),
+            }],
+            NOW - 100 * 86_400_000,
+        );
+        assert!(
+            matches!(out, super::super::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+        // 100 日前の日はローカルの記録に残っていても、数えるのは新しい 1 件だけ
+        assert_eq!(dp.analytics_status_at(dir_now).unpushed, Some(1));
+        // 時間が進んで、残りも 90 日を過ぎれば 0
+        assert_eq!(
+            dp.analytics_status_at(NOW + 100 * 86_400_000).unpushed,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn nothingtopush_のあとは_ok_になる() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        repo.reject_pushes("権限がありません");
+        assert!(matches!(push(&dp, NOW), PushOutcome::Failed(_)));
+        assert_eq!(dp.analytics_status_at(NOW).last_push_status, "failed");
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、NothingToPush で ok に戻る
+        let hook = repo.origin.join("hooks").join("pre-receive");
+        std::fs::remove_file(hook).unwrap();
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(push(&dp, later), PushOutcome::NothingToPush);
+        let s = dp.analytics_status_at(later);
+        assert_eq!(s.last_push_status, "ok");
+        assert_eq!(s.last_push_error, None);
+        assert!(s.last_push_at.is_some());
     }
 
     #[test]
     fn json_の形() {
         let repo = repo();
         let dp = open(&repo);
-        let v = serde_json::to_value(dp.analytics_status()).unwrap();
+        let v = serde_json::to_value(dp.analytics_status_at(NOW)).unwrap();
         assert_eq!(v["enabled"], true);
         assert_eq!(v["last_push_status"], "not_yet");
         assert!(v["last_push_at"].is_null());
