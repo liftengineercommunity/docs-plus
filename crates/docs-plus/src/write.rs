@@ -430,7 +430,14 @@ impl WriteLock {
                 .open(&path)
             {
                 Ok(_) => return Ok(Some(Self { path })),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows では、別のプロセスが Drop で消している最中の create_new が
+                // PermissionDenied になる。AlreadyExists と同じく、待って再試行する。
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
