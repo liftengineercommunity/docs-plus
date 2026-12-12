@@ -169,24 +169,28 @@ impl DocsPlus {
         let today = day_index(now_ms);
         let git = &self.cfg.git;
         let origin_ref = self.cfg.origin_public_ref();
-        let key = (
-            git.object_at(&origin_ref, ANALYTICS_DIR),
-            git.resolve_commit(LOCAL_REF),
-            today,
-        );
+        // 読めなかった理由（キャッシュせず、警告に残す）
+        let mut failures: Vec<String> = Vec::new();
+        // ツリーを探す git の失敗は「フォルダが無い」と取り違えない。
+        let tree = git.tree_at(&origin_ref, ANALYTICS_DIR).unwrap_or_else(|e| {
+            tracing::warn!("全員分の検索の記録を探せません: {}", e.message);
+            failures.push(format!("全員分の記録を読めません（{}）", e.message));
+            None
+        });
+        let tree_failed = !failures.is_empty();
+        let key = (tree, git.resolve_commit(LOCAL_REF), today);
         let Ok(mut cache) = self.analytics().ranking.lock() else {
             tracing::warn!("順位の表のロックが壊れています");
             return Arc::new(Signals::default());
         };
-        if cache.key.as_ref() == Some(&key) {
+        if !tree_failed && cache.key.as_ref() == Some(&key) {
             return Arc::clone(&cache.signals);
         }
-        let mut ok = true;
         // 全員分（origin の公開ブランチが無い・analytics が無ければ空）
         let mut team = if key.0.is_some() {
             read_team(git, &origin_ref).unwrap_or_else(|e| {
                 tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
-                ok = false;
+                failures.push(format!("全員分の記録を読めません（{}）", e.message));
                 TeamLogs::default()
             })
         } else {
@@ -198,16 +202,14 @@ impl DocsPlus {
             Ok(l) => Some(l.log),
             Err(e) => {
                 tracing::warn!("検索の順位に使う記録を読めません: {}", e.message);
-                ok = false;
+                failures.push(format!("ローカルの記録を読めません（{}）", e.message));
                 None
             }
         };
+        let ok = failures.is_empty();
         if let Some(local) = local {
-            match team
-                .logs
-                .iter_mut()
-                .find(|(u, _)| u.to_lowercase() == slug.to_lowercase())
-            {
+            // ファイル名の完全一致（`<slug>.json`）。大文字小文字だけ違う別人とは混ぜない。
+            match team.logs.iter_mut().find(|(u, _)| *u == slug) {
                 Some((_, mine)) => {
                     mine.union_with(&local);
                 }
@@ -215,14 +217,15 @@ impl DocsPlus {
             }
         }
         let signals = Arc::new(Signals::build(&team.logs, today));
+        let mut warnings = team.warnings;
+        warnings.extend(failures);
         if ok {
             cache.key = Some(key);
             cache.signals = Arc::clone(&signals);
-            cache.warnings = team.warnings;
         } else {
             cache.key = None;
-            cache.warnings = team.warnings;
         }
+        cache.warnings = warnings;
         signals
     }
 
@@ -640,6 +643,124 @@ mod tests {
             let s = dp.ranking_signals(crate::state::now_ms());
             assert_eq!(s.reads_30d("ops/release.md"), 0.0);
             assert!(dp.analytics_warnings().is_empty());
+        }
+
+        #[test]
+        fn own_file_match_is_exact_not_case_insensitive() {
+            let repo = team_repo();
+            let mut dp = open_dp(&repo);
+            dp.cfg.user = "alice".into();
+            assert_eq!(crate::write::user_slug(&dp.cfg.user), "alice");
+            // main に `Alice.json`（別人）と `alice.json`（自分）。大文字小文字を変えるので
+            // 作業ツリーを通さず、一時 index でツリーを作る。
+            let git = dp.cfg.git.clone();
+            let base = git.resolve_commit("origin/main").unwrap();
+            let mut tree = base.clone();
+            let tmp = repo._tmp.path().join("idx");
+            for (name, user) in [("Alice.json", "Alice"), ("alice.json", "alice")] {
+                let mut l = UserLog::new(user);
+                if user == "Alice" {
+                    l.add(
+                        &today_key(),
+                        Actor::Human,
+                        &Event::Open {
+                            path: "ops/release.md".into(),
+                        },
+                    );
+                }
+                let blob = git.hash_object(l.to_json().as_bytes(), true).unwrap();
+                tree = git
+                    .tree_with_file(&tree, &format!(".docs-plus/analytics/{name}"), &blob, &tmp)
+                    .unwrap();
+            }
+            let commit = git
+                .commit_tree(&tree, &[base.as_str()], "alice", true)
+                .unwrap();
+            git.update_ref("refs/remotes/origin/main", &commit, Some(&base), "test")
+                .unwrap();
+            // 自分のローカルの記録（別人と同じ文書を同じ日に開いた）
+            let now = crate::state::now_ms();
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            // 別人 1 人日 + 自分 1 人日。`Alice.json` に混ざると 1 人日に潰れる。
+            assert_eq!(s.reads_30d("ops/release.md"), 2.0);
+            assert!(dp.analytics_warnings().is_empty());
+        }
+
+        /// origin の公開ブランチのコミットのツリーのオブジェクトを消し、git が失敗するようにする。
+        fn corrupt_origin_ref(repo: &TestRepo) {
+            crate::git::testutil::delete_root_tree_object(&repo.clone, "refs/remotes/origin/main");
+        }
+
+        #[test]
+        fn git_failure_on_tree_is_warned_not_cached_as_empty() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            let good = dp.ranking_signals(now);
+            assert_eq!(good.reads_30d("ops/release.md"), 1.0);
+            assert!(dp.analytics_warnings().is_empty());
+            corrupt_origin_ref(&repo);
+            let bad = dp.ranking_signals(now);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("全員分の記録を読めません"), "{w:?}");
+            // 失敗はキャッシュしない（次も試す）
+            let again = dp.ranking_signals(now);
+            assert!(!Arc::ptr_eq(&bad, &again));
+            assert_eq!(dp.analytics_warnings().len(), 1);
+        }
+
+        #[test]
+        fn unreadable_local_log_is_warned() {
+            let repo = repo();
+            let dp = open_dp(&repo);
+            broken_local(&repo);
+            let _ = dp.ranking_signals(NOW);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("ローカルの記録を読めません"), "{w:?}");
+        }
+
+        /// ローカルの記録のブランチを、壊れた JSON にする。
+        fn broken_local(repo: &TestRepo) {
+            let oid = git_stdin(repo, &["hash-object", "-w", "--stdin"], b"{ broken");
+            let tree = git_stdin(
+                repo,
+                &["mktree"],
+                format!("100644 blob {oid}\tTest-User.json\n").as_bytes(),
+            );
+            let commit = git(&repo.clone, &["commit-tree", &tree, "-m", "broken"]);
+            git(
+                &repo.clone,
+                &["update-ref", "refs/heads/docs-plus-analytics", &commit],
+            );
+        }
+
+        fn git_stdin(repo: &TestRepo, args: &[&str], input: &[u8]) -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    c.stdin.take().unwrap().write_all(input)?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
 
         #[test]

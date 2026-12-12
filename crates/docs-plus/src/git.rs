@@ -164,6 +164,38 @@ impl Git {
             .filter(|s| !s.is_empty())
     }
 
+    /// 完全な ref（`refs/...`）のコミットにある `path`（フォルダ）のオブジェクト ID。
+    /// ref やパスが本当に無いときだけ `Ok(None)`、それ以外の git の失敗（オブジェクトが壊れている・
+    /// git を実行できない等）は Err にする。`object_at` は失敗も None にする（`rev-parse -q` は
+    /// 失敗を黙って終了コード 1 にする）ので、結果をキャッシュする側ではこちらを使う。
+    pub fn tree_at(&self, full_ref: &str, path: &str) -> Result<Option<String>> {
+        // `for-each-ref` は ref が無くても成功で空を返し、失敗とは区別できる。
+        let refs = self.text(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            full_ref,
+        ])?;
+        let Some(commit) = refs
+            .lines()
+            .find_map(|l| l.strip_prefix(full_ref)?.strip_prefix(' '))
+        else {
+            return Ok(None);
+        };
+        // `ls-tree`（-r なし）は、パスが無ければ成功で空、あれば `<mode> <type> <oid>\t<path>`。
+        let out = self.run(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+        let line = String::from_utf8_lossy(&out);
+        let oid = line
+            .split('\0')
+            .filter_map(|rec| rec.split_once('\t'))
+            .filter(|(_, p)| *p == path)
+            .find_map(|(meta, _)| {
+                let mut it = meta.split(' ');
+                let (_mode, kind, oid) = (it.next()?, it.next()?, it.next()?);
+                (kind == "tree").then(|| oid.to_string())
+            });
+        Ok(oid)
+    }
+
     /// git config の値。無ければ None。
     pub fn config(&self, key: &str) -> Option<String> {
         self.text(&["config", "--get", key])
@@ -503,6 +535,20 @@ pub(crate) mod testutil {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `rev` のコミットのルートのツリーのオブジェクト（ゆるいファイル）を消して、
+    /// そのコミットを読むと git が失敗する状態にする。
+    pub fn delete_root_tree_object(dir: &Path, rev: &str) {
+        let tree = git(dir, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        let p = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        let mut perm = std::fs::metadata(&p)
+            .expect("ゆるいオブジェクト")
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&p, perm).unwrap();
+        std::fs::remove_file(&p).unwrap();
     }
 
     pub struct TestRepo {

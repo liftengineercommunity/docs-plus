@@ -183,13 +183,7 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
 fn warning_lines(warnings: &[String]) -> Vec<String> {
     warnings
         .iter()
-        .map(|w| {
-            let one: String = w
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            format!("docs+: 警告: {one}")
-        })
+        .map(|w| format!("docs+: 警告: {}", docs_plus::analytics::status::one_line(w)))
         .collect()
 }
 
@@ -596,6 +590,10 @@ mod tests {
         assert!(lines[0].starts_with("docs+: 警告: bob.json"), "{lines:?}");
         assert!(!lines[0].contains('\n') && !lines[0].contains('\r'));
         assert!(warning_lines(&[]).is_empty());
+        // 双方向制御・書式文字・行/段落区切りも空白になる
+        let w = "a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{2028}f\u{2029}g\u{FEFF}h".to_string();
+        let lines = warning_lines(&[w]);
+        assert_eq!(lines[0], "docs+: 警告: a b c d e f g h");
     }
 
     #[test]

@@ -56,10 +56,40 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
     }
 }
 
-/// 改行などの制御文字を空白にして 1 行にする（警告は人やファイル名・エラー文を含むため）。
-pub(crate) fn one_line(s: &str) -> String {
+/// 端末で行を偽装・並べ替えできる文字か（制御文字のほか、書式文字 Cf と行・段落区切り）。
+/// 依存クレートを足さないため、Unicode の Cf と Zl・Zp の主な範囲を自前で並べる。
+fn is_line_breaking_or_format(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// 改行などの制御文字・双方向制御文字・書式文字・行/段落区切りを空白にして 1 行にする
+/// （警告は人やファイル名・エラー文を含むため）。
+pub fn one_line(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if is_line_breaking_or_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -126,6 +156,16 @@ mod tests {
     use crate::write::WriteLock;
 
     const NOW: i64 = 1_796_990_400_000; // 2026-12-11T12:00:00Z
+
+    #[test]
+    fn one_line_replaces_control_bidi_format_and_separators() {
+        let s = "a\nb\u{202A}c\u{202E}d\u{2066}e\u{2069}f\u{200B}g\u{2028}h\u{2029}i\u{FEFF}j";
+        assert_eq!(one_line(s), "a b c d e f g h i j");
+        assert_eq!(
+            one_line("通常の文 abc.json（理由）"),
+            "通常の文 abc.json（理由）"
+        );
+    }
 
     fn repo() -> TestRepo {
         let repo = TestRepo::new();

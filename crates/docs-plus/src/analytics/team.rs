@@ -159,4 +159,27 @@ mod tests {
         assert_eq!(git.object_at("origin/main", "none/dir"), None);
         assert_eq!(git.object_at("no-such-ref", ANALYTICS_DIR), None);
     }
+
+    #[test]
+    fn tree_at_separates_missing_from_git_failure() {
+        let repo = TestRepo::new();
+        put(&repo, &[(".docs-plus/analytics/alice.json", &alice())]);
+        let git = git_of(&repo);
+        let r = "refs/remotes/origin/main";
+        assert_eq!(
+            git.tree_at(r, ANALYTICS_DIR).unwrap(),
+            git.object_at(r, ANALYTICS_DIR)
+        );
+        assert!(git.tree_at(r, ANALYTICS_DIR).unwrap().is_some());
+        // 本当に無いときだけ None
+        assert_eq!(git.tree_at(r, "none/dir").unwrap(), None);
+        assert_eq!(
+            git.tree_at("refs/remotes/origin/no-such", ANALYTICS_DIR)
+                .unwrap(),
+            None
+        );
+        // ツリーのオブジェクトが壊れている（git の失敗）ときは None ではなく Err
+        crate::git::testutil::delete_root_tree_object(&repo.clone, r);
+        assert!(git.tree_at(r, ANALYTICS_DIR).is_err());
+    }
 }
