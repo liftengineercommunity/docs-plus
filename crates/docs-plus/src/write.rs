@@ -550,7 +550,7 @@ impl DocsPlus {
         let git = &self.cfg.git;
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
-        let (fetch_error, origin_public) = self.fetch_origin()?;
+        let (fetch_error, origin_public) = self.fetch_origin(&lock)?;
         let Some((_, public)) = self.cfg.read_ref() else {
             let hint = if origin_public.is_some() {
                 "origin にはあるので、sync でローカルに作ってください"
@@ -645,12 +645,16 @@ impl DocsPlus {
         })
     }
 
-    /// fetch して結果を状態 DB に記録する。返り値は（失敗の理由, fetch 後の origin の公開ブランチの先頭）。
-    pub(crate) fn fetch_origin(&self) -> Result<(Option<String>, Option<String>)> {
+    /// fetch して結果を状態 DB に記録し、最後に検索の記録の push を試す（結果はログだけ。Err にしない）。
+    /// 呼び出し元が lock を持っていること（push は渡されたロックを使い、取り直さない）。返り値は（失敗の理由, fetch 後の origin の公開ブランチの先頭）。
+    pub(crate) fn fetch_origin(
+        &self,
+        lock: &WriteLock,
+    ) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
-        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
-        self.with_conn(|c| match (&fetch_error, &origin_public) {
+        let fetched_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        self.with_conn(|c| match (&fetch_error, &fetched_public) {
             (None, Some(head)) => state::record_fetch(c, Ok(head)),
             (None, None) => state::record_fetch(
                 c,
@@ -661,6 +665,14 @@ impl DocsPlus {
             ),
             (Some(e), _) => state::record_fetch(c, Err(e)),
         })?;
+        match self.analytics_after_fetch(lock, fetch_error.is_none(), crate::state::now_ms()) {
+            crate::analytics::push::PushOutcome::Failed(e) => {
+                tracing::warn!("検索の行動の記録を送れませんでした: {e}");
+            }
+            other => tracing::debug!("検索の行動の記録の push: {other:?}"),
+        }
+        // push で origin の公開ブランチが進んだかもしれないので、取り直す（呼び出し元に最新を返す）
+        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
         Ok((fetch_error, origin_public))
     }
 

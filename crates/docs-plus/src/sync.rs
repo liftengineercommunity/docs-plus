@@ -98,11 +98,11 @@ impl DocsPlus {
 
     /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら調べるだけ。
     pub fn sync(&self, dry_run: bool) -> Result<SyncResult> {
-        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         let git = &self.cfg.git;
         let public = &self.cfg.public_branch;
 
-        let (fetch_error, origin) = self.fetch_origin()?;
+        let (fetch_error, origin) = self.fetch_origin(&lock)?;
         if let Some(e) = fetch_error {
             return Err(Error::new(
                 Code::Git,

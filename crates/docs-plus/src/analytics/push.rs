@@ -739,3 +739,129 @@ mod after_fetch_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fetch_origin_tests {
+    use super::push_tests::*;
+    use super::*;
+    use crate::docs::GetParams;
+    use crate::git::testutil::git;
+
+    fn get_release(dp: &DocsPlus) {
+        let p = GetParams {
+            paths: vec!["ops/release.md".to_string()],
+            ..Default::default()
+        };
+        let (r, _) = dp.get(&p).unwrap();
+        let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, NOW);
+        assert!(
+            matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn 自分の記録が_fetch_のついでに_main_に入る() {
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp);
+        repo.push_from_other(
+            &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
+            "alice",
+        );
+        let docs_before = git(&repo.origin, &["rev-parse", "main:documents"]);
+        let alice_before = git(
+            &repo.origin,
+            &["rev-parse", "main:.docs-plus/analytics/alice.json"],
+        );
+        let l = lock(&dp);
+        // 実時刻で呼ばれる（前回の試みが無いので push される）
+        let (err, origin) = dp.fetch_origin(&l).unwrap();
+        assert_eq!(err, None);
+        assert_eq!(
+            origin.as_deref(),
+            Some(git(&repo.origin, &["rev-parse", "main"]).as_str())
+        );
+        let json = git(
+            &repo.origin,
+            &["show", "main:.docs-plus/analytics/Test-User.json"],
+        );
+        let log = UserLog::parse(json.as_bytes()).unwrap();
+        assert!(
+            log.days
+                .values()
+                .any(|d| d.human.open.contains("ops/release.md"))
+        );
+        // ほかの人のファイルと文書フォルダは変わらない
+        assert_eq!(
+            git(&repo.origin, &["rev-parse", "main:documents"]),
+            docs_before
+        );
+        assert_eq!(
+            git(
+                &repo.origin,
+                &["rev-parse", "main:.docs-plus/analytics/alice.json"]
+            ),
+            alice_before
+        );
+        assert_eq!(
+            load_push_state(&dp.cfg.state_dir().unwrap())
+                .last_outcome
+                .as_deref(),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn sync_からも_push_され_ロックを二重に取らない() {
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp);
+        let r = dp.sync(true).unwrap();
+        // push で origin の main が 1 コミット（記録だけ）進むので、sync は進められる状態を返す`r`n        assert_eq!(r.status, "dry_run");
+        git(
+            &repo.origin,
+            &["cat-file", "-e", "main:.docs-plus/analytics/Test-User.json"],
+        );
+        // push した分は取り込み済みなので、sync の結果もずれない
+        assert_eq!(r.to, git(&repo.origin, &["rev-parse", "main"]));
+    }
+
+    #[test]
+    fn push_できなくても記録は消えず_検索と_get_は動く() {
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp);
+        git(
+            &repo.clone,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "/nonexistent/repo.git",
+            ],
+        );
+        let before = git(&repo.origin, &["rev-parse", "main"]);
+        let l = lock(&dp);
+        let (err, _) = dp.fetch_origin(&l).unwrap();
+        assert_eq!(err, None);
+        drop(l);
+        let s = load_push_state(&dp.cfg.state_dir().unwrap());
+        assert_eq!(s.last_outcome.as_deref(), Some("failed"));
+        assert!(s.last_error.is_some());
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
+        assert!(
+            !crate::analytics::store::read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .is_empty()
+        );
+        let p = GetParams {
+            paths: vec!["ops/oncall.md".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(dp.get(&p).unwrap().0.docs.len(), 1);
+    }
+}
