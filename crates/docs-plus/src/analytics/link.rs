@@ -30,9 +30,15 @@ pub fn query_key(raw: &str) -> Option<String> {
     if key.is_empty() || key.chars().count() > QUERY_LOG_MAX_CHARS {
         return None;
     }
-    if !find_secrets("query", raw).is_empty()
+    // 改行や [ラベル] で分かれた秘密情報も拾うため、空白とラベルを除いてつないだ形にも検出をかける。
+    let joined: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    let raw_joined: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if raw.contains(['\n', '\r'])
+        || !find_secrets("query", raw).is_empty()
         || !find_secrets("query", &rest).is_empty()
         || !find_secrets("query", &key).is_empty()
+        || !find_secrets("query", &joined).is_empty()
+        || !find_secrets("query", &raw_joined).is_empty()
     {
         return None;
     }
@@ -117,6 +123,14 @@ mod tests {
         assert_eq!(query_key("sk-ant-abcdefghijklmnopqrstuvwx"), None);
         // ラベルの中の秘密情報も保存しない。
         assert_eq!(query_key("[AKIAABCDEFGHIJKLMNOP] エラー"), None);
+        // 改行・空白・ラベルで分けられた秘密情報も保存しない。
+        let half = "a1B2".repeat(4);
+        let rest = format!("{}a1B2", "a1B2".repeat(4));
+        assert_eq!(query_key(&format!("ghp_{half}\n{rest}")), None);
+        assert_eq!(query_key(&format!("ghp_{half} {rest}")), None);
+        assert_eq!(query_key(&format!("ghp_{half}[x]{rest}")), None);
+        // 普通の複数語は今までどおり保存できる。
+        assert_eq!(query_key("決済 エラー"), Some("エラー 決済".into()));
     }
 
     #[test]
