@@ -208,10 +208,15 @@ fn short_hash(s: &str) -> String {
         .collect()
 }
 
+/// 利用者名を ref 名・ファイル名に使える形にする（空になるなら `user`）。
+pub(crate) fn user_slug(user: &str) -> String {
+    let u = escape_ref_part(user);
+    if u.is_empty() { "user".to_string() } else { u }
+}
+
 /// 利用者の名前空間（`docs+/<利用者>`）。
 pub fn user_namespace(user: &str) -> String {
-    let u = escape_ref_part(user);
-    format!("docs+/{}", if u.is_empty() { "user" } else { &u })
+    format!("docs+/{}", user_slug(user))
 }
 
 /// 書き込むブランチ名（SPEC 5.3）。group が無ければパス由来のスラッグ＋6桁のハッシュ。
@@ -405,6 +410,16 @@ pub(crate) struct WriteLock {
 
 impl WriteLock {
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
+        Self::try_acquire(dir, LOCK_WAIT)?.ok_or_else(|| {
+            Error::internal(format!(
+                "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+                dir.join("write.lock").display()
+            ))
+        })
+    }
+
+    /// 最大 `wait` だけ待ってロックを取る。取れなければ `Ok(None)`。
+    pub(crate) fn try_acquire(dir: &Path, wait: Duration) -> Result<Option<Self>> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("write.lock");
         let start = Instant::now();
@@ -414,7 +429,7 @@ impl WriteLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(_) => return Ok(Some(Self { path })),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
@@ -425,13 +440,11 @@ impl WriteLock {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
-                    if start.elapsed() > LOCK_WAIT {
-                        return Err(Error::internal(format!(
-                            "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
-                            path.display()
-                        )));
+                    let elapsed = start.elapsed();
+                    if elapsed >= wait {
+                        return Ok(None);
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep((wait - elapsed).min(Duration::from_millis(100)));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1644,8 +1657,29 @@ mod tests {
     }
 
     #[test]
+    fn try_acquire_times_out_then_succeeds_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = WriteLock::try_acquire(dir.path(), Duration::from_millis(100))
+            .unwrap()
+            .expect("最初は取れる");
+        let start = Instant::now();
+        let second = WriteLock::try_acquire(dir.path(), Duration::from_millis(300)).unwrap();
+        assert!(second.is_none());
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        drop(held);
+        assert!(
+            WriteLock::try_acquire(dir.path(), Duration::from_millis(100))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn names_are_safe_and_stable() {
         assert_eq!(user_namespace("Moto Chi/寺"), "docs+/Moto-Chi");
+        assert_eq!(user_namespace("寺"), "docs+/user");
+        assert_eq!(user_slug("Moto Chi/寺"), "Moto-Chi");
+        assert_eq!(user_slug("寺"), "user");
         let a = branch_name("moto", "ops/oncall.md", None);
         assert!(a.starts_with("docs+/moto/ops-oncall-"), "{a}");
         assert_eq!(a, branch_name("moto", "ops/oncall.md", None));
