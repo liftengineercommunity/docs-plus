@@ -1,6 +1,7 @@
 //! docs+ の本体。CLI（`docs+`）・MCP サーバー・デスクトップアプリから同じものを呼ぶ。
 
 pub mod config;
+pub mod docs;
 pub mod error;
 pub mod frontmatter;
 pub mod git;

@@ -152,7 +152,7 @@ fn passes(doc: &Doc, f: &Filters, extra_tags: &[String]) -> bool {
 }
 
 /// 1語のスコア。どこにも当たらなければ None。
-fn term_score(doc: &Doc, term: &str) -> Option<f64> {
+pub(crate) fn term_score(doc: &Doc, term: &str) -> Option<f64> {
     let count = |hay: &str| hay.matches(term).count();
     let title = count(&doc.folded.title);
     let tags = count(&doc.folded.tags);
