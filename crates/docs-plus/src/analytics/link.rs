@@ -3,8 +3,9 @@
 //! 直前の search の結果を 1 回分だけ覚え、10 分以内にその結果の文書を get したら
 //! 「その検索語から開いた」として記録する。保存する検索語は `[ラベル]` を除いた正規形。
 
+use crate::app::DocsPlus;
 use crate::rules::{QUERY_LOG_MAX_CHARS, find_secrets};
-use crate::search::split_labels;
+use crate::search::{SearchResult, split_labels};
 use crate::text::normalize_query;
 
 use super::LINK_WINDOW_MS;
@@ -47,6 +48,24 @@ impl LastSearch {
             return None;
         }
         self.paths.iter().any(|p| p == path).then_some(query)
+    }
+}
+
+impl DocsPlus {
+    /// search の結果を覚える（前の検索は置き換える）。`[user] analytics = false` なら覚えない。
+    pub fn remember_search(&self, raw_query: &str, r: &SearchResult, now_ms: i64) {
+        if !self.cfg.analytics {
+            return;
+        }
+        let last = LastSearch {
+            query: query_key(raw_query),
+            paths: r.hits.iter().map(|h| h.doc.path.clone()).collect(),
+            at_ms: now_ms,
+        };
+        match self.analytics().last_search.lock() {
+            Ok(mut slot) => *slot = Some(last),
+            Err(_) => tracing::warn!("直前の検索のロックが壊れています"),
+        }
     }
 }
 
