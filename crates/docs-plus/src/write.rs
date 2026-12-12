@@ -1,0 +1,2211 @@
+//! AI による文書の作成・更新・削除（MCP の add / update / delete）。docs- の write.rs から移植した。
+//!
+//! docs- は手元のファイルを直接書き換えていたが、docs+ は次のように書く（SPEC 5.3・5.5、OPEN_DECISIONS #12・#20）。
+//!
+//! 1. 書く前に fetch する（他のメンバーの未マージのブランチを候補に入れるため）。基準はローカルの公開ブランチなので、
+//!    fetch に失敗しても止めない。失敗は `as_of` の `fetch_status` と warnings で伝える（OPEN_DECISIONS #13）。
+//! 2. 自分のブランチ（`docs+/<利用者>/<パス由来のスラッグ>`、group なら `docs+/<利用者>/g-<group>`）に積む。
+//!    既にあれば、ローカルの公開ブランチを取り込んでから追加でコミットする。
+//! 3. `base`（読んだときの blob）を、ローカルの公開ブランチ（自分のブランチで変えた文書ならその先頭）と比べる。
+//!    origin で同じ文書が先に変わっていた場合は、PR の衝突としてレビューで見つける（OPEN_DECISIONS #20）。
+//! 4. 書く前の確認（MCP_DESIGN 4章）: 似ている文書・related・逆引き・他のメンバーの未マージのブランチを
+//!    候補として返し、候補ごとの判定（review）を受け取るまで書かない。`check_token` は保存せず、
+//!    「引数＋候補＋ローカルの公開ブランチの先頭」のハッシュにする（OPEN_DECISIONS #4）。
+//! 5. 秘密情報が文書・reason・コミットメッセージにあれば書かない（SPEC 5.6）。
+//! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・一時 index・
+//!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::app::DocsPlus;
+use crate::config::REMOTE;
+use crate::conflict::{self, Decision};
+use crate::docs::{self, SIMILAR_LIMIT};
+use crate::error::{Code, Error, Result};
+use crate::frontmatter::{self, Meta, STATUS_ARCHIVED};
+use crate::index::{DocSummary, Index};
+use crate::state::{self, now_ms};
+use crate::{paths, rules};
+
+/// 書き込みのロックを待つ時間と、壊れたロックとみなすまでの時間
+const LOCK_WAIT: Duration = state::BUSY_TIMEOUT;
+const LOCK_STALE: Duration = Duration::from_secs(5 * 60);
+
+/// 候補1件についての AI の判定。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Verdict {
+    pub path: String,
+    pub verdict: VerdictKind,
+    /// verdict が conflict のとき、report_conflict で記録した食い違いの id
+    #[serde(default)]
+    pub conflict_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictKind {
+    /// 食い違いなし
+    Ok,
+    /// 食い違いあり（メンバーの判断を得たもの）
+    Conflict,
+}
+
+/// 書く前に確認すべき文書。
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub path: String,
+    pub title: String,
+    pub summary: String,
+    /// similar（似ている）/ related（related に書いた）/ backlink（この文書を参照している）/
+    /// unmerged_branch（他のメンバーの未マージのブランチで変わっている）
+    pub why: &'static str,
+    /// unmerged_branch のとき、get の ref に渡すブランチ
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AddArgs {
+    /// 文書フォルダからの相対パス（例: ops/oncall.md）
+    pub path: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub summary: String,
+    /// `archived` を渡すと、ふだんの検索から外す
+    pub status: Option<String>,
+    pub related: Vec<String>,
+    pub sources: Vec<String>,
+    pub body: String,
+    pub reason: Option<String>,
+    /// 同じ group の変更は同じブランチ・同じ PR に積む
+    pub group: Option<String>,
+    pub check_token: Option<String>,
+    pub review: Vec<Verdict>,
+}
+
+/// 渡した項目だけを変える。status に空文字を渡すと status を外す。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UpdateArgs {
+    pub path: String,
+    /// get で読んだときの blob
+    pub base: String,
+    pub title: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub summary: Option<String>,
+    pub status: Option<String>,
+    pub related: Option<Vec<String>>,
+    pub sources: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub reason: Option<String>,
+    pub group: Option<String>,
+    pub check_token: Option<String>,
+    pub review: Vec<Verdict>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DeleteArgs {
+    pub path: String,
+    pub base: String,
+    pub reason: Option<String>,
+    pub group: Option<String>,
+    pub check_token: Option<String>,
+    pub review: Vec<Verdict>,
+}
+
+/// 書き込みがどこまで進んだか（SPEC 5.7）。再実行しても安全。
+#[derive(Debug, Clone, Serialize)]
+pub struct WriteState {
+    pub committed: bool,
+    pub pushed: bool,
+    /// PR 作成の URL（GitHub の remote のときだけ）
+    pub pr_url: Option<String>,
+    /// local_only / pushed / merged_on_origin / synced
+    pub stage: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WriteResult {
+    /// written（書き込んだ）/ unchanged（内容に変化がない）/ needs_review（確認待ち。まだ書き込んでいない）
+    pub status: &'static str,
+    pub op: &'static str,
+    pub path: String,
+    /// 積んだブランチ
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// 書いた後の blob（次の update の base に使う）。delete と needs_review では None
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<WriteState>,
+    /// needs_review のとき: 2回目の呼び出しに付ける。group を付けて書いたとき: 同じ group の後続の書き込みに付ける
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_token: Option<String>,
+    /// needs_review のとき: 食い違いが無いか確かめるべき文書
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+    /// 似ている既存の文書（書いた後。重複していないかの確認用）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub similar: Vec<DocSummary>,
+    /// この文書を related に持つ文書（delete ではリンク切れになる）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backlinks: Vec<String>,
+    /// 書き込みは行ったが、確かめてほしいこと
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// AI が次にすること（MCP では応答の外枠の next_step に移す）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+/// 自分のブランチ1本の状態。
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchInfo {
+    pub branch: String,
+    pub stage: &'static str,
+    pub pr_url: Option<String>,
+}
+
+/// 自分のブランチの stage 別の件数（status の my_branches）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BranchCounts {
+    pub local_only: usize,
+    pub pushed: usize,
+    pub merged_on_origin: usize,
+    pub synced: usize,
+    pub branches: Vec<BranchInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// 名前・検証・メッセージ
+
+/// ref 名として安全な形にする（英数字と `._-` 以外は `-`。SPEC_DIFF B）。
+fn escape_ref_part(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches(['-', '.']).replace("..", "-");
+    out.trim_end_matches(".lock").to_string()
+}
+
+fn short_hash(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .take(3)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 利用者の名前空間（`docs+/<利用者>`）。
+pub fn user_namespace(user: &str) -> String {
+    let u = escape_ref_part(user);
+    format!("docs+/{}", if u.is_empty() { "user" } else { &u })
+}
+
+/// 書き込むブランチ名（SPEC 5.3）。group が無ければパス由来のスラッグ＋6桁のハッシュ。
+pub fn branch_name(user: &str, path: &str, group: Option<&str>) -> String {
+    let ns = user_namespace(user);
+    match group.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => {
+            let slug = escape_ref_part(g);
+            format!(
+                "{ns}/g-{}-{}",
+                if slug.is_empty() { "group" } else { &slug },
+                short_hash(g)
+            )
+        }
+        None => {
+            let stem = path.strip_suffix(".md").unwrap_or(path);
+            let slug: String = escape_ref_part(stem).chars().take(48).collect();
+            let slug = slug.trim_end_matches(['-', '.']);
+            format!("{ns}/{}{}", if slug.is_empty() { "" } else { slug }, {
+                let h = short_hash(path);
+                if slug.is_empty() { h } else { format!("-{h}") }
+            })
+        }
+    }
+}
+
+fn clean_list(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn validate_meta(m: &Meta) -> Result<()> {
+    if m.title.trim().is_empty() {
+        return Err(Error::invalid("title は必須です"));
+    }
+    if m.summary.trim().is_empty() {
+        return Err(Error::invalid("summary は必須です（1行の要約）"));
+    }
+    if let Some(p) = rules::summary_problem(m.summary.trim()) {
+        return Err(Error::invalid(p));
+    }
+    if m.tags.is_empty() {
+        return Err(Error::invalid(
+            "tags は1つ以上必要です（既存のタグは search や list の結果で確かめられます）",
+        ));
+    }
+    if let Some(s) = &m.status
+        && s != STATUS_ARCHIVED
+    {
+        return Err(Error::invalid(format!(
+            "status に使えるのは {STATUS_ARCHIVED} だけです（外すときは空文字）: {s}"
+        )));
+    }
+    for r in &m.related {
+        paths::validate_doc_path(r)
+            .map_err(|e| Error::invalid(format!("related のパスが不正です: {e}")))?;
+    }
+    for s in &m.sources {
+        if !(s.starts_with("https://") || s.starts_with("http://"))
+            || s.contains(char::is_whitespace)
+        {
+            return Err(Error::invalid(format!(
+                "sources は http(s) の URL にしてください: {s}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 秘密情報らしき文字列があれば書かない（SPEC 5.6）。
+fn reject_secrets(fields: &[(&str, &str)]) -> Result<()> {
+    let hits: Vec<_> = fields
+        .iter()
+        .flat_map(|(name, value)| rules::find_secrets(name, value))
+        .collect();
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let list = hits
+        .iter()
+        .map(|h| format!("- {h}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(Error::new(
+        Code::SecretDetected,
+        format!(
+            "秘密情報らしき文字列があるため、書き込みませんでした（GitHub の履歴に残ると消すのが大変なため）。\n{list}\n\
+             実際の値をダミー（例: <API_KEY>、ghp_XXXX）に置き換えて、もう一度呼んでください。"
+        ),
+    ))
+}
+
+/// コミットメッセージに入れる、判定の記録（MCP_DESIGN 4章の固定フォーマット）。
+#[derive(Debug, Default)]
+struct ReviewLog {
+    lines: Vec<(&'static str, String)>,
+}
+
+impl ReviewLog {
+    fn push(&mut self, kind: &'static str, text: String) {
+        self.lines.push((kind, text));
+    }
+
+    fn render(&self) -> Option<String> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let mut s = String::from("docs-plus-review:\n");
+        for (kind, text) in &self.lines {
+            let label = format!("{kind}:");
+            s += &format!("  {label:<11}{text}");
+            if *kind == "defer" {
+                s += "   # 未判断。マージ前にリーダーが決める";
+            }
+            s.push('\n');
+        }
+        Some(s)
+    }
+}
+
+fn commit_message(
+    op: &str,
+    path: &str,
+    reason: Option<&str>,
+    base: Option<&str>,
+    sources: &[String],
+    review: &ReviewLog,
+) -> String {
+    let mut msg = format!("docs+: {op} {path}\n");
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        msg += &format!("\n{r}\n");
+    }
+    msg.push('\n');
+    if let Some(b) = base {
+        msg += &format!("docs-plus-base: {b}\n");
+    }
+    if !sources.is_empty() {
+        msg += "docs-plus-sources:\n";
+        for s in sources {
+            msg += &format!("  - {s}\n");
+        }
+    }
+    if let Some(r) = review.render() {
+        msg += &r;
+    }
+    msg
+}
+
+/// remote の URL から、GitHub の PR 作成 URL を作る（SPEC 5.7。Phase 1 は gh を使わない）。
+pub fn pr_url(remote_url: &str, public: &str, branch: &str) -> Option<String> {
+    let u = remote_url.trim().trim_end_matches('/');
+    let rest = u
+        .strip_prefix("git@github.com:")
+        .or_else(|| u.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| u.strip_prefix("https://github.com/"))
+        .or_else(|| {
+            // https://user@github.com/owner/repo
+            u.strip_prefix("https://")
+                .and_then(|r| r.split_once('@'))
+                .and_then(|(_, r)| r.strip_prefix("github.com/"))
+        })?;
+    let repo = rest.strip_suffix(".git").unwrap_or(rest);
+    let enc = |s: &str| {
+        s.replace('%', "%25")
+            .replace('+', "%2B")
+            .replace('#', "%23")
+    };
+    Some(format!(
+        "https://github.com/{repo}/compare/{}...{}?expand=1",
+        enc(public),
+        enc(branch)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// ロック
+
+/// 書き込みのロック（同じ clone で複数の docs+ が同時に書かないように）。
+pub(crate) struct WriteLock {
+    path: PathBuf,
+}
+
+impl WriteLock {
+    pub(crate) fn acquire(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("write.lock");
+        let start = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > LOCK_STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if start.elapsed() > LOCK_WAIT {
+                        return Err(Error::internal(format!(
+                            "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 書き込みの準備（fetch・ブランチ）
+
+/// 書き込みの準備ができた状態。
+struct Prep {
+    _lock: WriteLock,
+    fetch_error: Option<String>,
+    /// ローカルの公開ブランチの先頭（読み書きの基準。OPEN_DECISIONS #20）
+    public: String,
+    index: std::sync::Arc<Index>,
+    branch: String,
+    /// 自分のブランチの今の先頭（無ければ None）
+    tip: Option<String>,
+    /// 新しいコミットの親（自分のブランチの先頭に公開ブランチを取り込んだもの。無ければ公開ブランチ）
+    base: String,
+    /// push のときに上書きを許す、リモートの先頭（マージ済みのブランチを作り直したとき）
+    lease: Option<String>,
+}
+
+enum Gate {
+    /// 書き込んでよい
+    Proceed {
+        log: ReviewLog,
+        notes: Vec<String>,
+        /// 両方残すと判断された相手（判断ファイルを同じコミットに入れる）
+        keep_both: Vec<conflict::Conflict>,
+        /// コミットメッセージに判断を残す食い違い（コミットしたら記録を消す）
+        consumed: Vec<i64>,
+        /// group を付けて確認を通ったとき、同じ group の後続の書き込みに使える check_token
+        group_token: Option<String>,
+    },
+    /// 書き込まずに確認を求める
+    Review(Box<WriteResult>),
+}
+
+impl DocsPlus {
+    fn tree_of(&self, commit: &str) -> Result<String> {
+        self.cfg
+            .git
+            .text(&["rev-parse", &format!("{commit}^{{tree}}")])
+    }
+
+    fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        self.cfg
+            .git
+            .run(&["merge-base", "--is-ancestor", a, b])
+            .is_ok()
+    }
+
+    /// 自分のブランチが変えた文書（公開ブランチとの共通祖先からの差分。文書フォルダと判断ファイル）。
+    fn changed_paths(&self, public: &str, tip: &str) -> Result<Vec<String>> {
+        let mut args = vec![
+            "diff".to_string(),
+            "--name-only".into(),
+            "-z".into(),
+            "--no-renames".into(),
+            format!("{public}...{tip}"),
+            "--".into(),
+            conflict::DECISIONS_DIR.into(),
+        ];
+        if !self.cfg.docs_dir.is_empty() {
+            args.push(self.cfg.docs_dir.clone());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.cfg.git.run(&refs)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect())
+    }
+
+    /// ブランチの変更がすべて `public` に入っているか（内容で判定する。SPEC 5.4）。
+    fn merged_into(&self, public: &str, tip: &str) -> Result<bool> {
+        // merge コミット・fast-forward でマージされた（先頭が public の祖先）
+        if self.is_ancestor(tip, public) {
+            return Ok(true);
+        }
+        let changed = self.changed_paths(public, tip)?;
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        Ok(changed
+            .iter()
+            .all(|p| self.cfg.git.blob_oid(public, p) == self.cfg.git.blob_oid(tip, p)))
+    }
+
+    fn prepare(&self, path: &str, group: Option<&str>) -> Result<Prep> {
+        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        let git = &self.cfg.git;
+
+        // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
+        let (fetch_error, origin_public) = self.fetch_origin()?;
+        let Some((_, public)) = self.cfg.read_ref() else {
+            let hint = if origin_public.is_some() {
+                "origin にはあるので、sync でローカルに作ってください"
+            } else {
+                "少なくとも1コミットが必要です（SPEC 5.9）"
+            };
+            return Err(Error::new(
+                Code::NotFound,
+                format!(
+                    "ローカルの公開ブランチ（{}）がありません。{hint}",
+                    self.cfg.public_branch
+                ),
+            ));
+        };
+        let index = self.index()?;
+
+        // 2. 書くブランチを決める
+        let branch = branch_name(&self.cfg.user, path, group);
+        let local_ref = format!("refs/heads/{branch}");
+        let remote_ref = format!("refs/remotes/{REMOTE}/{branch}");
+        let local_tip = git.resolve_commit(&local_ref);
+        let remote_tip = git.resolve_commit(&remote_ref);
+        // ローカルが無い・遅れているなら、リモートの先頭から続ける（別のマシンで書いた分）
+        let tip = match (&local_tip, &remote_tip) {
+            (Some(l), Some(r)) if self.is_ancestor(l, r) => Some(r.clone()),
+            (Some(l), _) => Some(l.clone()),
+            (None, r) => r.clone(),
+        };
+
+        // group を付けたのに、その文書が別の自分のブランチに積まれていたら止める（自動では移さない）
+        if group.is_some() {
+            let own = self.own_branches()?;
+            let repo_path = self.cfg.repo_path(path);
+            for (name, b_tip) in own {
+                if name == branch || self.merged(&public, origin_public.as_deref(), &b_tip)? {
+                    continue;
+                }
+                if self.changed_paths(&public, &b_tip)?.contains(&repo_path) {
+                    return Err(Error::invalid(format!(
+                        "{path} は既に自分の別のブランチ {name} に積まれています。group を付けずに書くか、そのブランチの PR を先に片付けてください（自動では移しません）"
+                    )));
+                }
+            }
+        }
+
+        let mut lease = None;
+        let base = match &tip {
+            None => public.clone(),
+            Some(t) if self.merged(&public, origin_public.as_deref(), t)? => {
+                // マージ済み（origin だけで済んでいても）: ローカルの公開ブランチから作り直す
+                // （リモートに残っていれば上書きを許す）
+                lease = remote_tip.clone();
+                public.clone()
+            }
+            Some(t) if self.is_ancestor(&public, t) => t.clone(),
+            Some(t) => {
+                // 3. 自分のブランチに公開ブランチを取り込む（作業ツリーを使わない merge-tree）
+                let out = git.run(&["merge-tree", "--write-tree", "--no-messages", t, &public]);
+                let tree = match out {
+                    Ok(o) => String::from_utf8_lossy(&o)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    Err(_) => {
+                        return Err(Error::new(
+                            Code::Git,
+                            format!(
+                                "自分のブランチ {branch} に公開ブランチ {} を取り込むと衝突します。自動では直しません。\n\
+                                 手順: git switch {branch} → git merge {} → 衝突を直して commit → git push してから、もう一度呼んでください",
+                                self.cfg.public_branch, self.cfg.public_branch
+                            ),
+                        ));
+                    }
+                };
+                let msg = format!("Merge {} into {branch}", self.cfg.public_branch);
+                git.text_with_input(
+                    &["commit-tree", &tree, "-p", t, "-p", &public, "-F", "-"],
+                    msg.as_bytes(),
+                )?
+            }
+        };
+        Ok(Prep {
+            _lock: lock,
+            fetch_error,
+            public,
+            index,
+            branch,
+            tip,
+            base,
+            lease,
+        })
+    }
+
+    /// fetch して結果を状態 DB に記録する。返り値は（失敗の理由, fetch 後の origin の公開ブランチの先頭）。
+    pub(crate) fn fetch_origin(&self) -> Result<(Option<String>, Option<String>)> {
+        let git = &self.cfg.git;
+        let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
+        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        self.with_conn(|c| match (&fetch_error, &origin_public) {
+            (None, Some(head)) => state::record_fetch(c, Ok(head)),
+            (None, None) => state::record_fetch(
+                c,
+                Err(&format!(
+                    "origin に公開ブランチ {} がありません",
+                    self.cfg.public_branch
+                )),
+            ),
+            (Some(e), _) => state::record_fetch(c, Err(e)),
+        })?;
+        Ok((fetch_error, origin_public))
+    }
+
+    /// ブランチの変更が、ローカルの公開ブランチか origin の公開ブランチのどちらかにすべて入っているか。
+    fn merged(&self, local: &str, origin: Option<&str>, tip: &str) -> Result<bool> {
+        Ok(self.merged_into(local, tip)?
+            || match origin {
+                Some(o) => self.merged_into(o, tip)?,
+                None => false,
+            })
+    }
+
+    /// 自分のブランチ（ローカル）。返り値は（ブランチ名, 先頭）。
+    fn own_branches(&self) -> Result<Vec<(String, String)>> {
+        let ns = user_namespace(&self.cfg.user);
+        let out = self.cfg.git.text(&[
+            "for-each-ref",
+            "--format=%(refname:strip=2) %(objectname)",
+            &format!("refs/heads/{ns}/"),
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.rsplit_once(' '))
+            .map(|(n, o)| (n.to_string(), o.to_string()))
+            .collect())
+    }
+
+    /// status の my_branches。stage は git から毎回出す（OPEN_DECISIONS #21）。
+    ///
+    /// - `synced`: ブランチで変えた文書の blob が、ローカルの公開ブランチとすべて一致する
+    /// - `merged_on_origin`: 同じく、`origin/<公開ブランチ>` とすべて一致する（ローカルはまだ）
+    /// - `pushed` / `local_only`: 自分のブランチの先頭が `origin/<自分のブランチ>` に入っているか
+    pub(crate) fn my_branches(&self) -> Result<BranchCounts> {
+        let mut counts = BranchCounts::default();
+        let local_public = self.cfg.git.resolve_commit(&self.cfg.local_public_ref());
+        let origin_public = self.cfg.git.resolve_commit(&self.cfg.origin_public_ref());
+        let remote = self.cfg.git.remote_url(REMOTE);
+        for (name, tip) in self.own_branches()? {
+            let remote_tip = self
+                .cfg
+                .git
+                .resolve_commit(&format!("refs/remotes/{REMOTE}/{name}"));
+            let pushed = remote_tip
+                .as_ref()
+                .is_some_and(|r| *r == tip || self.is_ancestor(&tip, r));
+            let merged_into = |public: &Option<String>| -> Result<bool> {
+                match public {
+                    Some(p) => self.merged_into(p, &tip),
+                    None => Ok(false),
+                }
+            };
+            let stage = if merged_into(&local_public)? {
+                "synced"
+            } else if merged_into(&origin_public)? {
+                "merged_on_origin"
+            } else if pushed {
+                "pushed"
+            } else {
+                "local_only"
+            };
+            match stage {
+                "synced" => counts.synced += 1,
+                "merged_on_origin" => counts.merged_on_origin += 1,
+                "pushed" => counts.pushed += 1,
+                _ => counts.local_only += 1,
+            }
+            counts.branches.push(BranchInfo {
+                pr_url: (stage == "pushed")
+                    .then(|| {
+                        remote
+                            .as_deref()
+                            .and_then(|u| pr_url(u, &self.cfg.public_branch, &name))
+                    })
+                    .flatten(),
+                branch: name,
+                stage,
+            });
+        }
+        Ok(counts)
+    }
+
+    // -----------------------------------------------------------------------
+    // 書く前の確認
+
+    /// 他のメンバーの未マージのブランチで変わっている文書のうち、`paths` に入るもの。
+    fn unmerged_candidates(&self, public: &str, paths_: &[String]) -> Result<Vec<Candidate>> {
+        let git = &self.cfg.git;
+        let mine = format!("{REMOTE}/{}/", user_namespace(&self.cfg.user));
+        let out = git.text(&[
+            "for-each-ref",
+            "--format=%(refname:strip=2)",
+            &format!("refs/remotes/{REMOTE}/"),
+        ])?;
+        let mut found = Vec::new();
+        for r in out.lines() {
+            if r == format!("{REMOTE}/HEAD")
+                || r == format!("{REMOTE}/{}", self.cfg.public_branch)
+                || r.starts_with(&mine)
+                || r == REMOTE
+            {
+                continue;
+            }
+            let Some(r_tip) = git.resolve_commit(&format!("refs/remotes/{r}")) else {
+                continue;
+            };
+            for repo_path in self.changed_paths(public, &r_tip)? {
+                let Some(id) = self.cfg.doc_id(&repo_path) else {
+                    continue;
+                };
+                if !paths_.iter().any(|p| p == id) {
+                    continue;
+                }
+                let blob = git.blob_oid(&r_tip, &repo_path);
+                // 内容が公開ブランチと同じなら、もうマージされている
+                if blob == git.blob_oid(public, &repo_path) {
+                    continue;
+                }
+                let branch = r.strip_prefix(&format!("{REMOTE}/")).unwrap_or(r);
+                let (title, summary) = match blob
+                    .and_then(|o| git.read_blobs(std::slice::from_ref(&o)).ok()?.remove(&o))
+                {
+                    Some(bytes) => {
+                        let p = frontmatter::parse(&String::from_utf8_lossy(&bytes), id);
+                        (p.meta.title, p.meta.summary)
+                    }
+                    None => ("（このブランチで削除）".into(), String::new()),
+                };
+                found.push(Candidate {
+                    path: id.to_string(),
+                    title,
+                    summary,
+                    why: "unmerged_branch",
+                    git_ref: Some(format!("{REMOTE}/{branch}")),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    fn candidates(
+        &self,
+        prep: &Prep,
+        path: &str,
+        meta: Option<&Meta>,
+        with_backlinks: bool,
+    ) -> Result<Vec<Candidate>> {
+        let idx = &prep.index;
+        // 判断ファイルは自分のブランチの先頭（公開ブランチを取り込んだもの）から読む。
+        // コミットして記録を消した後、マージ前に同じ組をまた聞かないように
+        let skip = conflict::keep_both_partners(
+            self.conflicts(),
+            &self.cfg.git,
+            Some(&prep.base),
+            idx,
+            path,
+        )?;
+        let mut out: Vec<Candidate> = Vec::new();
+        let push = |c: Candidate, out: &mut Vec<Candidate>| {
+            if (c.path != path || c.why == "unmerged_branch")
+                && !skip.contains(&c.path)
+                && !out
+                    .iter()
+                    .any(|o| o.path == c.path && o.git_ref == c.git_ref)
+            {
+                out.push(c);
+            }
+        };
+        let from_doc = |p: &str, why: &'static str| {
+            idx.get(p).map(|d| Candidate {
+                path: d.path.clone(),
+                title: d.meta.title.clone(),
+                summary: d.meta.summary.clone(),
+                why,
+                git_ref: None,
+            })
+        };
+        if let Some(m) = meta {
+            for s in docs::similar(idx, &m.title, &m.tags, &m.summary, path, SIMILAR_LIMIT) {
+                if let Some(c) = from_doc(&s.path, "similar") {
+                    push(c, &mut out);
+                }
+            }
+            for r in &m.related {
+                if let Some(c) = from_doc(r, "related") {
+                    push(c, &mut out);
+                }
+            }
+        }
+        if with_backlinks {
+            for b in idx.backlinks(path) {
+                if let Some(c) = from_doc(&b.path, "backlink") {
+                    push(c, &mut out);
+                }
+            }
+        }
+        let mut watch: Vec<String> = vec![path.to_string()];
+        watch.extend(out.iter().map(|c| c.path.clone()));
+        if let Some(m) = meta {
+            watch.extend(m.related.iter().cloned());
+        }
+        for c in self.unmerged_candidates(&prep.public, &watch)? {
+            push(c, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// 書く前の確認の check_token（OPEN_DECISIONS #4）。保存せず、受け取ったときに作り直して照合する。
+    ///
+    /// 引数（の指紋）・候補・ローカルの公開ブランチの先頭から作るので、内容を変えた・候補が変わった・
+    /// 公開ブランチが進んだ、のどれかで無効になる。目的は候補を読まずに書くのを止めることで、
+    /// 偽造を防ぐことではないので、署名の鍵は持たない。
+    fn check_token(op: &str, fingerprint: &str, candidates: &[Candidate], public: &str) -> String {
+        let mut cands: Vec<String> = candidates
+            .iter()
+            .map(|c| format!("{}@{}", c.path, c.git_ref.as_deref().unwrap_or("")))
+            .collect();
+        cands.sort();
+        token_hash(&format!(
+            "check\n{op}\n{fingerprint}\n{}\n{public}",
+            cands.join("\n")
+        ))
+    }
+
+    /// group の確認済みを表す check_token（MCP_DESIGN 5章）。公開ブランチが進むまで、同じ group の後続の書き込みに使える。
+    fn group_token(&self, group: &str, public: &str) -> String {
+        token_hash(&format!("group\n{}\n{group}\n{public}", self.cfg.user))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gate(
+        &self,
+        op: &'static str,
+        path: &str,
+        fingerprint: &str,
+        candidates: Vec<Candidate>,
+        token: Option<&str>,
+        review: &[Verdict],
+        group: Option<&str>,
+        public: &str,
+    ) -> Result<Gate> {
+        let group = group.map(str::trim).filter(|g| !g.is_empty());
+        let token = token.map(str::trim).filter(|t| !t.is_empty());
+        let group_token = group.map(|g| self.group_token(g, public));
+
+        // align_old: group の最初の確認で group 全体を確認済みとする（MCP_DESIGN 5章）
+        if let (Some(t), Some(g), Some(gt)) = (token, group, &group_token)
+            && t == gt
+        {
+            let mut log = ReviewLog::default();
+            log.push("ok", format!("group {g} の確認済み（check_token）"));
+            return Ok(Gate::Proceed {
+                log,
+                notes: Vec::new(),
+                keep_both: Vec::new(),
+                consumed: Vec::new(),
+                group_token,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Ok(Gate::Proceed {
+                log: ReviewLog::default(),
+                notes: Vec::new(),
+                keep_both: Vec::new(),
+                consumed: Vec::new(),
+                group_token: None,
+            });
+        }
+
+        let expected = Self::check_token(op, fingerprint, &candidates, public);
+        if token != Some(expected.as_str()) {
+            let mut r = self.needs_review(op, path, expected, candidates);
+            if token.is_some() {
+                r.next_step = r.next_step.map(|s| {
+                    format!("check_token が無効でした（内容が変わった・候補が変わった・公開ブランチが進んだ）。確認からやり直してください。{s}")
+                });
+            }
+            return Ok(Gate::Review(Box::new(r)));
+        }
+
+        let missing: Vec<&str> = candidates
+            .iter()
+            .filter(|c| !review.iter().any(|v| v.path == c.path))
+            .map(|c| c.path.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::invalid(format!(
+                "review に判定がない候補があります: {}。各候補を get で読み、verdict を入れてください",
+                missing.join(", ")
+            )));
+        }
+
+        let mut log = ReviewLog::default();
+        let mut notes = Vec::new();
+        let mut keep_both = Vec::new();
+        let mut consumed = Vec::new();
+        for c in &candidates {
+            let Some(v) = review.iter().find(|v| v.path == c.path) else {
+                continue;
+            };
+            if v.verdict == VerdictKind::Ok {
+                log.push("ok", c.path.clone());
+                continue;
+            }
+            let Some(id) = v.conflict_id else {
+                return Err(Error::new(
+                    Code::NeedsDecision,
+                    format!(
+                        "{} は verdict: conflict ですが conflict_id がありません。report_conflict でメンバーに判断を聞いてください",
+                        v.path
+                    ),
+                ));
+            };
+            let Some(cf) = self.conflicts().get(id)? else {
+                return Err(Error::new(
+                    Code::NotFound,
+                    format!(
+                        "食い違いが見つかりません: {id}（「新しい方を書かない」と判断されたものは記録を残しません。その場合は書き込みをやめてください）"
+                    ),
+                ));
+            };
+            if cf.path_new != v.path && cf.path_old != v.path {
+                return Err(Error::invalid(format!(
+                    "食い違い {id} は {} についてのものではありません",
+                    v.path
+                )));
+            }
+            let pair = format!("{} <-> {}", cf.path_new, cf.path_old);
+            match cf.decision {
+                None => {
+                    return Err(Error::new(
+                        Code::NeedsDecision,
+                        format!(
+                            "食い違い {id} は、まだメンバーの判断がありません。report_conflict で聞くか、チャットで聞いて resolve_conflict で記録してください。AI が自分で判断してはいけません"
+                        ),
+                    ));
+                }
+                Some(Decision::DropNew) => {
+                    return Err(Error::new(
+                        Code::NeedsDecision,
+                        format!(
+                            "メンバーが「新しい方を書かない」と判断しました（食い違い {id}）。書き込みはやめてください"
+                        ),
+                    ));
+                }
+                Some(Decision::AlignOld) => {
+                    log.push("align_old", pair);
+                    notes.push(format!(
+                        "メンバーの判断（食い違い {id}）: 同じ group で {} を update し、いま書いた内容に合わせてください（同じ PR にまとまります）",
+                        cf.path_old
+                    ));
+                    consumed.push(id);
+                }
+                Some(Decision::KeepBoth) => {
+                    log.push("keep_both", pair);
+                    consumed.push(id);
+                    keep_both.push(cf);
+                }
+                Some(Decision::Defer) => {
+                    log.push("defer", pair);
+                    consumed.push(id);
+                }
+            }
+        }
+        Ok(Gate::Proceed {
+            log,
+            notes,
+            keep_both,
+            consumed,
+            // 同じ group の後続の書き込みにも使えるようにする
+            group_token,
+        })
+    }
+
+    fn needs_review(
+        &self,
+        op: &'static str,
+        path: &str,
+        token: String,
+        candidates: Vec<Candidate>,
+    ) -> WriteResult {
+        WriteResult {
+            status: "needs_review",
+            op,
+            path: path.to_string(),
+            branch: None,
+            blob: None,
+            state: None,
+            check_token: Some(token),
+            candidates,
+            similar: Vec::new(),
+            backlinks: Vec::new(),
+            warnings: Vec::new(),
+            next_step: Some(
+                "まだ書き込んでいません。candidates の各文書を get で読み（ref があればそれも渡す）、書こうとしている内容と食い違いが無いか確かめてください。\
+                 食い違いがあれば report_conflict でメンバーに判断を聞いてください（AI が自分で判断してはいけません）。\
+                 その後、同じ引数に check_token と review（候補ごとに {path, verdict: ok | conflict, conflict_id}）を付けて、もう一度呼んでください。"
+                    .into(),
+            ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // コミットと push
+
+    /// `base` の上に、`changes`（パス → 内容。None は削除）を載せたコミットを作り、ブランチを進めて push する。
+    fn commit_and_push(
+        &self,
+        prep: &Prep,
+        changes: &[(String, Option<String>)],
+        message: &str,
+    ) -> Result<(WriteState, bool)> {
+        let git = &self.cfg.git;
+        let tmp_index =
+            self.cfg
+                .state_dir()?
+                .join(format!("index-{}-{}", std::process::id(), now_ms()));
+        let env = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
+        let result = (|| -> Result<String> {
+            git.run_with(&["read-tree", &prep.base], None, &env)?;
+            for (repo_path, content) in changes {
+                match content {
+                    Some(c) => {
+                        let oid = git.hash_object(c.as_bytes(), true)?;
+                        git.run_with(
+                            &[
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                &format!("100644,{oid},{repo_path}"),
+                            ],
+                            None,
+                            &env,
+                        )?;
+                    }
+                    None => {
+                        git.run_with(
+                            &["update-index", "--force-remove", "--", repo_path],
+                            None,
+                            &env,
+                        )?;
+                    }
+                }
+            }
+            Ok(
+                String::from_utf8_lossy(&git.run_with(&["write-tree"], None, &env)?)
+                    .trim()
+                    .to_string(),
+            )
+        })();
+        let _ = std::fs::remove_file(&tmp_index);
+        let tree = result?;
+
+        let local_ref = format!("refs/heads/{}", prep.branch);
+        let mut committed_now = false;
+        let head = if tree == self.tree_of(&prep.base)? {
+            // 同じ内容のコミットが既にある（オフラインの add の再実行など）。コミットを増やさない
+            prep.base.clone()
+        } else {
+            committed_now = true;
+            git.text_with_input(
+                &["commit-tree", &tree, "-p", &prep.base, "-F", "-"],
+                message.as_bytes(),
+            )?
+        };
+        if prep.tip.as_deref() != Some(head.as_str()) {
+            let old = git.resolve_commit(&local_ref).unwrap_or_default();
+            let mut args = vec!["update-ref", "-m", "docs+", &local_ref, &head];
+            if !old.is_empty() {
+                args.push(&old);
+            }
+            git.run(&args)?;
+        }
+
+        // push（失敗しても commit までは残り、再実行で push だけが進む）
+        let remote_ref = format!("refs/remotes/{REMOTE}/{}", prep.branch);
+        let already = git.resolve_commit(&remote_ref).as_deref() == Some(head.as_str());
+        let pushed = already || {
+            let spec = format!("{local_ref}:refs/heads/{}", prep.branch);
+            let lease;
+            let mut args = vec!["push", "--quiet"];
+            if let Some(l) = &prep.lease {
+                lease = format!("--force-with-lease=refs/heads/{}:{l}", prep.branch);
+                args.push(&lease);
+            }
+            args.extend([REMOTE, spec.as_str()]);
+            git.run(&args).is_ok()
+        };
+        let pr = pushed
+            .then(|| {
+                git.remote_url(REMOTE)
+                    .and_then(|u| pr_url(&u, &self.cfg.public_branch, &prep.branch))
+            })
+            .flatten();
+        Ok((
+            WriteState {
+                committed: true,
+                pushed,
+                pr_url: pr,
+                stage: if pushed { "pushed" } else { "local_only" },
+            },
+            committed_now,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        op: &'static str,
+        prep: &Prep,
+        path: &str,
+        content: Option<&str>,
+        base: Option<&str>,
+        meta: Option<&Meta>,
+        reason: Option<&str>,
+        gate: Gate,
+        mut warnings: Vec<String>,
+    ) -> Result<WriteResult> {
+        let Gate::Proceed {
+            mut log,
+            mut notes,
+            mut keep_both,
+            mut consumed,
+            group_token,
+        } = gate
+        else {
+            unreachable!("Review は呼び出し側で返す")
+        };
+        // ローカルで「両方残す」と判断済みの組（候補から外れたもの）も、判断ファイルがまだ
+        // 公開ブランチに無ければ同じコミットに入れる（PR でレビューされ、全員に届くように）
+        if op != "delete" {
+            for cf in self.conflicts().local_keep_both(path)? {
+                let file = conflict::pair_file(&cf.path_new, &cf.path_old);
+                consumed.push(cf.id);
+                if keep_both.iter().any(|k| k.id == cf.id)
+                    || self.cfg.git.blob_oid(&prep.public, &file).is_some()
+                {
+                    continue;
+                }
+                log.push("keep_both", format!("{} <-> {}", cf.path_new, cf.path_old));
+                keep_both.push(cf);
+            }
+        }
+        let repo_path = self.cfg.repo_path(path);
+        let new_blob = match content {
+            Some(c) => Some(self.cfg.git.hash_object(c.as_bytes(), false)?),
+            None => None,
+        };
+        let mut changes = vec![(repo_path, content.map(str::to_string))];
+        for cf in &keep_both {
+            let blob_of = |p: &str| {
+                if p == path {
+                    new_blob.clone().unwrap_or_default()
+                } else {
+                    prep.index
+                        .get(p)
+                        .map(|d| d.blob.clone())
+                        .unwrap_or_default()
+                }
+            };
+            let (file, yaml) = conflict::keep_both_file(
+                &cf.path_new,
+                &blob_of(&cf.path_new),
+                &cf.path_old,
+                &blob_of(&cf.path_old),
+                cf.note.as_deref(),
+            )?;
+            changes.push((file, Some(yaml)));
+        }
+        let sources = meta.map(|m| m.sources.clone()).unwrap_or_default();
+        let message = commit_message(op, path, reason, base, &sources, &log);
+        // コミットメッセージも GitHub の履歴に残るので、全体を調べる（SPEC 5.6）
+        reject_secrets(&[("コミットメッセージ", &message)])?;
+
+        let (state, committed_now) = self.commit_and_push(prep, &changes, &message)?;
+        // 判断はコミットメッセージ（keep_both は判断ファイル）に残ったので、ローカルの記録を消す（OPEN_DECISIONS #4）
+        self.conflicts().remove(&consumed)?;
+        if group_token.is_some() {
+            notes.push(
+                "同じ group の後続の add / update / delete には、この結果の check_token を付けてください（公開ブランチが進むまで、確認済みとして扱います）".into(),
+            );
+        }
+        if !committed_now {
+            warnings.push("同じ内容のコミットが既にあるため、コミットは増やしていません".into());
+        }
+        if let Some(e) = &prep.fetch_error {
+            warnings.push(format!("fetch に失敗しました: {e}"));
+        }
+        if !state.pushed {
+            warnings.push(
+                "push できませんでした（オフライン・認証切れ・権限なしなど）。コミットはローカルの自分のブランチにあります。同じ引数でもう一度呼ぶと push だけが進みます"
+                    .into(),
+            );
+        }
+        let backlinks: Vec<String> = prep
+            .index
+            .backlinks(path)
+            .into_iter()
+            .map(|d| d.path.clone())
+            .collect();
+        if op == "delete" && !backlinks.is_empty() {
+            warnings.push(format!(
+                "この文書を related に持つ文書が {} 件あり、マージされるとリンク切れになります。同じ group で related の付け替えを検討してください",
+                backlinks.len()
+            ));
+        }
+        notes.push(if state.pushed {
+            format!(
+                "利用者に「レビュー待ちです（ブランチ {}）。まだ正本ではありません」と伝えてください。pr_url から PR を作れます",
+                prep.branch
+            )
+        } else {
+            "利用者に「ローカルにコミットしましたが、まだ push できていません。まだ正本ではありません」と伝えてください".into()
+        });
+        Ok(WriteResult {
+            status: "written",
+            op,
+            path: path.to_string(),
+            branch: Some(prep.branch.clone()),
+            blob: new_blob,
+            state: Some(state),
+            check_token: group_token,
+            candidates: Vec::new(),
+            similar: meta
+                .map(|m| {
+                    docs::similar(
+                        &prep.index,
+                        &m.title,
+                        &m.tags,
+                        &m.summary,
+                        path,
+                        SIMILAR_LIMIT,
+                    )
+                })
+                .unwrap_or_default(),
+            backlinks,
+            warnings,
+            next_step: Some(notes.join("\n")),
+        })
+    }
+
+    fn unchanged(&self, op: &'static str, prep: &Prep, path: &str, blob: String) -> WriteResult {
+        WriteResult {
+            status: "unchanged",
+            op,
+            path: path.to_string(),
+            branch: prep.tip.as_ref().map(|_| prep.branch.clone()),
+            blob: Some(blob),
+            state: None,
+            check_token: None,
+            candidates: Vec::new(),
+            similar: Vec::new(),
+            backlinks: Vec::new(),
+            warnings: vec!["内容に変化がないため、書き込みませんでした".into()],
+            next_step: None,
+        }
+    }
+
+    fn tag_warnings(&self, index: &Index, tags: &[String]) -> Vec<String> {
+        let existing = index.tags();
+        tags.iter()
+            .filter(|t| !existing.contains(t))
+            .filter_map(|t| {
+                rules::variant_of(t, &existing).map(|e| {
+                    format!("タグ「{t}」は既存のタグ「{e}」と表記ゆれしています。既存のタグにそろえてください")
+                })
+            })
+            .collect()
+    }
+
+    fn related_warnings(&self, index: &Index, related: &[String]) -> Vec<String> {
+        related
+            .iter()
+            .filter(|r| index.get(r).is_none())
+            .map(|r| format!("related の文書が公開ブランチにありません: {r}"))
+            .collect()
+    }
+
+    /// `base` を確かめる（SPEC 5.3）。自分のブランチで変えた文書はその先頭と、それ以外はローカルの公開ブランチと比べる（OPEN_DECISIONS #20）。
+    fn check_base(&self, prep: &Prep, path: &str, base: &str) -> Result<String> {
+        let git = &self.cfg.git;
+        let repo_path = self.cfg.repo_path(path);
+        let on_branch = git.blob_oid(&prep.base, &repo_path);
+        let on_public = git.blob_oid(&prep.public, &repo_path);
+        let Some(current) = on_branch.clone() else {
+            return Err(Error::new(
+                Code::NotFound,
+                format!("文書がありません: {path}（新しく作るなら add を使ってください）"),
+            ));
+        };
+        let base = base.trim();
+        if base.is_empty() {
+            return Err(Error::invalid(
+                "base は必須です。get で読んだときの blob を渡してください",
+            ));
+        }
+        if base == current {
+            return Ok(current);
+        }
+        let hint = if on_branch != on_public {
+            format!(
+                "この文書は自分のブランチ {} で変わっています。get の ref に {} を渡して読み直してください",
+                prep.branch, prep.branch
+            )
+        } else {
+            "公開ブランチで更新されています。get で読み直してから、もう一度行ってください".into()
+        };
+        Err(Error::new(
+            Code::Conflict,
+            format!(
+                "文書が、読んだ後に変わっています（base が一致しません）。{hint}。path: {path} / 今の blob: {current}"
+            ),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // add / update / delete
+
+    pub fn add_doc(&self, a: AddArgs) -> Result<WriteResult> {
+        let path = a.path.trim().trim_start_matches('/').to_string();
+        if path.is_empty() {
+            return Err(Error::invalid(
+                "path は必須です。文書フォルダからの相対パス（例: ops/oncall.md）にしてください",
+            ));
+        }
+        paths::validate_doc_path(&path)?;
+        let meta = Meta {
+            title: a.title.trim().to_string(),
+            tags: rules::normalize_tags(&a.tags),
+            summary: a.summary.trim().to_string(),
+            status: a
+                .status
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            related: clean_list(a.related),
+            sources: clean_list(a.sources),
+        };
+        validate_meta(&meta)?;
+        let content = frontmatter::compose(&frontmatter::build_mapping(&meta, None), &a.body)
+            .map_err(Error::internal)?;
+        reject_secrets(&[
+            ("文書", &content),
+            ("reason", a.reason.as_deref().unwrap_or("")),
+        ])?;
+
+        let prep = self.prepare(&path, a.group.as_deref())?;
+        let repo_path = self.cfg.repo_path(&path);
+        let new_blob = self.cfg.git.hash_object(content.as_bytes(), false)?;
+        match self.cfg.git.blob_oid(&prep.base, &repo_path) {
+            // 同じ内容が既に自分のブランチにある（オフラインの add の再実行）。push だけを進める
+            Some(b) if b == new_blob && prep.tip.is_some() => {}
+            Some(_) => {
+                return Err(Error::new(
+                    Code::AlreadyExists,
+                    format!(
+                        "同じパスの文書が既にあります: {path}（書き換えるなら update を使ってください）"
+                    ),
+                ));
+            }
+            None => {}
+        }
+
+        let mut warnings = self.related_warnings(&prep.index, &meta.related);
+        warnings.extend(self.tag_warnings(&prep.index, &meta.tags));
+        if a.body.trim().is_empty() {
+            warnings.push("本文が空です".into());
+        }
+        let candidates = self.candidates(&prep, &path, Some(&meta), false)?;
+        let fingerprint = short_fingerprint("add", &path, &content);
+        let gate = self.gate(
+            "add",
+            &path,
+            &fingerprint,
+            candidates,
+            a.check_token.as_deref(),
+            &a.review,
+            a.group.as_deref(),
+            &prep.public,
+        )?;
+        if let Gate::Review(r) = gate {
+            return Ok(*r);
+        }
+        self.finish(
+            "add",
+            &prep,
+            &path,
+            Some(&content),
+            None,
+            Some(&meta),
+            a.reason.as_deref(),
+            gate,
+            warnings,
+        )
+    }
+
+    pub fn update_doc(&self, a: UpdateArgs) -> Result<WriteResult> {
+        let path = a.path.trim().to_string();
+        paths::validate_doc_path(&path)?;
+        let prep = self.prepare(&path, a.group.as_deref())?;
+        let current_blob = self.check_base(&prep, &path, &a.base)?;
+        let current = self
+            .cfg
+            .git
+            .read_blobs(std::slice::from_ref(&current_blob))?
+            .remove(&current_blob)
+            .ok_or_else(|| Error::internal(format!("文書を読めません: {path}")))?;
+        let current = String::from_utf8_lossy(&current).into_owned();
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path)
+            .to_string();
+        let parsed = frontmatter::parse(&current, &stem);
+        let m = parsed.meta;
+        let meta = Meta {
+            title: a.title.map(|t| t.trim().to_string()).unwrap_or(m.title),
+            tags: rules::normalize_tags(&a.tags.unwrap_or(m.tags)),
+            summary: a.summary.map(|s| s.trim().to_string()).unwrap_or(m.summary),
+            status: match a.status {
+                Some(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                None => m.status,
+            },
+            related: clean_list(a.related.unwrap_or(m.related)),
+            sources: clean_list(a.sources.unwrap_or(m.sources)),
+        };
+        validate_meta(&meta)?;
+        let body = a.body.unwrap_or(parsed.body);
+        let content =
+            frontmatter::compose(&frontmatter::build_mapping(&meta, Some(&parsed.raw)), &body)
+                .map_err(Error::internal)?;
+        if content == current {
+            return Ok(self.unchanged("update", &prep, &path, current_blob));
+        }
+        reject_secrets(&[
+            ("文書", &content),
+            ("reason", a.reason.as_deref().unwrap_or("")),
+        ])?;
+
+        let mut warnings = self.related_warnings(&prep.index, &meta.related);
+        warnings.extend(self.tag_warnings(&prep.index, &meta.tags));
+        let candidates = self.candidates(&prep, &path, Some(&meta), true)?;
+        let fingerprint = short_fingerprint("update", &path, &content);
+        let gate = self.gate(
+            "update",
+            &path,
+            &fingerprint,
+            candidates,
+            a.check_token.as_deref(),
+            &a.review,
+            a.group.as_deref(),
+            &prep.public,
+        )?;
+        if let Gate::Review(r) = gate {
+            return Ok(*r);
+        }
+        self.finish(
+            "update",
+            &prep,
+            &path,
+            Some(&content),
+            Some(&current_blob),
+            Some(&meta),
+            a.reason.as_deref(),
+            gate,
+            warnings,
+        )
+    }
+
+    pub fn delete_doc(&self, a: DeleteArgs) -> Result<WriteResult> {
+        let path = a.path.trim().to_string();
+        paths::validate_doc_path(&path)?;
+        reject_secrets(&[("reason", a.reason.as_deref().unwrap_or(""))])?;
+        let prep = self.prepare(&path, a.group.as_deref())?;
+        let current_blob = self.check_base(&prep, &path, &a.base)?;
+        let candidates = self.candidates(&prep, &path, None, true)?;
+        let fingerprint = short_fingerprint("delete", &path, &current_blob);
+        let gate = self.gate(
+            "delete",
+            &path,
+            &fingerprint,
+            candidates,
+            a.check_token.as_deref(),
+            &a.review,
+            a.group.as_deref(),
+            &prep.public,
+        )?;
+        if let Gate::Review(r) = gate {
+            return Ok(*r);
+        }
+        self.finish(
+            "delete",
+            &prep,
+            &path,
+            None,
+            Some(&current_blob),
+            None,
+            a.reason.as_deref(),
+            gate,
+            Vec::new(),
+        )
+    }
+}
+
+fn token_hash(input: &str) -> String {
+    Sha256::digest(input.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
+    Sha256::digest(format!("{op}\n{path}\n{content}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl crate::git::Git {
+    /// 入力を渡して実行し、出力を文字列にする。
+    pub(crate) fn text_with_input(&self, args: &[&str], input: &[u8]) -> Result<String> {
+        Ok(
+            String::from_utf8_lossy(&self.run_with(args, Some(input), &[] as &[(&str, &OsStr)])?)
+                .trim()
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Overrides;
+    use crate::conflict::Decision;
+    use crate::git::testutil::{TestRepo, git};
+
+    fn open(repo: &TestRepo) -> DocsPlus {
+        DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap()
+    }
+
+    fn doc(title: &str, tags: &str, summary: &str, body: &str) -> String {
+        format!("---\ntitle: {title}\ntags: [{tags}]\nsummary: {summary}\n---\n{body}\n")
+    }
+
+    fn add(path: &str, title: &str) -> AddArgs {
+        AddArgs {
+            path: path.into(),
+            title: title.into(),
+            tags: vec!["ops".into()],
+            summary: format!("{title}の要約"),
+            body: "本文".into(),
+            reason: Some("テスト".into()),
+            ..Default::default()
+        }
+    }
+
+    fn ok_all(r: &WriteResult) -> Vec<Verdict> {
+        r.candidates
+            .iter()
+            .map(|c| Verdict {
+                path: c.path.clone(),
+                verdict: VerdictKind::Ok,
+                conflict_id: None,
+            })
+            .collect()
+    }
+
+    fn origin_file(repo: &TestRepo, branch: &str, path: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.origin)
+            .args(["show", &format!("{branch}:{path}")])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn base_repo() -> TestRepo {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                "documents/ops/oncall.md",
+                &doc("当番の手順", "ops", "夜間の当番", "夜間は電話する"),
+            )],
+            "docs",
+        );
+        repo
+    }
+
+    #[test]
+    fn names_are_safe_and_stable() {
+        assert_eq!(user_namespace("Moto Chi/寺"), "docs+/Moto-Chi");
+        let a = branch_name("moto", "ops/oncall.md", None);
+        assert!(a.starts_with("docs+/moto/ops-oncall-"), "{a}");
+        assert_eq!(a, branch_name("moto", "ops/oncall.md", None));
+        assert_ne!(
+            branch_name("moto", "決済.md", None),
+            branch_name("moto", "返金.md", None)
+        );
+        assert!(branch_name("moto", "x.md", Some("決済の整理")).starts_with("docs+/moto/g-"));
+        assert_eq!(
+            pr_url("git@github.com:org/repo.git", "main", "docs+/moto/a-1").unwrap(),
+            "https://github.com/org/repo/compare/main...docs%2B/moto/a-1?expand=1"
+        );
+        assert!(pr_url("https://github.com/org/repo", "main", "b").is_some());
+        assert!(pr_url("/tmp/origin.git", "main", "b").is_none());
+    }
+
+    #[test]
+    fn add_without_candidates_commits_to_own_branch_and_pushes() {
+        let repo = base_repo();
+        let head_before = git(&repo.clone, &["rev-parse", "HEAD"]);
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let state = r.state.unwrap();
+        assert!(state.committed && state.pushed);
+        assert_eq!(state.stage, "pushed");
+        let branch = r.branch.unwrap();
+        assert!(branch.starts_with("docs+/Test-User/spec-new-"));
+        let content = origin_file(&repo, &branch, "documents/spec/new.md").unwrap();
+        assert!(content.contains("title: 決済の仕様"));
+
+        // 作業ツリーと今いるブランチには触らない
+        assert_eq!(git(&repo.clone, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(git(&repo.clone, &["branch", "--show-current"]), "main");
+        assert_eq!(git(&repo.clone, &["status", "--porcelain"]), "");
+        assert!(!repo.clone.join("documents/spec/new.md").exists());
+
+        // 同じパスに2回目の add はできない（別の内容）
+        let mut again = add("spec/new.md", "別の内容");
+        again.tags = vec!["api".into()];
+        assert_eq!(dp.add_doc(again).unwrap_err().code, Code::AlreadyExists);
+
+        let (status, as_of) = dp.status().unwrap();
+        assert_eq!(status.my_branches.pushed, 1);
+        assert_eq!(as_of.fetch_status, "ok");
+    }
+
+    #[test]
+    fn review_gate_then_write_records_review_in_commit() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let first = dp
+            .add_doc(add("ops/oncall-night.md", "当番の夜間対応"))
+            .unwrap();
+        assert_eq!(first.status, "needs_review");
+        assert_eq!(first.candidates[0].path, "ops/oncall.md");
+        assert!(first.state.is_none());
+
+        // review が足りないとエラー
+        let mut a = add("ops/oncall-night.md", "当番の夜間対応");
+        a.check_token = first.check_token.clone();
+        assert!(dp.add_doc(a.clone()).is_err());
+
+        a.review = ok_all(&first);
+        let r = dp.add_doc(a.clone()).unwrap();
+        assert_eq!(r.status, "written");
+        let branch = r.branch.unwrap();
+        let msg = git(
+            &repo.clone,
+            &["log", "-1", "--format=%B", &format!("refs/heads/{branch}")],
+        );
+        assert!(msg.contains("docs+: add ops/oncall-night.md"));
+        assert!(
+            msg.contains("docs-plus-review:\n  ok:        ops/oncall.md"),
+            "{msg}"
+        );
+
+        // 内容を変えると token は使えない
+        let mut changed = a;
+        changed.path = "ops/other.md".into();
+        assert_eq!(dp.add_doc(changed).unwrap().status, "needs_review");
+    }
+
+    #[test]
+    fn update_checks_base_and_continues_on_own_branch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let wrong = UpdateArgs {
+            path: "ops/oncall.md".into(),
+            base: "0".repeat(40),
+            body: Some("新しい本文".into()),
+            ..Default::default()
+        };
+        assert_eq!(dp.update_doc(wrong).unwrap_err().code, Code::Conflict);
+
+        let r = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: blob.clone(),
+                body: Some("新しい本文".into()),
+                reason: Some("手順が変わった".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let branch = r.branch.clone().unwrap();
+        let msg = git(
+            &repo.clone,
+            &["log", "-1", "--format=%B", &format!("refs/heads/{branch}")],
+        );
+        assert!(msg.contains(&format!("docs-plus-base: {blob}")));
+        assert!(msg.contains("手順が変わった"));
+
+        // 古い base（公開ブランチの blob）ではもう書けない。返ってきた blob なら続けて書ける
+        let stale = UpdateArgs {
+            path: "ops/oncall.md".into(),
+            base: blob,
+            body: Some("さらに".into()),
+            ..Default::default()
+        };
+        let e = dp.update_doc(stale).unwrap_err();
+        assert_eq!(e.code, Code::Conflict);
+        assert!(e.message.contains("自分のブランチ"));
+        let r2 = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: r.blob.unwrap(),
+                body: Some("さらに".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.branch.unwrap(), branch);
+        let count = git(
+            &repo.clone,
+            &["rev-list", "--count", &format!("main..refs/heads/{branch}")],
+        );
+        assert_eq!(count, "2");
+
+        // 変化がなければ書かない
+        let same = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: r2.blob.unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(same.status, "unchanged");
+    }
+
+    #[test]
+    fn rejects_secrets_and_bad_fields() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("x.md", "鍵");
+        a.body = format!(
+            "export TOKEN=ghp_{}",
+            "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+        );
+        assert_eq!(dp.add_doc(a).unwrap_err().code, Code::SecretDetected);
+        let mut a = add("x.md", "理由に鍵");
+        a.reason = Some("password: hunter2hunter2".into());
+        assert_eq!(dp.add_doc(a).unwrap_err().code, Code::SecretDetected);
+        let mut a = add("x.md", "長い");
+        a.summary = "あ".repeat(81);
+        assert_eq!(dp.add_doc(a).unwrap_err().code, Code::InvalidArgument);
+        let mut a = add("x.md", "状態");
+        a.status = Some("deleted".into());
+        assert!(dp.add_doc(a).is_err());
+        assert!(dp.add_doc(add("../x.md", "外")).is_err());
+    }
+
+    #[test]
+    fn conflict_decisions_flow() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let first = dp
+            .add_doc(add("ops/oncall-v2.md", "当番の手順の改定"))
+            .unwrap();
+        assert_eq!(first.status, "needs_review");
+
+        let store = dp.conflicts();
+        let c = store
+            .open("ops/oncall-v2.md", "ops/oncall.md", "新: 朝 ／ 旧: 夜")
+            .unwrap();
+        let mut a = add("ops/oncall-v2.md", "当番の手順の改定");
+        a.check_token = first.check_token.clone();
+        a.review = vec![Verdict {
+            path: "ops/oncall.md".into(),
+            verdict: VerdictKind::Conflict,
+            conflict_id: Some(c.id),
+        }];
+        // まだ判断が無い
+        assert_eq!(dp.add_doc(a.clone()).unwrap_err().code, Code::NeedsDecision);
+        assert_eq!(dp.status().unwrap().0.open_conflicts.len(), 1);
+
+        // drop_new は記録を残さないので、その id では書けない
+        let idx = dp.index().unwrap();
+        store.resolve(&idx, c.id, Decision::DropNew, None).unwrap();
+        assert_eq!(dp.add_doc(a.clone()).unwrap_err().code, Code::NotFound);
+        assert!(dp.status().unwrap().0.open_conflicts.is_empty());
+
+        let c = store
+            .open("ops/oncall-v2.md", "ops/oncall.md", "新: 朝 ／ 旧: 夜")
+            .unwrap();
+        store
+            .resolve(&idx, c.id, Decision::KeepBoth, Some("前提が違う"))
+            .unwrap();
+        a.review[0].conflict_id = Some(c.id);
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let branch = r.branch.unwrap();
+        let decision = conflict::pair_file("ops/oncall-v2.md", "ops/oncall.md");
+        let yaml = origin_file(&repo, &branch, &decision).unwrap();
+        assert!(yaml.contains("keep_both"));
+        let msg = git(
+            &repo.clone,
+            &["log", "-1", "--format=%B", &format!("refs/heads/{branch}")],
+        );
+        assert!(
+            msg.contains("keep_both: ops/oncall-v2.md <-> ops/oncall.md"),
+            "{msg}"
+        );
+        // 判断ファイルに移したので、ローカルの記録は消える
+        assert!(store.get(c.id).unwrap().is_none());
+
+        // マージ前でも、自分のブランチの判断ファイルを見て、同じ組をまた聞かない
+        let r = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall-v2.md".into(),
+                base: r.blob.unwrap(),
+                body: Some("朝に交代する（追記）".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            r.candidates.iter().all(|c| c.path != "ops/oncall.md"),
+            "{r:#?}"
+        );
+    }
+
+    #[test]
+    fn defer_is_written_with_a_note_for_the_leader() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let first = dp
+            .add_doc(add("ops/oncall-v3.md", "当番の手順の別案"))
+            .unwrap();
+        let c = dp
+            .conflicts()
+            .open("ops/oncall-v3.md", "ops/oncall.md", "違う")
+            .unwrap();
+        let idx = dp.index().unwrap();
+        dp.conflicts()
+            .resolve(&idx, c.id, Decision::Defer, None)
+            .unwrap();
+        // 保留は、書き込むまでは未解決として数える
+        assert_eq!(dp.status().unwrap().0.open_conflicts.len(), 1);
+        let mut a = add("ops/oncall-v3.md", "当番の手順の別案");
+        a.check_token = first.check_token;
+        a.review = vec![Verdict {
+            path: "ops/oncall.md".into(),
+            verdict: VerdictKind::Conflict,
+            conflict_id: Some(c.id),
+        }];
+        let r = dp.add_doc(a).unwrap();
+        let msg = git(
+            &repo.clone,
+            &[
+                "log",
+                "-1",
+                "--format=%B",
+                &format!("refs/heads/{}", r.branch.unwrap()),
+            ],
+        );
+        assert!(
+            msg.contains("defer:     ops/oncall-v3.md <-> ops/oncall.md   # 未判断"),
+            "{msg}"
+        );
+        // コミットメッセージに「未判断」と残ったので、ローカルの記録は消える（リーダーが PR で決める）
+        assert!(dp.status().unwrap().0.open_conflicts.is_empty());
+    }
+
+    #[test]
+    fn group_shares_branch_and_token() {
+        let repo = base_repo();
+        repo.commit_files(
+            &[(
+                "documents/spec/pay.md",
+                &doc("支払い", "api", "支払いの流れ", "当番に連絡"),
+            )],
+            "pay",
+        );
+        let dp = open(&repo);
+        let first = dp
+            .add_doc(AddArgs {
+                group: Some("当番の整理".into()),
+                ..add("ops/oncall-new.md", "当番の手順の新版")
+            })
+            .unwrap();
+        assert_eq!(first.status, "needs_review");
+        let mut a = add("ops/oncall-new.md", "当番の手順の新版");
+        a.group = Some("当番の整理".into());
+        a.check_token = first.check_token.clone();
+        a.review = ok_all(&first);
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written");
+        // 同じ group の後続に使う check_token が返る
+        assert!(r.check_token.is_some());
+
+        // 同じ group の後続は、その token で確認を飛ばせる（group 全体を確認済み）
+        let idx = dp.index().unwrap();
+        let r2 = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: idx.get("ops/oncall.md").unwrap().blob.clone(),
+                body: Some("新版に合わせた".into()),
+                group: Some("当番の整理".into()),
+                check_token: r.check_token.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.status, "written", "{r2:#?}");
+        assert_eq!(r2.branch, r.branch);
+    }
+
+    #[test]
+    fn other_members_unmerged_branch_is_a_candidate() {
+        let repo = base_repo();
+        // 別のメンバーが同じ文書を変えたブランチを push している
+        git(&repo.clone, &["switch", "-q", "-c", "feat/other"]);
+        std::fs::write(
+            repo.clone.join("documents/ops/oncall.md"),
+            doc("当番の手順", "ops", "夜間の当番", "朝に電話する"),
+        )
+        .unwrap();
+        git(&repo.clone, &["commit", "-qam", "other"]);
+        git(&repo.clone, &["push", "-q", "origin", "feat/other"]);
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "feat/other"]);
+
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let r = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: blob,
+                body: Some("昼に電話する".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.status, "needs_review", "{r:#?}");
+        let c = r
+            .candidates
+            .iter()
+            .find(|c| c.why == "unmerged_branch")
+            .unwrap();
+        assert_eq!(c.path, "ops/oncall.md");
+        assert_eq!(c.git_ref.as_deref(), Some("origin/feat/other"));
+    }
+
+    #[test]
+    fn stage_compares_origin_and_local_public_explicitly() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/stage.md", "段階の確認");
+        a.tags = vec!["stage".into()];
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let branch = r.branch.unwrap();
+        assert_eq!(dp.my_branches().unwrap().pushed, 1);
+
+        // origin でマージされた（ローカルの公開ブランチはまだ）
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("refs/heads/{branch}:refs/heads/main"),
+            ],
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        let b = dp.my_branches().unwrap();
+        assert_eq!((b.merged_on_origin, b.synced), (1, 0), "{b:#?}");
+        // 読みはローカルの公開ブランチなので、まだ見えない
+        assert!(dp.index().unwrap().get("spec/stage.md").is_none());
+
+        // sync でローカルの公開ブランチを進めると synced
+        dp.sync(false).unwrap();
+        let b = dp.my_branches().unwrap();
+        assert_eq!((b.merged_on_origin, b.synced), (0, 1), "{b:#?}");
+        assert!(dp.index().unwrap().get("spec/stage.md").is_some());
+    }
+
+    #[test]
+    fn check_token_is_invalid_after_public_branch_moves() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let first = dp
+            .add_doc(add("ops/oncall-v4.md", "当番の手順の案"))
+            .unwrap();
+        assert_eq!(first.status, "needs_review");
+        // 公開ブランチが進んだ
+        repo.commit_files(
+            &[("documents/misc.md", &doc("雑記", "misc", "雑記", "x"))],
+            "misc",
+        );
+        let mut a = add("ops/oncall-v4.md", "当番の手順の案");
+        a.check_token = first.check_token.clone();
+        a.review = ok_all(&first);
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "needs_review");
+        assert_ne!(r.check_token, first.check_token);
+        assert!(r.next_step.unwrap().contains("無効"));
+    }
+
+    #[test]
+    fn offline_add_commits_locally_and_rerun_only_pushes() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let origin = repo.origin.to_str().unwrap().to_string();
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+
+        let mut a = add("spec/offline.md", "回線なしで書く");
+        a.tags = vec!["net".into()];
+        a.summary = "オフライン".into();
+        let r = dp.add_doc(a.clone()).unwrap();
+        assert_eq!(r.status, "written");
+        let state = r.state.unwrap();
+        assert!(state.committed && !state.pushed);
+        assert_eq!(state.stage, "local_only");
+        assert_eq!(dp.status().unwrap().1.fetch_status, "failed");
+
+        // update / delete も止めない。base はローカルの公開ブランチと比べる（OPEN_DECISIONS #13・#20）
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let u = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: blob,
+                body: Some("x".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(u.status, "written", "{u:#?}");
+        assert!(u.warnings.iter().any(|w| w.contains("fetch に失敗")));
+        assert_eq!(u.state.unwrap().stage, "local_only");
+
+        // 回線が戻ったら、同じ引数で push だけが進む（コミットは増えない）
+        git(&repo.clone, &["remote", "set-url", "origin", &origin]);
+        let branch = r.branch.unwrap();
+        let before = git(&repo.clone, &["rev-parse", &format!("refs/heads/{branch}")]);
+        let r2 = dp.add_doc(a).unwrap();
+        assert!(r2.state.unwrap().pushed);
+        assert_eq!(
+            git(&repo.clone, &["rev-parse", &format!("refs/heads/{branch}")]),
+            before
+        );
+        assert!(r2.warnings.iter().any(|w| w.contains("増やしていません")));
+    }
+
+    #[test]
+    fn delete_warns_backlinks_and_merged_branch_restarts() {
+        let repo = base_repo();
+        repo.commit_files(
+            &[(
+                "documents/spec/pay.md",
+                "---\ntitle: 支払い\ntags: [api]\nsummary: 流れ\nrelated: [ops/oncall.md]\n---\n本文\n",
+            )],
+            "pay",
+        );
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let first = dp
+            .delete_doc(DeleteArgs {
+                path: "ops/oncall.md".into(),
+                base: blob.clone(),
+                reason: Some("統合した".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first.status, "needs_review");
+        assert_eq!(first.candidates[0].why, "backlink");
+        let r = dp
+            .delete_doc(DeleteArgs {
+                path: "ops/oncall.md".into(),
+                base: blob,
+                check_token: first.check_token.clone(),
+                review: ok_all(&first),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.status, "written");
+        assert!(r.warnings.iter().any(|w| w.contains("リンク切れ")));
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_none());
+
+        // リーダーが squash マージした（内容が同じコミットを main に積み、ブランチは消した）
+        git(&repo.clone, &["rm", "-q", "documents/ops/oncall.md"]);
+        git(&repo.clone, &["commit", "-qm", "squash"]);
+        git(&repo.clone, &["push", "-q", "origin", "main"]);
+        git(&repo.clone, &["push", "-q", "origin", "--delete", &branch]);
+        let (status, _) = dp.status().unwrap();
+        assert_eq!(
+            status.my_branches.synced + status.my_branches.merged_on_origin,
+            1
+        );
+
+        // 同じパスに書くと、マージ済みのブランチは公開ブランチから作り直す
+        let mut a = add("ops/oncall.md", "当番の手順 第2版");
+        a.tags = vec!["ops".into()];
+        let r = dp.add_doc(a).unwrap();
+        let r = if r.status == "needs_review" {
+            let mut a = add("ops/oncall.md", "当番の手順 第2版");
+            a.check_token = r.check_token.clone();
+            a.review = ok_all(&r);
+            dp.add_doc(a).unwrap()
+        } else {
+            r
+        };
+        assert_eq!(r.status, "written", "{r:#?}");
+        assert!(r.state.unwrap().pushed);
+        let count = git(
+            &repo.clone,
+            &[
+                "rev-list",
+                "--count",
+                &format!("origin/main..refs/heads/{branch}"),
+            ],
+        );
+        assert_eq!(count, "1");
+    }
+}

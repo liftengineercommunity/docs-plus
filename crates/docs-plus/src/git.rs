@@ -1,0 +1,433 @@
+//! git CLI の呼び出し（SPEC 5.7: 認証は利用者の既存の git 設定に任せ、docs+ は資格情報を持たない）。
+//!
+//! 読むときは作業ツリーではなく git オブジェクト（`ls-tree` と `cat-file`）から読む（SPEC 5.2）。
+//! 書くときも作業ツリーと今いるブランチには触らず、配管コマンド（`hash-object`・一時 index・
+//! `commit-tree`・`update-ref`）だけでコミットを作る（OPEN_DECISIONS #12）。
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::error::{Code, Error, Result};
+
+/// `ls-tree` の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub mode: String,
+    pub oid: String,
+    /// リポジトリのルートからのパス
+    pub path: String,
+}
+
+impl TreeEntry {
+    /// 通常のファイル（シンボリックリンクやサブモジュールではない）か。
+    pub fn is_file(&self) -> bool {
+        self.mode == "100644" || self.mode == "100755"
+    }
+}
+
+/// 1つのリポジトリに対する git の操作。
+#[derive(Debug, Clone)]
+pub struct Git {
+    root: PathBuf,
+}
+
+fn git_error(args: &[&str], stderr: &[u8]) -> Error {
+    let msg = String::from_utf8_lossy(stderr).trim().to_string();
+    Error::new(
+        Code::Git,
+        format!("git {} に失敗しました: {msg}", args.first().unwrap_or(&"")),
+    )
+}
+
+impl Git {
+    /// `start` を含むリポジトリを開く（`git rev-parse --show-toplevel`）。
+    pub fn discover(start: &Path) -> Result<Self> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(start)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::invalid(format!(
+                "git のリポジトリではありません: {}（--repo でリポジトリを指定してください）",
+                start.display()
+            )));
+        }
+        let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(Self {
+            root: PathBuf::from(root),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(&self.root);
+        // 認証の入力待ちで固まらないようにする（MCP は stdio を使うので、プロンプトに答えられない）
+        c.env("GIT_TERMINAL_PROMPT", "0");
+        c.env("LC_ALL", "C");
+        c
+    }
+
+    /// git を実行し、失敗したらエラーにする。
+    pub(crate) fn run_with(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        envs: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>> {
+        let mut c = self.command();
+        c.args(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c
+            .spawn()
+            .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
+        if let Some(input) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin を piped にした");
+            // 大きな入力でも詰まらないよう、書き込みは別スレッドで行う
+            let input = input.to_vec();
+            let writer = std::thread::spawn(move || pipe.write_all(&input));
+            let out = child.wait_with_output()?;
+            writer
+                .join()
+                .map_err(|_| Error::internal("git への入力に失敗しました"))??;
+            if !out.status.success() {
+                return Err(git_error(args, &out.stderr));
+            }
+            return Ok(out.stdout);
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(git_error(args, &out.stderr));
+        }
+        Ok(out.stdout)
+    }
+
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.run_with(args, None, &[])
+    }
+
+    /// 出力を文字列にして、前後の空白を除く。
+    pub(crate) fn text(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.run(args)?).trim().to_string())
+    }
+
+    /// コミットの OID。無ければ None。
+    pub fn resolve_commit(&self, rev: &str) -> Option<String> {
+        self.text(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .ok()
+        .filter(|s| !s.is_empty())
+    }
+
+    /// git config の値。無ければ None。
+    pub fn config(&self, key: &str) -> Option<String> {
+        self.text(&["config", "--get", key])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// `.git` の場所（worktree から呼んでも本体の `.git` を返す）。状態 DB はここに置く。
+    pub fn common_dir(&self) -> Result<PathBuf> {
+        let p = PathBuf::from(self.text(&["rev-parse", "--git-common-dir"])?);
+        Ok(if p.is_absolute() {
+            p
+        } else {
+            self.root.join(p)
+        })
+    }
+
+    /// コミットの、`dir` 以下のファイル一覧（`dir` が空ならすべて）。
+    pub fn ls_tree(&self, commit: &str, dir: &str) -> Result<Vec<TreeEntry>> {
+        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit];
+        if !dir.is_empty() {
+            args.extend(["--", dir]);
+        }
+        let out = self.run(&args)?;
+        let mut entries = Vec::new();
+        for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let rec = String::from_utf8_lossy(rec);
+            let Some((meta, path)) = rec.split_once('\t') else {
+                continue;
+            };
+            let mut it = meta.split(' ');
+            let (Some(mode), Some(_kind), Some(oid)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            entries.push(TreeEntry {
+                mode: mode.to_string(),
+                oid: oid.to_string(),
+                path: path.to_string(),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// コミットの直下にある名前（フォルダとファイル）。
+    pub fn top_level_names(&self, commit: &str) -> Result<Vec<String>> {
+        let out = self.run(&["ls-tree", "-z", "--name-only", commit])?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect())
+    }
+
+    /// blob をまとめて読む（`cat-file --batch`）。無い OID は結果に入らない。
+    pub fn read_blobs(&self, oids: &[String]) -> Result<HashMap<String, Vec<u8>>> {
+        let mut out = HashMap::new();
+        if oids.is_empty() {
+            return Ok(out);
+        }
+        let mut child = self
+            .command()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
+        let mut stdin = child.stdin.take().expect("stdin を piped にした");
+        let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let mut buf = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("stdout を piped にした")
+            .read_to_end(&mut buf)?;
+        let status = child.wait()?;
+        writer
+            .join()
+            .map_err(|_| Error::internal("git への入力に失敗しました"))??;
+        if !status.success() {
+            return Err(Error::new(Code::Git, "git cat-file に失敗しました"));
+        }
+        let mut pos = 0;
+        while pos < buf.len() {
+            let Some(nl) = buf[pos..].iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let header = String::from_utf8_lossy(&buf[pos..pos + nl]).into_owned();
+            pos += nl + 1;
+            let parts: Vec<&str> = header.split(' ').collect();
+            if parts.len() != 3 {
+                // "<oid> missing" など
+                continue;
+            }
+            let size: usize = parts[2]
+                .parse()
+                .map_err(|_| Error::internal(format!("cat-file の出力を読めません: {header}")))?;
+            let end = (pos + size).min(buf.len());
+            out.insert(parts[0].to_string(), buf[pos..end].to_vec());
+            pos = end + 1; // 内容の後の改行
+        }
+        Ok(out)
+    }
+
+    /// コミットの中のファイルの blob OID。無ければ None。
+    pub fn blob_oid(&self, commit: &str, path: &str) -> Option<String> {
+        let entries = self.ls_tree(commit, path).ok()?;
+        entries
+            .into_iter()
+            .find(|e| e.path == path && e.is_file())
+            .map(|e| e.oid)
+    }
+
+    /// コミットの中のファイルの内容。無ければ None。
+    pub fn read_file(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
+        let oid = self.blob_oid(commit, path)?;
+        self.read_blobs(std::slice::from_ref(&oid))
+            .ok()?
+            .remove(&oid)
+    }
+
+    /// `dir` 以下の各ファイルの最終コミット日時（UNIX 秒）。`git log` 1回でまとめて取る（OPEN_DECISIONS #16）。
+    pub fn last_commit_times(&self, commit: &str, dir: &str) -> Result<HashMap<String, i64>> {
+        let mut args = vec!["log", "--format=%x01%ct", "--name-only", "-z", commit];
+        if !dir.is_empty() {
+            args.extend(["--", dir]);
+        }
+        let out = self.run(&args)?;
+        let mut times = HashMap::new();
+        let mut current: Option<i64> = None;
+        for tok in out.split(|b| *b == 0) {
+            let tok = String::from_utf8_lossy(tok);
+            if let Some(t) = tok.strip_prefix('\u{1}') {
+                current = t.trim().parse().ok();
+                continue;
+            }
+            let name = tok.trim_start_matches('\n');
+            if let (false, Some(t)) = (name.is_empty(), current) {
+                // log は新しい順なので、最初に出たものが最終コミット
+                times.entry(name.to_string()).or_insert(t);
+            }
+        }
+        Ok(times)
+    }
+
+    /// 内容の blob OID（`write` が true なら、オブジェクトとして保存もする）。
+    pub fn hash_object(&self, content: &[u8], write: bool) -> Result<String> {
+        let args: &[&str] = if write {
+            &["hash-object", "-w", "--stdin"]
+        } else {
+            &["hash-object", "--stdin"]
+        };
+        Ok(
+            String::from_utf8_lossy(&self.run_with(args, Some(content), &[])?)
+                .trim()
+                .to_string(),
+        )
+    }
+
+    /// `remote` の URL。
+    pub fn remote_url(&self, remote: &str) -> Option<String> {
+        self.config(&format!("remote.{remote}.url"))
+    }
+
+    /// `git fetch --prune <remote>`。
+    pub fn fetch(&self, remote: &str) -> Result<()> {
+        self.run(&["fetch", "--prune", "--quiet", remote])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    //! テスト用のリポジトリ（origin の bare リポジトリと、その clone）。
+
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    pub struct TestRepo {
+        pub _tmp: tempfile::TempDir,
+        pub origin: PathBuf,
+        pub clone: PathBuf,
+    }
+
+    impl TestRepo {
+        /// main に1コミットある origin と、その clone を作る。
+        pub fn new() -> Self {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let origin = tmp.path().join("origin.git");
+            let clone = tmp.path().join("work");
+            git(
+                tmp.path(),
+                &["init", "-q", "--bare", "-b", "main", "origin.git"],
+            );
+            git(tmp.path(), &["init", "-q", "-b", "main", "work"]);
+            for (k, v) in [
+                ("user.name", "Test User"),
+                ("user.email", "test@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                git(&clone, &["config", k, v]);
+            }
+            git(
+                &clone,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
+            std::fs::write(clone.join("README.md"), "# test\n").unwrap();
+            git(&clone, &["add", "."]);
+            git(&clone, &["commit", "-q", "-m", "init"]);
+            git(&clone, &["push", "-q", "-u", "origin", "main"]);
+            git(&clone, &["remote", "set-head", "origin", "main"]);
+            Self {
+                _tmp: tmp,
+                origin,
+                clone,
+            }
+        }
+
+        /// 作業ツリーにファイルを書き、commit して push する。
+        pub fn commit_files(&self, files: &[(&str, &str)], msg: &str) {
+            for (path, content) in files {
+                let p = self.clone.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, content).unwrap();
+            }
+            git(&self.clone, &["add", "-A"]);
+            git(&self.clone, &["commit", "-q", "-m", msg]);
+            git(&self.clone, &["push", "-q", "origin", "HEAD:main"]);
+            git(&self.clone, &["fetch", "-q", "origin"]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::TestRepo;
+    use super::*;
+
+    #[test]
+    fn reads_tree_blobs_and_times() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[
+                ("documents/a.md", "A"),
+                ("documents/日本 語.md", "B"),
+                ("src/main.rs", "fn main() {}"),
+            ],
+            "add",
+        );
+        let git = Git::discover(&repo.clone).unwrap();
+        let head = git.resolve_commit("origin/main").unwrap();
+        let entries = git.ls_tree(&head, "documents").unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["documents/a.md", "documents/日本 語.md"]);
+
+        let oids: Vec<String> = entries.iter().map(|e| e.oid.clone()).collect();
+        let blobs = git.read_blobs(&oids).unwrap();
+        assert_eq!(blobs[&entries[0].oid], b"A");
+        assert_eq!(blobs[&entries[1].oid], b"B");
+        assert_eq!(git.read_file(&head, "documents/a.md").unwrap(), b"A");
+        assert!(git.read_file(&head, "documents/none.md").is_none());
+
+        let times = git.last_commit_times(&head, "documents").unwrap();
+        assert!(times.contains_key("documents/日本 語.md"));
+        assert!(!times.contains_key("src/main.rs"));
+
+        assert_eq!(git.hash_object(b"A", false).unwrap(), entries[0].oid);
+        assert!(
+            git.top_level_names(&head)
+                .unwrap()
+                .contains(&"documents".to_string())
+        );
+        assert!(git.resolve_commit("origin/none").is_none());
+    }
+}

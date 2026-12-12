@@ -1,0 +1,351 @@
+//! 設定（OPEN_DECISIONS #5）。git config には置かず、TOML の設定ファイルに持つ。
+//!
+//! | ファイル | 中身 | git |
+//! |---|---|---|
+//! | `.docs-plus/config.toml` | チームで共通の値: 文書フォルダ、公開ブランチ | コミットする |
+//! | `.docs-plus/config.local.toml` | 人ごとの値: 利用者名、検索の行動の記録を取らない設定 | 管理から外す |
+//!
+//! 同じ値が複数あるときは、コマンドの引数（`--repo` / `--docs-dir`）→ `config.local.toml` →
+//! `config.toml` → 自動で決めた値、の順に優先する。2つのファイルは同じ形で書ける。
+//!
+//! ```toml
+//! # .docs-plus/config.toml
+//! [docs]
+//! dirs = ["documents"]     # 今は先頭の1つだけを使う。将来は複数のフォルダを読む
+//! public_branch = "main"   # 省略すると origin/HEAD が指すブランチ
+//!
+//! # .docs-plus/config.local.toml
+//! [user]
+//! name = "moto060314"      # 省略すると git の user.name
+//! analytics = false        # 検索の行動の記録を取らない
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::git::Git;
+
+/// チームで共通の設定ファイル（コミットする）。
+pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
+/// 人ごとの設定ファイル（git の管理から外す）。
+pub const LOCAL_CONFIG_FILE: &str = ".docs-plus/config.local.toml";
+/// 文書フォルダを指定しないときに探す名前（この順）。OPEN_DECISIONS #11
+pub const DEFAULT_DOCS_DIRS: [&str; 2] = ["documents", "Documents"];
+/// docs+ が使う remote。
+pub const REMOTE: &str = "origin";
+
+/// コマンドラインからの上書き。
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    /// リポジトリ（省略するとカレントディレクトリを含むリポジトリ）
+    pub repo: Option<PathBuf>,
+    /// 文書フォルダ（リポジトリのルートからの相対パス）
+    pub docs_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default)]
+    docs: DocsSection,
+    #[serde(default)]
+    user: UserSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocsSection {
+    dirs: Option<Vec<String>>,
+    public_branch: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserSection {
+    name: Option<String>,
+    analytics: Option<bool>,
+}
+
+impl FileConfig {
+    /// `self`（優先する側）に無い値を `other` から補う。
+    fn or(self, other: FileConfig) -> FileConfig {
+        FileConfig {
+            docs: DocsSection {
+                dirs: self.docs.dirs.or(other.docs.dirs),
+                public_branch: self.docs.public_branch.or(other.docs.public_branch),
+            },
+            user: UserSection {
+                name: self.user.name.or(other.user.name),
+                analytics: self.user.analytics.or(other.user.analytics),
+            },
+        }
+    }
+}
+
+/// 読み込んだ設定。
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub git: Git,
+    /// 使う文書フォルダ（リポジトリのルートからの相対パス。末尾の `/` なし。空ならリポジトリ全体）
+    pub docs_dir: String,
+    /// 設定された文書フォルダの全部（将来、複数のフォルダを読むため）
+    pub docs_dirs: Vec<String>,
+    /// 文書フォルダをどう決めたか（config / option / auto / default）
+    pub docs_dir_source: &'static str,
+    pub public_branch: String,
+    /// ブランチの名前空間に使う利用者名
+    pub user: String,
+    /// 検索の行動を記録するか（`config.local.toml` の `[user] analytics = false` で止める）
+    pub analytics: bool,
+    /// 読み込んだ設定ファイル（共通・人ごとの順。無いものは入らない）
+    pub config_files: Vec<PathBuf>,
+}
+
+fn clean_dir(dir: &str) -> Result<String> {
+    let d = dir.trim().trim_matches('/').to_string();
+    if d.split('/').any(|seg| seg == ".." || seg == ".")
+        || Path::new(&d).is_absolute()
+        || d.contains('\\')
+    {
+        return Err(Error::invalid(format!(
+            "文書フォルダはリポジトリのルートからの相対パスにしてください: {dir}"
+        )));
+    }
+    Ok(d)
+}
+
+fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| Error::invalid(format!("{} を読めません: {e}", path.display())))
+}
+
+impl Config {
+    pub fn load(o: &Overrides) -> Result<Self> {
+        let start = match &o.repo {
+            Some(p) => p.clone(),
+            None => std::env::current_dir()?,
+        };
+        let git = Git::discover(&start)?;
+        let mut config_files = Vec::new();
+        let mut read = |name: &str| -> Result<FileConfig> {
+            let path = git.root().join(name);
+            Ok(match read_file_config(&path)? {
+                Some(f) => {
+                    config_files.push(path);
+                    f
+                }
+                None => FileConfig::default(),
+            })
+        };
+        let shared = read(CONFIG_FILE)?;
+        let local = read(LOCAL_CONFIG_FILE)?;
+        let file = local.or(shared);
+
+        let public_branch = file
+            .docs
+            .public_branch
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .or_else(|| {
+                git.text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                    .ok()
+                    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+            })
+            .unwrap_or_else(|| "main".to_string());
+
+        let configured: Vec<String> = file
+            .docs
+            .dirs
+            .unwrap_or_default()
+            .iter()
+            .map(|d| clean_dir(d))
+            .collect::<Result<_>>()?;
+
+        let mut cfg = Self {
+            docs_dir: String::new(),
+            docs_dirs: configured.clone(),
+            docs_dir_source: "default",
+            public_branch,
+            user: file
+                .user
+                .name
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .or_else(|| git.config("user.name"))
+                .unwrap_or_else(|| "unknown".to_string()),
+            analytics: file.user.analytics.unwrap_or(true),
+            config_files,
+            git,
+        };
+
+        (cfg.docs_dir, cfg.docs_dir_source) = match (&o.docs_dir, configured.first()) {
+            (Some(d), _) => (clean_dir(d)?, "option"),
+            (None, Some(d)) => (d.clone(), "config"),
+            (None, None) => match cfg.detect_docs_dir() {
+                Some(d) => (d, "auto"),
+                None => (DEFAULT_DOCS_DIRS[0].to_string(), "default"),
+            },
+        };
+        if cfg.docs_dirs.is_empty() {
+            cfg.docs_dirs.push(cfg.docs_dir.clone());
+        }
+        Ok(cfg)
+    }
+
+    /// 公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
+    fn detect_docs_dir(&self) -> Option<String> {
+        let names: Vec<String> = match self.read_ref() {
+            Some((_, oid)) => self.git.top_level_names(&oid).ok()?,
+            None => std::fs::read_dir(self.git.root())
+                .ok()?
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect(),
+        };
+        DEFAULT_DOCS_DIRS
+            .iter()
+            .find(|d| names.iter().any(|n| n == *d))
+            .map(|d| d.to_string())
+    }
+
+    /// 読み書きの基準のコミット: ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`。OPEN_DECISIONS #20）。
+    /// origin が先に進んでいることは status で伝え、`sync` で進める。
+    /// 返り値は（ref の名前, コミットの OID）。無ければ None。
+    pub fn read_ref(&self) -> Option<(String, String)> {
+        let local = self.local_public_ref();
+        self.git.resolve_commit(&local).map(|oid| (local, oid))
+    }
+
+    /// ローカルの公開ブランチの ref（`refs/heads/<公開ブランチ>`）。
+    pub fn local_public_ref(&self) -> String {
+        format!("refs/heads/{}", self.public_branch)
+    }
+
+    /// origin の公開ブランチの ref（`refs/remotes/origin/<公開ブランチ>`）。
+    pub fn origin_public_ref(&self) -> String {
+        format!("refs/remotes/{REMOTE}/{}", self.public_branch)
+    }
+
+    /// 文書 ID（文書フォルダからの相対パス）をリポジトリのルートからのパスにする。
+    pub fn repo_path(&self, doc: &str) -> String {
+        if self.docs_dir.is_empty() {
+            doc.to_string()
+        } else {
+            format!("{}/{doc}", self.docs_dir)
+        }
+    }
+
+    /// リポジトリのルートからのパスを文書 ID にする。文書フォルダの外なら None。
+    pub fn doc_id<'a>(&self, repo_path: &'a str) -> Option<&'a str> {
+        if self.docs_dir.is_empty() {
+            return Some(repo_path);
+        }
+        repo_path
+            .strip_prefix(self.docs_dir.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+    }
+
+    /// 状態 DB などを置くフォルダ（`.git/docs-plus`）。clone ごとに持ち、リポジトリには入らない。
+    pub fn state_dir(&self) -> Result<PathBuf> {
+        Ok(self.git.common_dir()?.join("docs-plus"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::testutil::{TestRepo, git};
+
+    fn load(repo: &TestRepo, docs_dir: Option<&str>) -> Config {
+        Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: docs_dir.map(str::to_string),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn detects_docs_dir_and_branch() {
+        let repo = TestRepo::new();
+        repo.commit_files(&[("Documents/a.md", "a")], "docs");
+        let cfg = load(&repo, None);
+        assert_eq!(cfg.docs_dir, "Documents");
+        assert_eq!(cfg.docs_dir_source, "auto");
+        assert_eq!(cfg.public_branch, "main");
+        assert_eq!(cfg.user, "Test User");
+        assert!(cfg.analytics);
+        assert_eq!(cfg.read_ref().unwrap().0, "refs/heads/main");
+        assert_eq!(cfg.repo_path("ops/a.md"), "Documents/ops/a.md");
+        assert_eq!(cfg.doc_id("Documents/ops/a.md"), Some("ops/a.md"));
+        assert_eq!(cfg.doc_id("src/a.md"), None);
+        assert!(cfg.state_dir().unwrap().ends_with(".git/docs-plus"));
+    }
+
+    #[test]
+    fn config_files_and_overrides() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                CONFIG_FILE,
+                "[docs]\ndirs = [\"knowledge/\"]\npublic_branch = \"main\"\n[user]\nname = \"shared\"\n",
+            )],
+            "config",
+        );
+        // git config はもう読まない
+        git(
+            &repo.clone,
+            &["config", "docs-plus.user", "from-git-config"],
+        );
+        let cfg = load(&repo, None);
+        assert_eq!(cfg.docs_dir, "knowledge");
+        assert_eq!(cfg.docs_dir_source, "config");
+        assert_eq!(cfg.user, "shared");
+        assert!(cfg.analytics);
+        assert_eq!(cfg.config_files.len(), 1);
+
+        // 人ごとの値は config.local.toml が config.toml より優先する
+        std::fs::write(
+            repo.clone.join(LOCAL_CONFIG_FILE),
+            "[user]\nname = \"moto060314\"\nanalytics = false\n",
+        )
+        .unwrap();
+        let cfg = load(&repo, None);
+        assert_eq!(cfg.user, "moto060314");
+        assert!(!cfg.analytics);
+        assert_eq!(cfg.docs_dir, "knowledge");
+        assert_eq!(cfg.config_files.len(), 2);
+
+        // 引数が最優先
+        let cfg = load(&repo, Some("other"));
+        assert_eq!(cfg.docs_dir, "other");
+        assert_eq!(cfg.docs_dir_source, "option");
+    }
+
+    #[test]
+    fn rejects_bad_config() {
+        let repo = TestRepo::new();
+        repo.commit_files(&[(CONFIG_FILE, "[docs]\ndirz = []\n")], "bad");
+        assert!(
+            Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: None
+            })
+            .is_err()
+        );
+        let repo = TestRepo::new();
+        assert!(
+            Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some("../x".into())
+            })
+            .is_err()
+        );
+    }
+}

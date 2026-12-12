@@ -1,3 +1,426 @@
-fn main() {
-    println!("Hello, world!");
+//! `docs-plus` コマンド（SPEC の `docs+`）。人間も AI と同じ索引を、同じ「概要 → 本文」の流れで探せる（SPEC 5.2）。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use docs_plus::app::{AsOf, DocsPlus, iso8601};
+use docs_plus::config::Overrides;
+use docs_plus::docs::GetParams;
+use docs_plus::search::{Filters, ListParams, Rank, SearchParams, Sort};
+use docs_plus::text::Segment;
+
+#[derive(Parser)]
+#[command(
+    name = "docs-plus",
+    version,
+    about = "docs+: AI が書き、AI が守る、チームの知識の検索と保守"
+)]
+struct Cli {
+    /// 知識を置いたリポジトリ（省略するとカレントディレクトリを含むリポジトリ）
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
+    /// 文書フォルダ（リポジトリのルートから。省略すると .docs-plus/config.toml、無ければ documents/ か Documents/）
+    #[arg(long, global = true)]
+    docs_dir: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Args)]
+struct FilterArgs {
+    /// このタグを含む文書に絞る（複数可）
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// このフォルダ以下に絞る（例: ops）
+    #[arg(long)]
+    folder: Option<String>,
+    /// status: archived の文書も含める
+    #[arg(long)]
+    include_archived: bool,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long)]
+    offset: Option<usize>,
+}
+
+impl FilterArgs {
+    fn into_filters(self) -> Filters {
+        Filters {
+            tags: self.tags,
+            folder: self.folder,
+            include_archived: self.include_archived,
+            limit: self.limit,
+            offset: self.offset,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
+    Search {
+        query: Vec<String>,
+        #[command(flatten)]
+        filters: FilterArgs,
+        /// 期間の重みを使わず、一致の強さだけで並べる
+        #[arg(long)]
+        relevance: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 文書の一覧
+    List {
+        #[command(flatten)]
+        filters: FilterArgs,
+        /// 更新が新しい順に並べる（既定はパス順）
+        #[arg(long)]
+        newest: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 文書の本文を読む
+    Get {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// コミット・ブランチ（省略すると公開ブランチ）
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// この見出しの節だけを読む
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 状態（鮮度・文書数・食い違い・自分のブランチ）
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 機械的な監査。問題があれば終了コード 1（PR の CI で使う）
+    Audit {
+        /// 調べる ref（既定は HEAD。CI ではその PR の版を調べる）
+        #[arg(long = "ref", default_value = "HEAD")]
+        git_ref: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// ローカルの公開ブランチを origin に ff-only で追いつかせる（作業ブランチと作業ツリーには触らない）
+    Sync {
+        /// 進められるかを調べるだけで、進めない
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// MCP サーバー（stdio）を起動する。AI クライアントから子プロセスとして起動する
+    Mcp,
+}
+
+fn print_as_of(a: &AsOf) {
+    let commit = a
+        .commit
+        .as_deref()
+        .map(|c| &c[..c.len().min(7)])
+        .unwrap_or("なし");
+    let fetched = match (a.fetch_status, &a.fetched_at) {
+        ("not_yet", _) => "fetch 未実行".to_string(),
+        ("ok", Some(t)) => format!("最終 fetch {t}"),
+        (_, t) => format!(
+            "fetch 失敗 {}（{}）",
+            t.as_deref().unwrap_or(""),
+            a.fetch_error.as_deref().unwrap_or("")
+        ),
+    };
+    eprintln!(
+        "[{} @ {commit} / {fetched}]",
+        a.ref_name.as_deref().unwrap_or("公開ブランチなし")
+    );
+}
+
+fn render_excerpt(segs: &[Segment]) -> String {
+    use std::io::IsTerminal;
+    let bold = std::io::stdout().is_terminal();
+    segs.iter()
+        .map(|s| {
+            if s.hit && bold {
+                format!("\x1b[1m{}\x1b[0m", s.text)
+            } else {
+                s.text.clone()
+            }
+        })
+        .collect()
+}
+
+fn json<T: serde::Serialize>(value: &T, as_of: &AsOf) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "as_of": as_of, "result": value }))?
+    );
+    Ok(())
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let overrides = Overrides {
+        repo: cli.repo,
+        docs_dir: cli.docs_dir,
+    };
+    if let Command::Mcp = cli.command {
+        docs_plus::mcp::serve(overrides)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dp = DocsPlus::open(&overrides)?;
+    match cli.command {
+        Command::Search {
+            query,
+            filters,
+            relevance,
+            json: as_json,
+        } => {
+            let p = SearchParams {
+                query: query.join(" "),
+                filters: filters.into_filters(),
+                rank: if relevance {
+                    Rank::Relevance
+                } else {
+                    Rank::Default
+                },
+            };
+            let (r, as_of) = dp.search(&p)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                if r.hits.is_empty() {
+                    println!("一致する文書がありません");
+                }
+                for (i, h) in r.hits.iter().enumerate() {
+                    println!(
+                        "{:>2}. {}  {}{}",
+                        r.offset + i + 1,
+                        h.doc.title,
+                        h.doc.path,
+                        if h.doc.archived { "（archived）" } else { "" }
+                    );
+                    if !h.doc.tags.is_empty() || !h.doc.summary.is_empty() {
+                        println!("    [{}] {}", h.doc.tags.join(", "), h.doc.summary);
+                    }
+                    if !h.excerpt.is_empty() {
+                        println!("    {}", render_excerpt(&h.excerpt));
+                    }
+                }
+                if let Some(next) = r.next_offset {
+                    println!("（続きは --offset {next}）");
+                }
+            }
+        }
+        Command::List {
+            filters,
+            newest,
+            json: as_json,
+        } => {
+            let p = ListParams {
+                filters: filters.into_filters(),
+                sort: if newest { Sort::Newest } else { Sort::Path },
+            };
+            let (r, as_of) = dp.list(&p)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                for d in &r.docs {
+                    let updated = d
+                        .updated_at
+                        .map(|t| iso8601(t * 1000)[..10].to_string())
+                        .unwrap_or_default();
+                    println!(
+                        "{}  {}  {}  [{}]",
+                        d.path,
+                        updated,
+                        d.title,
+                        d.tags.join(", ")
+                    );
+                }
+                if let Some(next) = r.next_offset {
+                    println!("（続きは --offset {next}）");
+                }
+            }
+        }
+        Command::Get {
+            paths,
+            git_ref,
+            section,
+            json: as_json,
+        } => {
+            let p = GetParams {
+                paths,
+                git_ref,
+                section,
+                force: true,
+                ..Default::default()
+            };
+            let (r, as_of) = dp.get(&p)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                for d in &r.docs {
+                    println!("# {}  ({})", d.summary.title, d.summary.path);
+                    println!("tags: {} / blob: {}", d.summary.tags.join(", "), d.blob);
+                    if !d.related.is_empty() {
+                        let rel: Vec<&str> = d.related.iter().map(|r| r.path.as_str()).collect();
+                        println!("related: {}", rel.join(", "));
+                    }
+                    println!("\n{}\n", d.body.trim());
+                }
+                for m in &r.missing {
+                    println!("見つかりません: {m}");
+                }
+                for n in &r.notes {
+                    println!("注意: {n}");
+                }
+            }
+        }
+        Command::Status { json: as_json } => {
+            let (s, as_of) = dp.status()?;
+            if as_json {
+                json(&s, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                println!("リポジトリ: {}", s.repo);
+                println!("文書フォルダ: {}/（{}）", s.docs_dir, s.docs_dir_source);
+                println!("公開ブランチ: {} / 利用者: {}", s.public_branch, s.user);
+                if s.config_files.is_empty() {
+                    let [shared, local] = dp.config_file_paths();
+                    println!(
+                        "設定ファイル: なし（{} / {}）",
+                        shared.display(),
+                        local.display()
+                    );
+                } else {
+                    println!("設定ファイル: {}", s.config_files.join(" / "));
+                }
+                if let Some(a) = &s.origin_ahead
+                    && (a.commits > 0 || a.local_only_commits > 0)
+                {
+                    println!(
+                        "origin の {} がローカルより {} コミット先にあります（うち文書の変更 {} 件）。sync で取り込めます",
+                        s.public_branch, a.commits, a.doc_commits
+                    );
+                    if a.local_only_commits > 0 {
+                        println!(
+                            "  ローカルの {} に origin に無いコミットが {} 件あります（sync は止まります）",
+                            s.public_branch, a.local_only_commits
+                        );
+                    }
+                }
+                println!(
+                    "文書: {} 件（問題あり {} / archived {} / .docsplusignore {} / 読めない {}）",
+                    s.docs.total,
+                    s.docs.with_issues,
+                    s.docs.archived,
+                    s.docs.ignored,
+                    s.docs.skipped
+                );
+                println!("未解決の食い違い: {} 件", s.open_conflicts.len());
+                for c in &s.open_conflicts {
+                    println!(
+                        "  #{} {} <-> {}: {}",
+                        c.id, c.path_new, c.path_old, c.description
+                    );
+                }
+                let b = &s.my_branches;
+                println!(
+                    "自分のブランチ: 未 push {} / レビュー待ち {} / マージ済み {} / 取り込み済み {}",
+                    b.local_only, b.pushed, b.merged_on_origin, b.synced
+                );
+                for br in &b.branches {
+                    println!(
+                        "  {} {}{}",
+                        br.stage,
+                        br.branch,
+                        br.pr_url
+                            .as_deref()
+                            .map(|u| format!("  {u}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Command::Audit {
+            git_ref,
+            json: as_json,
+        } => {
+            let (r, as_of) = dp.audit(Some(&git_ref))?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                println!("{} 件の文書を調べました（{git_ref}）", r.doc_count);
+                for f in &r.findings {
+                    if f.path.is_empty() {
+                        println!("[{}] {}", f.kind, f.message);
+                    } else {
+                        println!("[{}] {}: {}", f.kind, f.path, f.message);
+                    }
+                }
+                if r.ok() {
+                    println!("問題はありません");
+                } else {
+                    println!("{} 件の問題があります", r.findings.len());
+                }
+            }
+            if !r.ok() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Sync {
+            dry_run,
+            json: as_json,
+        } => {
+            let r = dp.sync(dry_run)?;
+            let idx = dp.index()?;
+            let as_of = dp.as_of(&idx)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                let short = |o: &str| o.chars().take(8).collect::<String>();
+                let from = r
+                    .from
+                    .as_deref()
+                    .map(short)
+                    .unwrap_or_else(|| "なし".into());
+                match r.status {
+                    "up_to_date" => println!("ローカルの公開ブランチは origin と同じです"),
+                    "dry_run" => println!(
+                        "{} → {} に進められます（{} コミット・うち文書の変更 {} 件・{}）",
+                        from,
+                        short(&r.to),
+                        r.ahead.commits,
+                        r.ahead.doc_commits,
+                        r.method
+                    ),
+                    _ => println!(
+                        "{} → {} に進めました（{} コミット・うち文書の変更 {} 件）",
+                        from,
+                        short(&r.to),
+                        r.ahead.commits,
+                        r.ahead.doc_commits
+                    ),
+                }
+            }
+        }
+        Command::Mcp => unreachable!(),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("docs+: {e}");
+            ExitCode::from(2)
+        }
+    }
 }

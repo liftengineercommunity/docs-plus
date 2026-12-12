@@ -1,0 +1,19 @@
+//! docs+ の本体。CLI（`docs+`）・MCP サーバー・デスクトップアプリから同じものを呼ぶ。
+
+pub mod app;
+pub mod audit;
+pub mod config;
+pub mod conflict;
+pub mod docs;
+pub mod error;
+pub mod frontmatter;
+pub mod git;
+pub mod index;
+pub mod mcp;
+pub mod paths;
+pub mod rules;
+pub mod search;
+pub mod state;
+pub mod sync;
+pub mod text;
+pub mod write;
