@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod frontmatter;
+pub mod git;
 pub mod paths;
 pub mod rules;
 pub mod text;
