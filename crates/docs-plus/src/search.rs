@@ -3,9 +3,9 @@
 //!
 //! - スコアは タイトル 8 : タグ 4 : summary 2 : 本文 1 の重み付きヒット数（SPEC_DIFF B）。
 //! - 複数の語はすべてがどこかに当たること（AND）。
-//! - 検索語の中の `[api]` はタグ `api` での絞り込みとして扱う（DECISIONS 9章）。
-//! - 新しい文書ほど少し上げる（最大 1.2 倍。DECISIONS 8章）。`rank: relevance` では使わない。
-//! - `status: archived` の文書は、`include_archived` を付けたときだけ出す（DECISIONS 5章）。
+//! - 検索語の中の `[api]` はタグ `api` での絞り込みとして扱う（OPEN_DECISIONS #17）。
+//! - 新しい文書ほど少し上げる（最大 1.2 倍。OPEN_DECISIONS #16）。`rank: relevance` では使わない。
+//! - `status: archived` の文書は、`include_archived` を付けたときだけ出す（OPEN_DECISIONS #14）。
 //! - 全件は数えない。`has_more` と `next_offset` で続きを取る（docs- 由来）。
 
 use std::sync::LazyLock;
@@ -20,8 +20,8 @@ pub const SEARCH_DEFAULT_LIMIT: usize = 10;
 pub const SEARCH_MAX_LIMIT: usize = 50;
 pub const LIST_DEFAULT_LIMIT: usize = 50;
 pub const LIST_MAX_LIMIT: usize = 200;
-/// 抜粋の、一致箇所より前の文字数（全体はおよそ3倍の120文字）
-const EXCERPT_RADIUS: usize = 40;
+/// 抜粋の長さ（1件につき120文字。OPEN_DECISIONS #6）。一致箇所の前に1/3、後ろに2/3を取る
+const EXCERPT_CHARS: usize = 120;
 /// 検索の応答の上限（バイト）。超えたら件数を減らして has_more にする
 const SEARCH_MAX_BYTES: usize = 16 * 1024;
 /// 本文のヒット数の上限（長い文書が数だけで上に来ないように）
@@ -242,7 +242,7 @@ pub fn search(index: &Index, p: &SearchParams) -> SearchResult {
             excerpt: if terms.is_empty() {
                 Vec::new()
             } else {
-                text::excerpt(&doc.body, &terms, EXCERPT_RADIUS)
+                text::excerpt(&doc.body, &terms, EXCERPT_CHARS)
             },
         };
         bytes += serde_json::to_vec(&hit).map(|v| v.len()).unwrap_or(0);

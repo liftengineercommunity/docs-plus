@@ -44,8 +44,9 @@ fn lower_char(c: char) -> char {
 }
 
 /// 本文から、最初に一致した箇所の前後を抜き出す。一致した語は `hit: true` の区間になる。
-/// `radius` は一致箇所の前に取る文字数（後ろはその2倍まで）。
-pub fn excerpt(body: &str, terms: &[String], radius: usize) -> Vec<Segment> {
+/// `len` は抜き出す文字数（`…` を除く）。一致箇所の前に `len / 3`、残りを後ろに取る。
+/// 本文の端に寄ったときは、反対側を延ばして `len` 文字にそろえる。
+pub fn excerpt(body: &str, terms: &[String], len: usize) -> Vec<Segment> {
     let chars: Vec<char> = body
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -81,8 +82,8 @@ pub fn excerpt(body: &str, terms: &[String], radius: usize) -> Vec<Segment> {
     }
 
     let first = merged[0].0;
-    let start = first.saturating_sub(radius);
-    let end = (first + radius * 2).min(chars.len());
+    let end = (first.saturating_sub(len / 3) + len).min(chars.len());
+    let start = end.saturating_sub(len);
 
     let mut segs = Vec::new();
     let mut push = |text: String, hit: bool| {
@@ -118,22 +119,42 @@ mod tests {
 
     #[test]
     fn excerpt_highlights_terms() {
-        let segs = excerpt("Tauri で デプロイ 手順を書く", &["デプロイ".into()], 10);
+        let segs = excerpt("Tauri で デプロイ 手順を書く", &["デプロイ".into()], 30);
         assert!(segs.iter().any(|s| s.hit && s.text == "デプロイ"));
     }
 
     #[test]
     fn excerpt_is_case_insensitive() {
-        let segs = excerpt("Use SQLite FTS5", &["sqlite".into()], 10);
+        let segs = excerpt("Use SQLite FTS5", &["sqlite".into()], 30);
         assert!(segs.iter().any(|s| s.hit && s.text == "SQLite"));
     }
 
     #[test]
     fn excerpt_adds_ellipsis_when_cut() {
         let body = format!("{}目印{}", "あ".repeat(50), "い".repeat(50));
-        let segs = excerpt(&body, &["目印".into()], 5);
+        let segs = excerpt(&body, &["目印".into()], 15);
         assert_eq!(segs.first().unwrap().text, "…");
         assert_eq!(segs.last().unwrap().text, "…");
+    }
+
+    #[test]
+    fn excerpt_has_fixed_length() {
+        let chars = |segs: &[Segment]| -> usize {
+            segs.iter()
+                .filter(|s| s.text != "…")
+                .map(|s| s.text.chars().count())
+                .sum()
+        };
+        let body = format!("{}目印{}", "あ".repeat(200), "い".repeat(200));
+        assert_eq!(chars(&excerpt(&body, &["目印".into()], 120)), 120);
+        // 先頭の近くで当たっても、後ろを延ばして同じ長さにする
+        let body = format!("目印{}", "い".repeat(200));
+        let segs = excerpt(&body, &["目印".into()], 120);
+        assert_eq!(chars(&segs), 120);
+        assert_ne!(segs.first().unwrap().text, "…");
+        // 末尾の近くでも同じ
+        let body = format!("{}目印", "あ".repeat(200));
+        assert_eq!(chars(&excerpt(&body, &["目印".into()], 120)), 120);
     }
 
     #[test]
