@@ -351,6 +351,41 @@ impl Git {
         Ok(())
     }
 
+    /// `base` のツリーのうち `path`（`/` 区切り）だけを `blob` に差し替えたツリーを作る。
+    /// 一時 index（`tmp_index`）を `GIT_INDEX_FILE` でこのコマンドだけに渡して使い、終わったら消す。
+    /// 作業ツリーにも本物の index にも触らない。戻り値はツリーの OID。
+    pub fn tree_with_file(
+        &self,
+        base: &str,
+        path: &str,
+        blob: &str,
+        tmp_index: &Path,
+    ) -> Result<String> {
+        let env = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
+        let result = (|| -> Result<String> {
+            self.run_with(&["read-tree", base], None, &env)?;
+            let info = format!("100644,{blob},{path}");
+            self.run_with(&["update-index", "--add", "--cacheinfo", &info], None, &env)?;
+            let out = self.run_with(&["write-tree"], None, &env)?;
+            Ok(String::from_utf8_lossy(&out).trim().to_string())
+        })();
+        let _ = std::fs::remove_file(tmp_index);
+        result
+    }
+
+    /// `git push <remote> <refspec>`。force はしない（fast-forward でなければ失敗する）。
+    pub fn push(&self, remote: &str, refspec: &str) -> Result<()> {
+        self.run(&["push", "--quiet", remote, refspec])?;
+        Ok(())
+    }
+
+    /// `remote` の `branch` だけを `refs/remotes/<remote>/<branch>` に取り込む。
+    pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<()> {
+        let spec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+        self.run(&["fetch", "--quiet", remote, &spec])?;
+        Ok(())
+    }
+
     /// `remote` の URL。
     pub fn remote_url(&self, remote: &str) -> Option<String> {
         self.config(&format!("remote.{remote}.url"))
@@ -443,6 +478,44 @@ pub(crate) mod testutil {
             git(&self.clone, &["commit", "-q", "-m", msg]);
             git(&self.clone, &["push", "-q", "origin", "HEAD:main"]);
             git(&self.clone, &["fetch", "-q", "origin"]);
+        }
+
+        /// 別の clone から main を進める。自分の clone（`clone`）は fetch しない。
+        pub fn push_from_other(&self, files: &[(&str, &str)], msg: &str) {
+            let parent = self.clone.parent().unwrap();
+            let other = parent.join("other");
+            if !other.exists() {
+                git(
+                    parent,
+                    &["clone", "-q", self.origin.to_str().unwrap(), "other"],
+                );
+                git(&other, &["config", "user.name", "Other"]);
+                git(&other, &["config", "user.email", "other@example.com"]);
+                git(&other, &["config", "commit.gpgsign", "false"]);
+            }
+            git(&other, &["pull", "-q", "--ff-only"]);
+            for (path, content) in files {
+                let p = other.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, content).unwrap();
+            }
+            git(&other, &["add", "-A"]);
+            git(&other, &["commit", "-q", "-m", msg]);
+            git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        }
+
+        /// origin への push を、`msg` を添えて拒否するようにする（pre-receive フック）。
+        pub fn reject_pushes(&self, msg: &str) {
+            let hooks = self.origin.join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let hook = hooks.join("pre-receive");
+            let body = format!("#!/bin/sh\necho \"{msg}\" >&2\nexit 1\n");
+            std::fs::write(&hook, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
 }
@@ -560,5 +633,180 @@ mod tests {
             git.text(&["log", "-1", "--format=%an", &c]).unwrap(),
             "Test User"
         );
+    }
+
+    fn tree_ops_check(repo: &TestRepo) {
+        let git = Git::discover(&repo.clone).unwrap();
+        repo.commit_files(
+            &[
+                ("documents/a.md", "A"),
+                ("analytics/alice.json", "old"),
+                ("analytics/bob.json", "bob"),
+            ],
+            "seed",
+        );
+        let base = git.resolve_commit("origin/main").unwrap();
+        let base_tree = git
+            .text(&["rev-parse", &format!("{base}^{{tree}}")])
+            .unwrap();
+        let head_before = git.text(&["rev-parse", "HEAD"]).unwrap();
+        let status_before = git.text(&["status", "--porcelain"]).unwrap();
+        let index_before = git.text(&["ls-files", "-s"]).unwrap();
+
+        let blob = git.hash_object(b"new", true).unwrap();
+        let tmp = repo.clone.join(".git").join("tmp-index-test");
+        let tree = git
+            .tree_with_file(&base, "analytics/alice.json", &blob, &tmp)
+            .unwrap();
+        assert_ne!(tree, base_tree);
+        assert_eq!(
+            git.text(&["rev-parse", &format!("{tree}:analytics/alice.json")])
+                .unwrap(),
+            blob
+        );
+        for p in ["analytics/bob.json", "documents/a.md", "README.md"] {
+            assert_eq!(
+                git.text(&["rev-parse", &format!("{tree}:{p}")]).unwrap(),
+                git.text(&["rev-parse", &format!("{base_tree}:{p}")])
+                    .unwrap(),
+                "{p}"
+            );
+        }
+        // 新しいファイルの追加も、同じ内容への差し替え（変化なし）もできる
+        let added = git
+            .tree_with_file(&base, "analytics/carol.json", &blob, &tmp)
+            .unwrap();
+        assert!(
+            git.text(&["ls-tree", "-r", "--name-only", &added])
+                .unwrap()
+                .contains("analytics/carol.json")
+        );
+        let orig = git
+            .text(&["rev-parse", &format!("{base_tree}:analytics/alice.json")])
+            .unwrap();
+        assert_eq!(
+            git.tree_with_file(&base, "analytics/alice.json", &orig, &tmp)
+                .unwrap(),
+            base_tree
+        );
+
+        assert!(!tmp.exists());
+        assert_eq!(git.text(&["rev-parse", "HEAD"]).unwrap(), head_before);
+        assert_eq!(git.text(&["status", "--porcelain"]).unwrap(), status_before);
+        assert_eq!(git.text(&["ls-files", "-s"]).unwrap(), index_before);
+        // 失敗しても一時 index は残らない
+        assert!(
+            git.tree_with_file("no-such-rev", "a.json", &blob, &tmp)
+                .is_err()
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn tree_with_file_replaces_only_that_file() {
+        tree_ops_check(&TestRepo::new());
+    }
+
+    #[test]
+    fn tree_with_file_works_with_sha256() {
+        tree_ops_check(&TestRepo::with_object_format("sha256"));
+    }
+
+    #[test]
+    fn push_fast_forward_works_and_non_ff_fails_without_force() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let base = git.resolve_commit("origin/main").unwrap();
+        let blob = git.hash_object(b"mine", true).unwrap();
+        let tmp = repo.clone.join(".git").join("tmp-index-push");
+
+        let t1 = git
+            .tree_with_file(&base, "analytics/me.json", &blob, &tmp)
+            .unwrap();
+        let c1 = git.commit_tree(&t1, &[&base], "mine 1", true).unwrap();
+        git.push("origin", &format!("{c1}:refs/heads/main"))
+            .unwrap();
+        assert_eq!(
+            git.text(&[
+                "--git-dir",
+                repo.origin.to_str().unwrap(),
+                "rev-parse",
+                "main"
+            ])
+            .unwrap(),
+            c1
+        );
+
+        // 別の人が先に進める → base から作ったコミットは fast-forward でない
+        repo.push_from_other(&[("x.txt", "x")], "other");
+        let other_head = git
+            .text(&[
+                "--git-dir",
+                repo.origin.to_str().unwrap(),
+                "rev-parse",
+                "main",
+            ])
+            .unwrap();
+        let blob2 = git.hash_object(b"mine2", true).unwrap();
+        let t2 = git
+            .tree_with_file(&c1, "analytics/me.json", &blob2, &tmp)
+            .unwrap();
+        let c2 = git.commit_tree(&t2, &[&c1], "mine 2", true).unwrap();
+        assert!(
+            git.push("origin", &format!("{c2}:refs/heads/main"))
+                .is_err()
+        );
+        assert_eq!(
+            git.text(&[
+                "--git-dir",
+                repo.origin.to_str().unwrap(),
+                "rev-parse",
+                "main"
+            ])
+            .unwrap(),
+            other_head
+        );
+    }
+
+    #[test]
+    fn fetch_branch_updates_only_that_remote_branch() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        git.text(&["push", "-q", "origin", "HEAD:refs/heads/side"])
+            .unwrap();
+        git.fetch_branch("origin", "side").unwrap();
+        let side_before = git.resolve_commit("origin/side").unwrap();
+        let main_before = git.resolve_commit("origin/main").unwrap();
+        let local_main = git.text(&["rev-parse", "main"]).unwrap();
+
+        repo.push_from_other(&[("x.txt", "x")], "other");
+        // push_from_other は自分の clone を fetch しない
+        assert_eq!(git.resolve_commit("origin/main").unwrap(), main_before);
+        git.text(&[
+            "--git-dir",
+            repo.origin.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/side",
+            "refs/heads/main",
+        ])
+        .unwrap();
+
+        git.fetch_branch("origin", "main").unwrap();
+        let new_main = git.resolve_commit("origin/main").unwrap();
+        assert_ne!(new_main, main_before);
+        assert_eq!(git.resolve_commit("origin/side").unwrap(), side_before);
+        assert_eq!(git.text(&["rev-parse", "main"]).unwrap(), local_main);
+    }
+
+    #[test]
+    fn reject_pushes_puts_message_in_error() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        repo.reject_pushes("権限がありません-denied");
+        let head = git.text(&["rev-parse", "HEAD"]).unwrap();
+        let err = git
+            .push("origin", &format!("{head}:refs/heads/other"))
+            .unwrap_err();
+        assert!(err.to_string().contains("権限がありません-denied"), "{err}");
     }
 }
