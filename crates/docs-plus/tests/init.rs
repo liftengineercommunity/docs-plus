@@ -158,3 +158,128 @@ mod 設定ファイルを作る {
         );
     }
 }
+
+/// #19 init: 前提を確かめて案内する
+mod 前提を確かめて案内する {
+    use crate::common::Sandbox;
+
+    fn msg(r: &crate::common::Run) -> String {
+        format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr)
+    }
+
+    #[test]
+    fn コミットが無い空のリポジトリで_init_する() {
+        // 前提: `git init` しただけで、コミットが1つも無いリポジトリ
+        let sb = Sandbox::repo("main");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: エラーで終わらず、「コミットが無い」ことと初期コミットの手順が表示される
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        for want in [
+            "コミットがありません",
+            "初期コミットを作る手順",
+            "git commit",
+            "origin がありません",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+        assert!(sb.read(".docs-plus/config.toml").is_some(), "{m}");
+    }
+
+    #[test]
+    fn origin_が無いリポジトリで_init_する() {
+        // 前提: コミットはあるが、`origin` が登録されていないリポジトリ
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 「origin が無い」ことと追加の手順が表示される
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        for want in [
+            "[済] コミットがあります",
+            "origin がありません",
+            "git remote add origin",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+    }
+
+    #[test]
+    fn 前提が済んだリポジトリで_init_する() {
+        // 前提: コミットも公開ブランチも `origin` もあるリポジトリ
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        sb.commit("init");
+        sb.add_origin("main");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 前提が済んでいると表示され、ブランチ保護で `.docs-plus/analytics/` への push を許す設定が要る、という案内も表示される
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        for want in [
+            "前提は済んでいます",
+            "ブランチ保護",
+            ".docs-plus/analytics/",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+        assert!(!r.stdout.contains("[未]"), "{m}");
+    }
+
+    #[test]
+    fn 設定ファイルを読めないリポジトリで_init_する() {
+        // 前提: コミットも `origin` もあるが、`config.toml` に知らないキー（`dirz`）があって `Config::load` が失敗するリポジトリ
+        let sb = Sandbox::repo("main");
+        sb.write("README.md", "# r\n");
+        let broken = "[docs]\ndirz = []\n";
+        sb.write(".docs-plus/config.toml", broken);
+        sb.commit("init");
+        sb.add_origin("main");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: エラーで終わらず、「設定ファイルを読めない」ことと、ほかの前提の結果が表示される。`config.toml` は変わらない
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        for want in [
+            "設定ファイルを読めません",
+            "[済] コミットがあります",
+            "[済] origin があります",
+        ] {
+            assert!(r.stdout.contains(want), "{want} が無い\n{m}");
+        }
+        assert!(!r.stdout.contains("前提は済んでいます"), "{m}");
+        assert_eq!(
+            sb.read(".docs-plus/config.toml").as_deref(),
+            Some(broken),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn リポジトリの外で_init_すると始め方が案内される() {
+        // 前提: git のリポジトリではないフォルダ
+        let sb = Sandbox::plain_dir();
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 2 で「git のリポジトリではありません」と、始め方（`git init -b main`）が表示される。何も作られない
+        let m = msg(&r);
+        assert_eq!(r.code, Some(2), "{m}");
+        assert!(r.stderr.contains("git のリポジトリではありません"), "{m}");
+        assert!(r.stderr.contains("git init -b main"), "{m}");
+        assert!(!sb.work.join(".docs-plus").exists(), "{m}");
+        assert!(!sb.work.join(".gitignore").exists(), "{m}");
+    }
+}
