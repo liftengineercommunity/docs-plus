@@ -3,6 +3,15 @@ name = "docs-plus"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "docs_plus"
+path = "src/lib.rs"
+
+[[bin]]
+# Cargo の bin 名に + は使えないため docs-plus にする（SPEC の `docs+ <サブコマンド>` はこれを指す）
+name = "docs-plus"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
