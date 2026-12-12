@@ -17,7 +17,8 @@ use crate::app::DocsPlus;
 use super::day::{day_index, parse_day_key};
 use super::log::{ActorDay, UserLog};
 use super::store::read_local;
-use super::{AI_WEIGHT, BOOST_CAP, BOOST_Q, BOOST_R, LOCAL_REF, WINDOW_DAYS};
+use super::team::{TeamLogs, read_team};
+use super::{AI_WEIGHT, ANALYTICS_DIR, BOOST_CAP, BOOST_Q, BOOST_R, LOCAL_REF, WINDOW_DAYS};
 
 /// 各ヒットに添える、順位に使った行動の値（MCP の `search` の `signals`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -141,26 +142,38 @@ pub fn combined_boost(recency: f64, behavior: f64) -> f64 {
     (recency * behavior).min(BOOST_CAP)
 }
 
-/// 表のキャッシュ。鍵（ローカル記録の先頭, 今日の日番号）が変わったときだけ作り直す。
+/// 表のキャッシュの鍵（origin の公開ブランチの analytics のツリー ID, ローカル記録の先頭, 今日の日番号）。
+type CacheKey = (Option<String>, Option<String>, i64);
+
+/// 表のキャッシュ。鍵が変わったときだけ作り直す。警告（読めなかった人）も一緒に持つ。
 #[derive(Default)]
 pub struct Cache {
-    pub key: Option<(Option<String>, i64)>,
+    pub key: Option<CacheKey>,
     pub signals: Arc<Signals>,
+    pub warnings: Vec<String>,
 }
 
 impl DocsPlus {
-    /// 順位に使う表を返す。自分のローカルの記録（#28・#29）から作る。
+    /// 順位に使う表を返す。origin の公開ブランチにある全員分の記録と、自分のローカルの記録
+    /// （まだ push していない分を含む）から作る。
     ///
-    /// 鍵（ローカル記録の先頭, 今日）が変わったときだけ読み直す。記録が読めない（壊れている・
-    /// git の失敗）ときは warn を出して空の表を返す（検索は止めない。失敗は覚えず、次も試す）。
-    /// `[user] analytics = false` なら空の表。
+    /// 鍵（origin の analytics のツリー ID, ローカル記録の先頭, 今日）が変わったときだけ読み直す。
+    /// 自分のファイル名の分は main の分とローカルの和集合にする（同じ記録を二重に数えない）。
+    /// 壊れた人・未知の schema の人はその人だけ使わず、警告に残す（`analytics_warnings`）。
+    /// 読めない（git の失敗・ローカルの記録が壊れている）ときは warn を出し、読めた分だけで表を作る。
+    /// その結果は覚えず、次も試す。`[user] analytics = false` なら空の表。
     pub fn ranking_signals(&self, now_ms: i64) -> Arc<Signals> {
         if !self.cfg.analytics {
             return Arc::new(Signals::default());
         }
         let today = day_index(now_ms);
-        let tip = self.cfg.git.resolve_commit(LOCAL_REF);
-        let key = (tip, today);
+        let git = &self.cfg.git;
+        let origin_ref = self.cfg.origin_public_ref();
+        let key = (
+            git.object_at(&origin_ref, ANALYTICS_DIR),
+            git.resolve_commit(LOCAL_REF),
+            today,
+        );
         let Ok(mut cache) = self.analytics().ranking.lock() else {
             tracing::warn!("順位の表のロックが壊れています");
             return Arc::new(Signals::default());
@@ -168,22 +181,64 @@ impl DocsPlus {
         if cache.key.as_ref() == Some(&key) {
             return Arc::clone(&cache.signals);
         }
-        match read_local(&self.cfg.git, &self.cfg.user) {
-            Ok(local) => {
-                let user = crate::write::user_slug(&self.cfg.user);
-                let signals = Arc::new(Signals::build(&[(user, local.log)], today));
-                cache.key = Some(key);
-                cache.signals = Arc::clone(&signals);
-                signals
-            }
+        let mut ok = true;
+        // 全員分（origin の公開ブランチが無い・analytics が無ければ空）
+        let mut team = if key.0.is_some() {
+            read_team(git, &origin_ref).unwrap_or_else(|e| {
+                tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
+                ok = false;
+                TeamLogs::default()
+            })
+        } else {
+            TeamLogs::default()
+        };
+        // 自分の分: main の分とローカルの和集合
+        let slug = crate::write::user_slug(&self.cfg.user);
+        let local = match read_local(git, &self.cfg.user) {
+            Ok(l) => Some(l.log),
             Err(e) => {
                 tracing::warn!("検索の順位に使う記録を読めません: {}", e.message);
-                Arc::new(Signals::default())
+                ok = false;
+                None
+            }
+        };
+        if let Some(local) = local {
+            match team
+                .logs
+                .iter_mut()
+                .find(|(u, _)| u.to_lowercase() == slug.to_lowercase())
+            {
+                Some((_, mine)) => {
+                    mine.union_with(&local);
+                }
+                None => team.logs.push((slug, local)),
             }
         }
+        let signals = Arc::new(Signals::build(&team.logs, today));
+        if ok {
+            cache.key = Some(key);
+            cache.signals = Arc::clone(&signals);
+            cache.warnings = team.warnings;
+        } else {
+            cache.key = None;
+            cache.warnings = team.warnings;
+        }
+        signals
+    }
+
+    /// 全員分の記録で読めなかった人についての警告（1 人 1 行）。
+    /// 直近の `ranking_signals` で読んだ結果。まだ読んでいない・opt-out のときは空。
+    pub fn analytics_warnings(&self) -> Vec<String> {
+        if !self.cfg.analytics {
+            return Vec::new();
+        }
+        self.analytics()
+            .ranking
+            .lock()
+            .map(|c| c.warnings.clone())
+            .unwrap_or_default()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +454,192 @@ mod tests {
             // 30 日たてば消える。
             let far = dp.ranking_signals(NOW + 40 * 86_400_000);
             assert_eq!(far.reads_30d("ops/a.md"), 0.0);
+        }
+
+        fn today_key() -> String {
+            day_key(day_index(crate::state::now_ms()))
+        }
+
+        fn alice_json(user: &str, query: &str, path: &str) -> String {
+            let mut l = UserLog::new(user);
+            l.add(
+                &today_key(),
+                Actor::Human,
+                &Event::SearchOpen {
+                    query: query.into(),
+                    path: path.into(),
+                },
+            );
+            l.add(
+                &today_key(),
+                Actor::Human,
+                &Event::Open { path: path.into() },
+            );
+            l.to_json()
+        }
+
+        fn team_repo() -> TestRepo {
+            let repo = TestRepo::new();
+            let doc = |t: &str| {
+                format!("---\ntitle: {t}\ntags: [ops]\nsummary: s\n---\nデプロイの手順\n")
+            };
+            repo.commit_files(
+                &[
+                    ("documents/ops/a-other.md", &doc("手順 A")),
+                    ("documents/ops/release.md", &doc("手順 R")),
+                ],
+                "docs",
+            );
+            repo
+        }
+
+        fn search_deploy(dp: &DocsPlus) -> crate::search::SearchResult {
+            dp.search(&crate::search::SearchParams {
+                query: "デプロイ".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0
+        }
+
+        fn score_of(dp: &DocsPlus, path: &str) -> f64 {
+            let r = search_deploy(dp);
+            r.hits.iter().find(|h| h.doc.path == path).unwrap().score
+        }
+
+        #[test]
+        fn other_users_choice_raises_my_search() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let before = score_of(&dp, "ops/release.md");
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let after = score_of(&dp, "ops/release.md");
+            assert!(after > before, "{after} > {before}");
+            assert!(score_of(&dp, "ops/a-other.md") < after);
+            let r = search_deploy(&dp);
+            let top = &r.hits[0];
+            assert_eq!(top.doc.path, "ops/release.md");
+            assert_eq!(top.signals.unwrap().query_opens, 1.0);
+            assert!(dp.analytics_warnings().is_empty());
+        }
+
+        #[test]
+        fn broken_member_is_skipped_with_warning_others_still_work() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[
+                    (
+                        ".docs-plus/analytics/alice.json",
+                        &alice_json("alice", "デプロイ", "ops/release.md"),
+                    ),
+                    (".docs-plus/analytics/bob.json", "{ broken"),
+                ],
+                "team",
+            );
+            let dp = open_dp(&repo);
+            let s = dp.ranking_signals(crate::state::now_ms());
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("bob"));
+            let r = search_deploy(&dp);
+            assert_eq!(r.hits[0].doc.path, "ops/release.md");
+        }
+
+        #[test]
+        fn rereads_only_when_origin_tree_changes() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            let s1 = dp.ranking_signals(now);
+            // 文書だけが変わる main の更新では、analytics のツリーは変わらず読み直さない
+            repo.push_from_other(&[("documents/ops/c.md", "---\ntitle: C\n---\nx\n")], "doc");
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+            let s2 = dp.ranking_signals(now);
+            assert!(Arc::ptr_eq(&s1, &s2));
+            // 別の人の記録が増えれば読み直す
+            repo.push_from_other(
+                &[(
+                    ".docs-plus/analytics/carol.json",
+                    &alice_json("carol", "デプロイ", "ops/a-other.md"),
+                )],
+                "carol",
+            );
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+            let s3 = dp.ranking_signals(now);
+            assert!(!Arc::ptr_eq(&s2, &s3));
+            assert_eq!(s3.reads_30d("ops/a-other.md"), 1.0);
+        }
+
+        #[test]
+        fn my_unpushed_log_counts_at_once_and_is_not_double_counted() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let me = crate::write::user_slug(&dp.cfg.user);
+            // main に自分の記録（AI が a-other を開いた）がある
+            let mut l = UserLog::new(&me);
+            l.add(
+                &today_key(),
+                Actor::Ai,
+                &Event::Open {
+                    path: "ops/a-other.md".into(),
+                },
+            );
+            repo.commit_files(
+                &[(&format!(".docs-plus/analytics/{me}.json"), &l.to_json())],
+                "me",
+            );
+            let now = crate::state::now_ms();
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+            // 同じ記録がローカルにもある（push 済みの分がローカルに残っている）→ 二重にならない
+            let ev = vec![Event::Open {
+                path: "ops/a-other.md".into(),
+            }];
+            dp.record_events(Actor::Ai, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+            // まだ push していない分はすぐ効く
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+        }
+
+        #[test]
+        fn opt_out_gives_empty_table_and_no_warnings() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[
+                    (
+                        ".docs-plus/analytics/alice.json",
+                        &alice_json("alice", "デプロイ", "ops/release.md"),
+                    ),
+                    (".docs-plus/analytics/bob.json", "{ broken"),
+                ],
+                "team",
+            );
+            let mut dp = open_dp(&repo);
+            dp.cfg.analytics = false;
+            let s = dp.ranking_signals(crate::state::now_ms());
+            assert_eq!(s.reads_30d("ops/release.md"), 0.0);
+            assert!(dp.analytics_warnings().is_empty());
         }
 
         #[test]
