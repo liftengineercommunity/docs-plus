@@ -187,27 +187,60 @@ impl DocsPlus {
                     "origin に公開ブランチ {public} がありません"
                 )));
             };
-            // 1. origin/main の自分のファイル（無ければ空。壊れていれば上書きしない）
-            let mut merged = match git.read_file(&base, &file) {
+            // 0. main の記録のフォルダを見る。git の失敗は「無い」ではない（Err のまま Failed にする）。
+            let entries = git.ls_tree(&base, ANALYTICS_DIR)?;
+            // 大文字小文字だけ違う別のファイルがあれば、Windows で並べて持てないので push しない
+            let prefix = format!("{ANALYTICS_DIR}/");
+            let mine_lower = file.to_lowercase();
+            if let Some(other) = entries.iter().find(|e| {
+                e.path != file && e.path.to_lowercase() == mine_lower && e.path.starts_with(&prefix)
+            }) {
+                return Ok(PushOutcome::Failed(format!(
+                    "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
+                     利用者名（user）の大文字小文字を、main にあるファイルの名前にそろえてください",
+                    other.path
+                )));
+            }
+            // 1. origin/main の自分のファイル（本当に無いときだけ空。壊れていれば上書きしない）
+            let main_oid = entries
+                .iter()
+                .find(|e| e.path == file && e.is_file())
+                .map(|e| e.oid.clone());
+            let mut merged = match &main_oid {
                 None => UserLog::new(&slug),
-                Some(bytes) => match UserLog::parse(&bytes) {
-                    Ok(l) => l,
-                    Err(e) => {
+                Some(oid) => {
+                    let blobs = git.read_blobs(std::slice::from_ref(oid))?;
+                    let Some(bytes) = blobs.get(oid) else {
                         return Ok(PushOutcome::Failed(format!(
-                            "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
+                            "main の {file} の中身（{oid}）を読めないため push しません。上書きしません"
                         )));
+                    };
+                    match UserLog::parse(bytes) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            return Ok(PushOutcome::Failed(format!(
+                                "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
+                            )));
+                        }
                     }
-                },
+                }
             };
-            // 2. 和集合（足されるものが無ければ送るものは無い）
+            // 2. 古い日を落としてから和集合をとる（足されるものが無ければ送るものは無い。
+            //    90 日より古い日だけがローカルに残っていても、updated_at だけのコミットは作らない）
+            let today = day_index(now_ms);
+            merged.prune(today, KEEP_DAYS);
+            let mut local = local.clone();
+            local.prune(today, KEEP_DAYS);
             if !merged.union_with(&local) {
                 return Ok(PushOutcome::NothingToPush);
             }
-            merged.prune(day_index(now_ms), KEEP_DAYS);
             merged.user = slug.clone();
             merged.updated_at = Some(iso8601(now_ms));
             // 3. blob → 自分のファイルだけ差し替えたツリー → コミット（親は origin/main）
             let blob = git.hash_object(merged.to_json().as_bytes(), true)?;
+            if main_oid.as_deref() == Some(blob.as_str()) {
+                return Ok(PushOutcome::NothingToPush);
+            }
             let tmp_index = state_dir.join(format!(
                 "analytics-index-{}-{}",
                 std::process::id(),
@@ -534,6 +567,89 @@ mod push_tests {
         assert_eq!(origin_show(&repo, FILE), "{ broken");
     }
 
+    const DAY_MS: i64 = 86_400_000;
+
+    #[test]
+    fn 古い日だけがローカルに残っていてもコミットを増やさない() {
+        let repo = repo();
+        let dp = open(&repo);
+        // 1. main に何も無く、ローカルが 90 日より古い日だけ
+        record(&dp, vec![open_event("ops/oncall.md")], NOW - 100 * DAY_MS);
+        let head = origin_head(&repo);
+        let l = lock(&dp);
+        assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
+        assert_eq!(origin_head(&repo), head);
+        drop(l);
+        // 2. 新しい記録を push したあと、古い日が増えても main は動かない
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        let head = origin_head(&repo);
+        let json = origin_show(&repo, FILE);
+        assert!(!json.contains("ops/oncall.md"), "古い日は main に入らない");
+        drop(l);
+        record(&dp, vec![open_event("ops/release.md")], NOW - 120 * DAY_MS);
+        let l = lock(&dp);
+        assert_eq!(
+            dp.push_analytics(&l, NOW + 2 * 3_600_000),
+            PushOutcome::NothingToPush
+        );
+        assert_eq!(origin_head(&repo), head);
+        assert_eq!(origin_show(&repo, FILE), json);
+    }
+
+    #[test]
+    fn 大文字小文字だけ違う記録ファイルが_main_にあれば_push_しない() {
+        let repo = repo();
+        let dp = open(&repo);
+        repo.push_from_other(
+            &[(
+                ".docs-plus/analytics/test-user.json",
+                "{\"schema\":1,\"user\":\"test-user\",\"days\":{}}\n",
+            )],
+            "小文字",
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let head = origin_head(&repo);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(
+            matches!(out, PushOutcome::Failed(ref m)
+                if m.contains("大文字小文字") && m.contains("test-user.json")),
+            "{out:?}"
+        );
+        assert_eq!(origin_head(&repo), head);
+        let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+        assert_eq!(saved.last_outcome.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn main_のファイルを読む_git_が失敗したら上書きしない() {
+        let repo = repo();
+        let dp = open(&repo);
+        repo.push_from_other(
+            &[(
+                FILE,
+                "{\"schema\":1,\"user\":\"Test-User\",\"days\":{\"2026-12-01\":{\"human\":{\"open\":[\"ops/oncall.md\"]}}}}\n",
+            )],
+            "別のマシン",
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let head = origin_head(&repo);
+        let base = git(&repo.clone, &["rev-parse", "origin/main"]);
+        crate::analytics::store::tests::break_tree(&repo, &base);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(matches!(out, PushOutcome::Failed(_)), "{out:?}");
+        assert_eq!(origin_head(&repo), head);
+        assert!(origin_show(&repo, FILE).contains("ops/oncall.md"));
+    }
+
     #[test]
     fn 利用者名が既定値なら_push_しない() {
         for name in ["寺", "unknown"] {
@@ -747,13 +863,13 @@ mod fetch_origin_tests {
     use crate::docs::GetParams;
     use crate::git::testutil::git;
 
-    fn get_release(dp: &DocsPlus) {
+    fn get_release(dp: &DocsPlus, now: i64) {
         let p = GetParams {
             paths: vec!["ops/release.md".to_string()],
             ..Default::default()
         };
         let (r, _) = dp.get(&p).unwrap();
-        let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, NOW);
+        let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
             "{out:?}"
@@ -764,7 +880,7 @@ mod fetch_origin_tests {
     fn 自分の記録が_fetch_のついでに_main_に入る() {
         let repo = repo();
         let dp = open(&repo);
-        get_release(&dp);
+        get_release(&dp, NOW);
         repo.push_from_other(
             &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
             "alice",
@@ -775,8 +891,8 @@ mod fetch_origin_tests {
             &["rev-parse", "main:.docs-plus/analytics/alice.json"],
         );
         let l = lock(&dp);
-        // 実時刻で呼ばれる（前回の試みが無いので push される）
-        let (err, origin) = dp.fetch_origin(&l).unwrap();
+        // 時刻を固定して呼ぶ（前回の試みが無いので push される）
+        let (err, origin) = dp.fetch_origin_with(&l, NOW, true).unwrap();
         assert_eq!(err, None);
         assert_eq!(
             origin.as_deref(),
@@ -816,22 +932,50 @@ mod fetch_origin_tests {
     fn sync_からも_push_され_ロックを二重に取らない() {
         let repo = repo();
         let dp = open(&repo);
-        get_release(&dp);
-        let r = dp.sync(true).unwrap();
-        // push で origin の main が 1 コミット（記録だけ）進むので、sync は進められる状態を返す`r`n        assert_eq!(r.status, "dry_run");
+        // sync は実時刻で push するので、記録も実時刻にする（90 日の窓から外れない）
+        get_release(&dp, crate::state::now_ms());
+        let before = git(&repo.origin, &["rev-parse", "main"]);
+        let r = dp.sync(false).unwrap();
+        // push で origin の main が 1 コミット（記録だけ）進み、sync はローカルの main をそこまで進める
+        assert_eq!(r.status, "synced");
+        assert_ne!(git(&repo.origin, &["rev-parse", "main"]), before);
         git(
             &repo.origin,
             &["cat-file", "-e", "main:.docs-plus/analytics/Test-User.json"],
         );
         // push した分は取り込み済みなので、sync の結果もずれない
         assert_eq!(r.to, git(&repo.origin, &["rev-parse", "main"]));
+        assert_eq!(git(&repo.clone, &["rev-parse", "main"]), r.to);
+    }
+
+    #[test]
+    fn sync_dry_run_は_main_に_push_しない() {
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        let before = git(&repo.origin, &["rev-parse", "main"]);
+        let r = dp.sync(true).unwrap();
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
+        assert_eq!(r.to, before);
+        assert_eq!(
+            load_push_state(&dp.cfg.state_dir().unwrap()),
+            PushState::default()
+        );
+        // 記録はローカルに残っていて、あとで通常の fetch のときに送られる
+        assert!(
+            !read_local(&dp.cfg.git, "Test User")
+                .unwrap()
+                .log
+                .days
+                .is_empty()
+        );
     }
 
     #[test]
     fn push_できなくても記録は消えず_検索と_get_は動く() {
         let repo = repo();
         let dp = open(&repo);
-        get_release(&dp);
+        get_release(&dp, NOW);
         git(
             &repo.clone,
             &[
@@ -844,7 +988,7 @@ mod fetch_origin_tests {
         );
         let before = git(&repo.origin, &["rev-parse", "main"]);
         let l = lock(&dp);
-        let (err, _) = dp.fetch_origin(&l).unwrap();
+        let (err, _) = dp.fetch_origin_with(&l, NOW, true).unwrap();
         assert_eq!(err, None);
         drop(l);
         let s = load_push_state(&dp.cfg.state_dir().unwrap());

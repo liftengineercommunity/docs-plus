@@ -658,6 +658,17 @@ impl DocsPlus {
         &self,
         lock: &WriteLock,
     ) -> Result<(Option<String>, Option<String>)> {
+        self.fetch_origin_with(lock, crate::state::now_ms(), true)
+    }
+
+    /// `fetch_origin` の本体。`allow_push` が false なら fetch だけにして、記録の push はしない
+    /// （`sync --dry-run` は origin の main を進めない）。`now_ms` はテストで時刻を固定するために渡せる。
+    pub(crate) fn fetch_origin_with(
+        &self,
+        lock: &WriteLock,
+        now_ms: i64,
+        allow_push: bool,
+    ) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
         let fetched_public = git.resolve_commit(&self.cfg.origin_public_ref());
@@ -672,7 +683,8 @@ impl DocsPlus {
             ),
             (Some(e), _) => state::record_fetch(c, Err(e)),
         })?;
-        match self.analytics_after_fetch(lock, fetch_error.is_none(), crate::state::now_ms()) {
+        // allow_push が false のときは「fetch していない」扱いにする（保留分の書き込みだけ行い、push しない）
+        match self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms) {
             crate::analytics::push::PushOutcome::Failed(e) => {
                 tracing::warn!("検索の行動の記録を送れませんでした: {e}");
             }
