@@ -5,7 +5,7 @@
 
 UI_DIR := apps/desktop
 
-.PHONY: help build release run test fmt fmt-check lint check ci clean ui-install ui-dev ui-build ui-check ui-lint ui-test
+.PHONY: help build release run test fmt fmt-check lint lint-fix check ci clean ui-install ui-dev ui-build ui-check ui-lint ui-test
 
 help: ## コマンド一覧を表示
 	@grep -E '^[a-zA-Z0-9_.-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -30,6 +30,13 @@ fmt-check: ## 整形チェック (変更はしない)
 
 lint: ## clippy による静的解析 (警告はエラー扱い)
 	cargo clippy --locked --all-targets -- -D warnings
+
+# cargo は SHA-256 形式の git リポジトリを認識できず「VCS なし」と判定するため、
+# 未コミットの変更がないことをここで確かめてから --allow-no-vcs で実行する
+lint-fix: ## clippy の提案を自動で適用 (未コミットの変更があると止まる)
+	@git diff --quiet HEAD && test -z "$$(git ls-files --others --exclude-standard)" \
+		|| { echo "未コミットの変更があります。コミットするか stash してから実行してください" >&2; exit 1; }
+	cargo clippy --fix --locked --all-targets --allow-no-vcs
 
 check: ## 型チェックのみ (ビルドより高速)
 	cargo check --all-targets
