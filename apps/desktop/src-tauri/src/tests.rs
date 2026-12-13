@@ -47,8 +47,10 @@ fn opens_repo_and_reports_missing_docs_folder() {
     fs::write(root.join("documents/a.md"), "---\ntitle: A\n---\n").unwrap();
     commit(root);
     let core = open_core(Some(root.into())).unwrap();
-    let (status, as_of) = core.status().unwrap();
+    let (status, as_of) = startup_status(&core).unwrap();
     assert_eq!(status.repo, core.cfg.git.root().display().to_string());
     assert_eq!(status.docs.total, 1);
-    assert_eq!(as_of.fetch_status, "not_yet");
+    // origin が無い場合も、文書数と失敗理由の両方を返す。
+    assert_eq!(as_of.fetch_status, "failed");
+    assert!(as_of.fetch_error.is_some());
 }

@@ -1,9 +1,67 @@
 :root {
-  font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
+  font-family: "Segoe UI", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", sans-serif;
   color: #1e2b25;
   background: #f6f8f5;
+  font-synthesis: none;
+  line-height: 1.6;
+  --surface: #fff;
+  --line: #d7e1d9;
+  --muted: #4f6258;
+  --accent: #155d46;
+  --accent-light: #e5f3ec;
 }
 
-main { width: min(100% - 2rem, 52rem); margin-inline: auto; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.notice { color: #802b14; white-space: pre-wrap; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: 0.62; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.frame { width: min(100% - 2rem, 52rem); margin-inline: auto; }
+.top { background: var(--surface); border-bottom: 1px solid var(--line); }
+.top .frame { padding-top: 1rem; }
+main { padding-block: 1.25rem 3rem; }
+
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 1.6rem; font-weight: 750; color: var(--accent); }
+h2 { font-size: 1.35rem; line-height: 1.35; margin-bottom: 0.85rem; }
+h3 { font-size: 1rem; margin-block: 1.25rem 0.55rem; }
+p + p { margin-top: 0.5rem; }
+.repo { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+
+.freshness {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.45rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-bottom: 1.1rem;
+}
+.freshness span { padding-left: 0.3rem; }
+.notice {
+  padding: 0.75rem;
+  margin-block: 0.7rem 1rem;
+  border: 1px solid #e8c5b6;
+  border-radius: 0.45rem;
+  color: #802b14;
+  background: #fff2ec;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.65rem;
+  margin: 0;
+}
+.stats div {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.7rem 0.85rem;
+}
+.stats dt { color: var(--muted); font-size: 0.82rem; }
+.stats dd { margin: 0; font-size: 1.05rem; font-weight: 650; overflow-wrap: anywhere; }
+.origin-summary { padding-left: 1.3rem; margin-block: 0; }

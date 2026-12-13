@@ -39,9 +39,14 @@ impl DesktopCore {
     }
 }
 
+fn startup_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
+    core.fetch()?;
+    core.status()
+}
+
 #[tauri::command]
 async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
-    core.query(DocsPlus::status).await
+    core.query(startup_status).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
