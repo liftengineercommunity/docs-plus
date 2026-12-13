@@ -164,7 +164,15 @@ impl DocsPlus {
 
     pub fn search(&self, p: &SearchParams) -> Result<(SearchResult, AsOf)> {
         let idx = self.index()?;
-        Ok((search::search(&idx, p), self.as_of(&idx)?))
+        let r = if self.cfg.analytics {
+            // 自分の記録で順位に倍率を掛ける（記録が無い・読めないときは空の表で、倍率は 1.0）。
+            let now_ms = crate::state::now_ms();
+            let signals = self.ranking_signals(now_ms);
+            search::search_with(&idx, p, &signals, now_ms / 1000)
+        } else {
+            search::search(&idx, p)
+        };
+        Ok((r, self.as_of(&idx)?))
     }
 
     pub fn list(&self, p: &ListParams) -> Result<(ListResult, AsOf)> {

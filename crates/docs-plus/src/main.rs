@@ -138,6 +138,17 @@ fn print_as_of(a: &AsOf) {
     );
 }
 
+/// 「★ N 人日」（直近 30 日に開いた人日が 0 より大きいときだけ。先頭に空白 2 つを付ける）。
+fn star_label(signals: Option<&docs_plus::analytics::signals::HitSignals>) -> String {
+    match signals {
+        Some(s) if s.reads_30d > 0.0 => {
+            // 人日は 0.5 刻みなので、小数 1 桁に丸めれば 2 → "2"、0.5 → "0.5" と出る。
+            format!("  ★ {} 人日", (s.reads_30d * 10.0).round() / 10.0)
+        }
+        _ => String::new(),
+    }
+}
+
 /// `docs+ status` の「検索の記録」の行。失敗のときは理由と、記録がローカルに残っていることを出す。
 fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<String> {
     if !a.enabled {
@@ -224,11 +235,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 for (i, h) in r.hits.iter().enumerate() {
                     println!(
-                        "{:>2}. {}  {}{}",
+                        "{:>2}. {}  {}{}{}",
                         r.offset + i + 1,
                         h.doc.title,
                         h.doc.path,
-                        if h.doc.archived { "（archived）" } else { "" }
+                        if h.doc.archived { "（archived）" } else { "" },
+                        star_label(h.signals.as_ref())
                     );
                     if !h.doc.tags.is_empty() || !h.doc.summary.is_empty() {
                         println!("    [{}] {}", h.doc.tags.join(", "), h.doc.summary);
@@ -470,7 +482,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use docs_plus::analytics::signals::HitSignals;
     use docs_plus::analytics::status::AnalyticsStatus;
+
+    fn sig(reads_30d: f64) -> HitSignals {
+        HitSignals {
+            query_opens: 0.0,
+            reads_30d,
+        }
+    }
 
     fn status(last_push_status: &'static str) -> AnalyticsStatus {
         AnalyticsStatus {
@@ -482,6 +502,15 @@ mod tests {
             unpushed: Some(0),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn star_label_shows_person_days_only_when_positive() {
+        assert_eq!(star_label(Some(&sig(0.5))), "  ★ 0.5 人日");
+        assert_eq!(star_label(Some(&sig(1.0))), "  ★ 1 人日");
+        assert_eq!(star_label(Some(&sig(12.5))), "  ★ 12.5 人日");
+        assert_eq!(star_label(Some(&sig(0.0))), "");
+        assert_eq!(star_label(None), "");
     }
 
     #[test]
