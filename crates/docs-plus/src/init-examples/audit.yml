@@ -3,7 +3,7 @@ name: docs-plus audit
 on:
   pull_request:
   push:
-    # docs-plus init が公開ブランチの名前に置き換えて表示する。公開ブランチを変えたら、ここも直す。
+    # 既定ブランチの名前。公開ブランチを変えたら、ここも直す。
     branches: [main]
   workflow_dispatch:
 

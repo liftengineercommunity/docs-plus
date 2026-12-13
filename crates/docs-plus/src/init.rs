@@ -9,8 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, DEFAULT_PUBLIC_BRANCH, LOCAL_CONFIG_FILE,
-    Overrides,
+    self, CONFIG_FILE, DEFAULT_DOCS_DIRS, DEFAULT_PUBLIC_BRANCH, LOCAL_CONFIG_FILE, Overrides,
 };
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -80,10 +79,12 @@ pub struct InitReport {
     pub gitignore: GitignoreOutcome,
     /// `--docs-dir` が指定されたが、設定ファイルがすでにあるので使わなかった
     pub docs_dir_arg_unused: bool,
+    /// すでにある `config.toml` を読めなかったときのエラー（init は止めず、表示で知らせる）
+    pub config_warning: Option<String>,
     /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
     pub ignore_warnings: Vec<String>,
     /// 公開ブランチ（監査ワークフローの例の push 対象に使う）。
-    /// 設定ファイルを読めればその値、読めなければ自動判定（origin/HEAD → main）
+    /// `config.toml` の値（`config.local.toml` は見ない）、無いか読めなければ自動判定（origin/HEAD → main）
     pub public_branch: String,
     // #19 で `pub prereqs: Prereqs` を足す
 }
@@ -123,18 +124,27 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
     let docs_dir_arg_unused =
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
-    let public_branch = match &config {
-        ConfigOutcome::Created(d) => d.public_branch.clone(),
-        // 設定ファイルが壊れていても init は止めない（自動判定の値を使う）
-        ConfigOutcome::AlreadyExists => Config::load(o)
-            .map(|c| c.public_branch)
-            .unwrap_or_else(|_| detect_public_branch(&git).0),
+    // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）
+    let (public_branch, config_warning) = match &config {
+        ConfigOutcome::Created(d) => (d.public_branch.clone(), None),
+        ConfigOutcome::AlreadyExists => match config::shared_public_branch(&git) {
+            Ok(b) => (config::resolve_public_branch(&git, b.as_deref()), None),
+            // 壊れていても init は止めない（自動判定の値を使い、表示で知らせる）
+            Err(e) => (
+                config::resolve_public_branch(&git, None),
+                Some(format!(
+                    "{}\n直さないと、status や search などがこのエラーで止まります",
+                    e.message.trim_end()
+                )),
+            ),
+        },
     };
     Ok(InitReport {
         root,
         config,
         gitignore,
         docs_dir_arg_unused,
+        config_warning,
         ignore_warnings,
         public_branch,
     })
@@ -232,10 +242,24 @@ fn create_new_file(
     };
     if let Err(e) = write(&mut f).and_then(|()| f.sync_all()) {
         drop(f);
-        let _ = std::fs::remove_file(path);
-        return Err(e);
+        return Err(write_failed(path, e, std::fs::remove_file(path)));
     }
     Ok(true)
+}
+
+/// 書き込みに失敗したときのエラー。作りかけのファイルも消せなかったら、そのことを足す
+/// （黙っていると、やり直しても「すでにあります」になり、壊れたファイルが残る）。
+fn write_failed(path: &Path, e: std::io::Error, removed: std::io::Result<()>) -> std::io::Error {
+    match removed {
+        Ok(()) => e,
+        Err(r) => std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}。作りかけの {} が残っています。消してからやり直してください（消せなかった理由: {r}）",
+                path.display()
+            ),
+        ),
+    }
 }
 
 /// `.gitignore` に足す文字列。すでに行があれば None。existing が None（ファイルが無い）なら、その1行だけの内容。
@@ -335,6 +359,8 @@ fn check_ignore(root: &Path) -> Vec<String> {
 /// 監査ワークフローの例（`init-examples/audit.yml`）。push の対象を公開ブランチにして返す。
 pub fn audit_workflow(public_branch: &str) -> String {
     const TEMPLATE: &str = include_str!("init-examples/audit.yml");
+    // テンプレートの push の対象（1か所だけ）を、init が判定した公開ブランチの名前に置き換えて表示する。
+    // テンプレートのコメントは利用者向けなので、この置き換えの前提はここにだけ書く。
     const PLACEHOLDER: &str = "branches: [main]";
     debug_assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
     TEMPLATE.replacen(
@@ -400,6 +426,11 @@ fn branch_label(d: &Detected) -> String {
     format!("{}（{from}）", d.public_branch)
 }
 
+/// 「注意:」の行。複数行の文（TOML のエラーなど）は、続きの行を字下げする。
+fn note(w: &str) -> String {
+    format!("  注意: {}", w.trim_end().replace('\n', "\n    "))
+}
+
 /// 「設定ファイル」の節の行。
 fn files_lines(r: &InitReport) -> Vec<String> {
     let mut lines = vec!["設定ファイル:".to_string()];
@@ -419,6 +450,9 @@ fn files_lines(r: &InitReport) -> Vec<String> {
                 lines.push(
                     "  --docs-dir は使いませんでした（設定ファイルがすでにあるため）".to_string(),
                 );
+            }
+            if let Some(w) = &r.config_warning {
+                lines.push(note(w));
             }
         }
     }
@@ -443,7 +477,7 @@ fn files_lines(r: &InitReport) -> Vec<String> {
         )),
     }
     for w in &r.ignore_warnings {
-        lines.push(format!("  注意: {w}"));
+        lines.push(note(w));
     }
     if !to_commit.is_empty() {
         let tail = if to_commit.contains(&CONFIG_FILE) {
@@ -462,6 +496,7 @@ fn files_lines(r: &InitReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::git::testutil::{TestRepo, git};
 
     fn ov(p: &Path) -> Overrides {
@@ -690,6 +725,81 @@ mod tests {
     }
 
     #[test]
+    fn write_failed_reports_leftover_file() {
+        let p = Path::new("x/config.toml");
+        let e = || std::io::Error::other("ディスクがいっぱい");
+        assert_eq!(
+            write_failed(p, e(), Ok(())).to_string(),
+            "ディスクがいっぱい"
+        );
+        let msg = write_failed(p, e(), Err(std::io::Error::other("使用中"))).to_string();
+        assert!(msg.starts_with("ディスクがいっぱい。"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "作りかけの {} が残っています。消してからやり直してください",
+                p.display()
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("使用中"), "{msg}");
+    }
+
+    #[test]
+    fn existing_config_branch_ignores_local_config() {
+        let repo = TestRepo::new();
+        run(&ov(&repo.clone)).unwrap();
+        // 人ごとの public_branch は、チームで共有する監査の例に入れない
+        std::fs::write(
+            repo.clone.join(LOCAL_CONFIG_FILE),
+            "[docs]\npublic_branch = \"mine\"\n",
+        )
+        .unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(r.config, ConfigOutcome::AlreadyExists);
+        assert_eq!(r.public_branch, "main");
+        assert_eq!(r.config_warning, None);
+        // config.toml の値は使う
+        std::fs::write(
+            repo.clone.join(CONFIG_FILE),
+            "[docs]\npublic_branch = \" trunk \"\n",
+        )
+        .unwrap();
+        assert_eq!(run(&ov(&repo.clone)).unwrap().public_branch, "trunk");
+    }
+
+    #[test]
+    fn warns_about_broken_existing_config() {
+        let repo = TestRepo::new();
+        let p = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\npublic_branh = \"trunk\"\n").unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(r.public_branch, "main");
+        let w = r.config_warning.as_deref().unwrap();
+        assert!(w.contains("config.toml を読めません"), "{w}");
+        assert!(w.contains("public_branh"), "{w}");
+        let out = render(&r);
+        let lines: Vec<&str> = out.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| l.starts_with("  注意: ") && l.contains("config.toml を読めません"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(lines[i - 1].contains("作りませんでした"), "{out}");
+        // 続きの行は字下げされ、最後にどうすればよいかを書く
+        let rest: Vec<&str> = lines[i + 1..]
+            .iter()
+            .copied()
+            .take_while(|l| l.starts_with("    "))
+            .collect();
+        assert!(!rest.is_empty(), "{out}");
+        assert_eq!(
+            rest.last(),
+            Some(&"    直さないと、status や search などがこのエラーで止まります"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn audit_workflow_uses_public_branch() {
         let yaml =
             |b: &str| -> serde_json::Value { serde_saphyr::from_str(&audit_workflow(b)).unwrap() };
@@ -793,6 +903,7 @@ mod tests {
             config,
             gitignore,
             docs_dir_arg_unused: false,
+            config_warning: None,
             ignore_warnings: Vec::new(),
             public_branch: "main".into(),
         }

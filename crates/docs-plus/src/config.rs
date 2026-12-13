@@ -130,6 +130,23 @@ pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
     .and_then(|s| s.strip_prefix(&format!("{REMOTE}/")).map(str::to_string))
 }
 
+/// 公開ブランチを決める: 設定ファイルの値（前後の空白を除き、空なら無いものとする）→ origin/HEAD → main。
+/// `Config::load` と init が使う。
+pub(crate) fn resolve_public_branch(git: &Git, configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| origin_head_branch(git))
+        .unwrap_or_else(|| DEFAULT_PUBLIC_BRANCH.to_string())
+}
+
+/// `config.toml`（チームで共通の設定だけ。`config.local.toml` は見ない）に書いた `public_branch`。
+/// ファイルが無い・値が無ければ None。読めなければエラー。
+pub(crate) fn shared_public_branch(git: &Git) -> Result<Option<String>> {
+    Ok(read_file_config(&git.root().join(CONFIG_FILE))?.and_then(|f| f.docs.public_branch))
+}
+
 /// ローカルの公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
 /// 設定ファイルに `dirs` が無いときの自動判定（`Config::load` と init が使う）。
 pub(crate) fn detect_docs_dir(git: &Git, public_branch: &str) -> Option<String> {
@@ -179,13 +196,7 @@ impl Config {
         let local = read(LOCAL_CONFIG_FILE)?;
         let file = local.or(shared);
 
-        let public_branch = file
-            .docs
-            .public_branch
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty())
-            .or_else(|| origin_head_branch(&git))
-            .unwrap_or_else(|| DEFAULT_PUBLIC_BRANCH.to_string());
+        let public_branch = resolve_public_branch(&git, file.docs.public_branch.as_deref());
 
         let configured: Vec<String> = file
             .docs
