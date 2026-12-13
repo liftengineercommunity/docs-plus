@@ -165,4 +165,91 @@ mod tests {
         let conn = open(&path).unwrap();
         assert_eq!(fetch_state(&conn).unwrap().status, "failed");
     }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    }
+
+    fn has_star_table(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'star'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    /// シナリオ: 新しく作った状態 DB でスターの表が使える
+    #[test]
+    fn new_database_has_the_star_table() {
+        // 前提: 状態 DB がまだ無い
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        // もし: docs+ が初めて状態 DB を開く
+        let conn = open(&path).unwrap();
+        // ならば: user_version が 2 になり、star テーブルがある
+        assert_eq!(user_version(&conn), 2);
+        assert!(has_star_table(&conn));
+        conn.execute(
+            "INSERT INTO star (path, starred_at_ms) VALUES ('ops/oncall.md', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// シナリオ: 前のバージョンの DB が壊れずに上がる
+    #[test]
+    fn version_1_database_is_upgraded_keeping_the_fetch_record() {
+        // 前提: user_version = 1 の状態 DB があり、fetch の記録が入っている
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            assert_eq!(user_version(&conn), 1);
+            assert!(!has_star_table(&conn));
+            record_fetch(&conn, Err("offline")).unwrap();
+        }
+        let before = fetch_state(&Connection::open(&path).unwrap()).unwrap();
+        // もし: 新しい docs+ で開く
+        let conn = open(&path).unwrap();
+        // ならば: user_version が 2 になり、star テーブルが足され、fetch の記録はそのまま残る
+        assert_eq!(user_version(&conn), 2);
+        assert!(has_star_table(&conn));
+        assert_eq!(fetch_state(&conn).unwrap(), before);
+        assert_eq!(before.error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn star_table_follows_the_check_style() {
+        let conn = open_in_memory().unwrap();
+        let insert = |path: &str, at: i64| {
+            conn.execute(
+                "INSERT INTO star (path, starred_at_ms) VALUES (?1, ?2)",
+                params![path, at],
+            )
+        };
+        assert!(insert("", 1).is_err());
+        assert!(insert("a.md", -1).is_err());
+        insert("a.md", 1).unwrap();
+        assert!(insert("a.md", 2).is_err());
+        // STRICT: 時刻に文字列は入らない
+        assert!(
+            conn.execute(
+                "INSERT INTO star (path, starred_at_ms) VALUES ('b.md', 'now')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_2_can_run_twice() {
+        // 2 つのプロセスが同時に user_version = 1 を読んで、続けて流しても壊れない
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_2).unwrap();
+        assert_eq!(user_version(&conn), 2);
+    }
 }
