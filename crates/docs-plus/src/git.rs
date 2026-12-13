@@ -309,6 +309,34 @@ impl Git {
         self.run(&["fetch", "--prune", "--quiet", remote])?;
         Ok(())
     }
+
+    /// 共通の祖先から `tip` 側で変わったパス。改名は削除と追加の両方を返す。
+    pub(crate) fn changed_paths_since_merge_base(
+        &self,
+        base: &str,
+        tip: &str,
+        dir: &str,
+    ) -> Result<Vec<String>> {
+        let range = format!("{base}...{tip}");
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &range,
+        ];
+        if !dir.is_empty() {
+            args.extend(["--", dir]);
+        }
+        let out = self.run(&args)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
 }
 
 #[cfg(test)]
