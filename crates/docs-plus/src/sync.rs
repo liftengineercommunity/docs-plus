@@ -63,8 +63,9 @@ impl DocsPlus {
     /// origin を確認し、結果を鮮度情報として記録する。
     /// 通信に失敗しても、呼び出し側は引き続き手元を読み、AsOf から理由を取得できる。
     pub fn fetch(&self) -> Result<()> {
-        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
-        self.fetch_origin()?;
+        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        // 読み取りのための fetch なので、検索の記録の push はしない（D78・D81。push は書き込み系と sync で行う）
+        self.fetch_origin_with(&lock, crate::state::now_ms(), false)?;
         Ok(())
     }
 
