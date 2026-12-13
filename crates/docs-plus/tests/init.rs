@@ -3,25 +3,38 @@ mod common;
 
 #[test]
 fn init_prints_mcp_registration_examples() {
-    let sb = common::Sandbox::repo("main");
-    sb.write("documents/a.md", "# a\n");
-    sb.commit("init");
+    let sandbox = common::Sandbox::repo("main");
+    sandbox.write("documents/a.md", "# a\n");
+    sandbox.commit("init");
 
     for config_message in ["作りました:", "すでにあります"] {
-        let output = sb.docs_plus(&["init"]);
+        let output = sandbox.docs_plus(&["init"]);
         assert_eq!(output.code, Some(0), "{}", output.stderr);
 
-        let (files, examples) = output.stdout.split_once("MCP を登録する").unwrap();
-        assert!(files.contains(config_message));
-        assert!(examples.contains("claude mcp add docs-plus -- docs-plus mcp\n"));
-        assert!(examples.contains("docs-plus mcp --repo /path/to/repo"));
-        let (_, examples) = examples.split_once(".mcp.json の設定例\n\n").unwrap();
-        let (json, _) = examples.split_once("\n\n").unwrap();
-        let json: serde_json::Value = serde_json::from_str(json).unwrap();
-        let server = &json["mcpServers"]["docs-plus"];
+        let (setup_output, registration_output) = output
+            .stdout
+            .split_once("claude mcp add docs-plus -- docs-plus mcp\n")
+            .expect("Claude Code の登録コマンドが出力されていません");
+        assert!(
+            setup_output.contains(config_message),
+            "{config_message:?} が登録コマンドの前にありません\n{setup_output}"
+        );
+        assert!(
+            registration_output.contains("docs-plus mcp --repo /path/to/repo"),
+            "対象リポジトリを固定するコマンド例がありません"
+        );
+        let (_, json_output) = registration_output
+            .split_once(".mcp.json の設定例")
+            .expect(".mcp.json の設定例が出力されていません");
+        let config = serde_json::Deserializer::from_str(json_output)
+            .into_iter::<serde_json::Value>()
+            .next()
+            .expect("設定例に JSON がありません")
+            .expect("設定例の JSON が不正です");
+        let server = &config["mcpServers"]["docs-plus"];
         assert_eq!(server["command"], "docs-plus");
         assert_eq!(server["args"], serde_json::json!(["mcp"]));
-        assert!(!sb.work.join(".mcp.json").exists());
+        assert!(!sandbox.work.join(".mcp.json").exists());
     }
 }
 
@@ -34,33 +47,66 @@ fn init_prints_audit_workflow_example() {
     for config_message in ["作りました:", "すでにあります"] {
         let output = sandbox.docs_plus(&["init"]);
         assert_eq!(output.code, Some(0), "{}", output.stderr);
-        assert!(output.stdout.contains(config_message));
-
-        let (_, workflow_yaml) = output
-            .stdout
-            .split_once(".github/workflows/docs-plus-audit.yml に置いてください。\n\n")
-            .unwrap();
-        let workflow: serde_json::Value = serde_saphyr::from_str(workflow_yaml).unwrap();
-        assert!(workflow["on"].get("pull_request").is_some());
-        assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
-        let audit = &workflow["jobs"]["audit"];
-        let runner = audit["runs-on"].as_str().unwrap();
-        assert!(runner.contains("github.event.repository.private"));
         assert!(
-            runner.contains("github.event.pull_request.head.repo.full_name == github.repository")
+            output.stdout.contains(config_message),
+            "{config_message:?} が出力されていません\n{}",
+            output.stdout
         );
-        assert!(runner.contains("vars.DOCS_PLUS_SELF_HOSTED == 'true'"));
-        assert!(runner.contains(r#"["self-hosted", "linux", "x64", "docs-plus-audit"]"#));
-        assert!(runner.contains("'ubuntu-latest'"));
-        let steps = audit["steps"].as_array().unwrap();
-        assert_eq!(steps[0]["with"]["fetch-depth"], 0);
-        let install = steps[1]["run"].as_str().unwrap();
+
+        let (_, placement_hint) = output
+            .stdout
+            .split_once(".github/workflows/docs-plus-audit.yml")
+            .expect("監査ワークフローの配置先が出力されていません");
+        let (_, workflow_yaml) = placement_hint
+            .split_once("\n\n")
+            .expect("配置先の案内の後に監査ワークフローがありません");
+        let workflow: serde_json::Value =
+            serde_saphyr::from_str(workflow_yaml).expect("監査ワークフローの YAML が不正です");
+        assert!(
+            workflow["on"].get("pull_request").is_some(),
+            "pull_request トリガーがありません"
+        );
+        assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
+        assert_eq!(workflow["permissions"]["contents"], "read");
+
+        let audit = &workflow["jobs"]["audit"];
+        let runner = audit["runs-on"]
+            .as_str()
+            .expect("監査ジョブにランナーの選択条件がありません");
+        let expected_runner = r#"${{ github.event.repository.private &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            vars.DOCS_PLUS_SELF_HOSTED == 'true' &&
+            fromJSON('["self-hosted", "linux", "x64", "docs-plus-audit"]') ||
+            'ubuntu-latest' }}"#;
+        assert_eq!(
+            runner.split_whitespace().collect::<Vec<_>>(),
+            expected_runner.split_whitespace().collect::<Vec<_>>(),
+            "監査ジョブのランナー選択条件が異なります"
+        );
+
+        let steps = audit["steps"]
+            .as_array()
+            .expect("監査ジョブの実行手順がありません");
+        let [checkout, install_step, audit_step] = steps.as_slice() else {
+            panic!("チェックアウト、インストール、監査の3手順が必要です");
+        };
+        assert!(
+            checkout["uses"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("actions/checkout@")),
+            "最初の手順に actions/checkout が必要です"
+        );
+        assert_eq!(checkout["with"]["fetch-depth"], 0);
+        assert_eq!(checkout["with"]["persist-credentials"], false);
+        let install = install_step["run"]
+            .as_str()
+            .expect("docs-plus をインストールするスクリプトがありません");
         assert!(install.contains("case \"$DOCS_PLUS_INSTALL\" in"));
         assert!(install.contains("cargo +stable install --git"));
         assert!(install.contains("--root \"$install_root\""));
         assert!(install.contains("/releases/$release/$DOCS_PLUS_ASSET"));
         assert!(install.contains(">> \"$GITHUB_PATH\""));
-        assert_eq!(steps[2]["run"], "docs-plus audit");
+        assert_eq!(audit_step["run"], "docs-plus audit");
         assert!(
             !sandbox
                 .work
