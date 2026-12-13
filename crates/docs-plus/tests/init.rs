@@ -2,7 +2,7 @@
 mod common;
 
 #[test]
-fn init_は_mcp_の設定例を表示する() {
+fn init_prints_mcp_registration_examples() {
     let sb = common::Sandbox::repo("main");
     sb.write("documents/a.md", "# a\n");
     sb.commit("init");
