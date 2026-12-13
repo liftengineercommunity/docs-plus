@@ -39,9 +39,19 @@ impl DesktopCore {
     }
 }
 
+fn startup_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
+    let fetch_error = core.fetch().err();
+    let (status, mut as_of) = core.status()?;
+    if let Some(error) = fetch_error {
+        as_of.fetch_status = "failed";
+        as_of.fetch_error = Some(error.message);
+    }
+    Ok((status, as_of))
+}
+
 #[tauri::command]
 async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
-    core.query(DocsPlus::status).await
+    core.query(startup_status).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

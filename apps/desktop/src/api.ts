@@ -22,6 +22,11 @@ export interface Status {
   };
 }
 
-export function loadStatus() {
-  return invoke<[Status, AsOf]>("status");
+let startupStatus: Promise<{ status: Status; asOf: AsOf }> | undefined;
+
+export function loadStartupStatus() {
+  // React StrictMode で起動時の effect が再実行されても fetch は一度だけ行う。
+  startupStatus ??= invoke<[Status, AsOf]>("status")
+    .then(([status, asOf]) => ({ status, asOf }));
+  return startupStatus;
 }

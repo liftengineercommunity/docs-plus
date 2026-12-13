@@ -43,6 +43,14 @@ pub struct SyncResult {
 }
 
 impl DocsPlus {
+    /// origin を確認し、結果を鮮度情報として記録する。
+    /// 通信に失敗しても、呼び出し側は引き続き手元を読み、AsOf から理由を取得できる。
+    pub fn fetch(&self) -> Result<()> {
+        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        self.fetch_origin()?;
+        Ok(())
+    }
+
     fn count(&self, range: &str, paths: &[&str]) -> Result<usize> {
         let mut args = vec!["rev-list", "--count", range];
         if !paths.is_empty() {
@@ -238,6 +246,33 @@ mod tests {
         git(&other, &["add", "-A"]);
         git(&other, &["commit", "-q", "-m", "elsewhere"]);
         git(&other, &["push", "-q", "origin", "main"]);
+    }
+
+    #[test]
+    fn fetch_records_success_and_failure_without_changing_local_documents() {
+        let repo = TestRepo::new();
+        repo.commit_files(&[("documents/a.md", "---\ntitle: A\n---\n")], "a");
+        push_from_elsewhere(&repo, &[("documents/b.md", "---\ntitle: B\n---\n")]);
+        push_from_elsewhere(&repo, &[("src.rs", "x")]);
+        let app = open(&repo);
+
+        app.fetch().unwrap();
+        let (status, as_of) = app.status().unwrap();
+        assert_eq!(status.docs.total, 1);
+        assert_eq!(status.origin_ahead.unwrap().commits, 2);
+        assert_eq!(as_of.fetch_status, "ok");
+        assert!(as_of.fetched_at.is_some());
+
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "../missing.git"],
+        );
+        app.fetch().unwrap();
+        let (status, offline) = app.status().unwrap();
+        assert_eq!(status.docs.total, 1);
+        assert_eq!(offline.commit, as_of.commit);
+        assert_eq!(offline.fetch_status, "failed");
+        assert!(offline.fetch_error.unwrap().contains("missing.git"));
     }
 
     #[test]
