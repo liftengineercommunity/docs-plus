@@ -239,6 +239,8 @@ AI 向け（MCP の `search`）:
 - **共有先と閲覧範囲**　docs+ を使う知識リポジトリの `main` に `.docs-plus/analytics/<利用者名>.json` として保存します。そのリポジトリを閲覧できる人は、GitHub 上ですべての利用者のログを読めます。公開リポジトリではチーム外の人も閲覧できます。
 - **ログの更新方法**　この設計では、ログを `main` に直接 push します。PR が必須のリポジトリでは、ブランチ保護と両立する `.docs-plus/analytics/` の更新方法を導入前に確認します。
 
+記録に使う名前は、`.docs-plus/config.local.toml` の `[user]` に `name` として自分の GitHub アカウント名を設定してください。未設定の場合は Git の `user.name` が使われます。
+
 自分の今後の記録を止めるには、`.docs-plus/config.local.toml` に次の設定を書きます。すでに `[user]` がある場合は、その節に `analytics = false` を設定します。
 
 ```toml
