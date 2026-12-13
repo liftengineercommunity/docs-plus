@@ -98,6 +98,7 @@ pub struct DocsPlus {
     conn: Mutex<Connection>,
     conflicts: ConflictStore,
     index: Mutex<Arc<Index>>,
+    analytics: crate::analytics::Analytics,
 }
 
 impl DocsPlus {
@@ -114,12 +115,18 @@ impl DocsPlus {
             cfg,
             conn: Mutex::new(conn),
             index: Mutex::new(Arc::new(Index::default())),
+            analytics: crate::analytics::Analytics::default(),
         })
     }
 
     /// 食い違いの記録（`.git/docs-plus/conflicts/`）。
     pub fn conflicts(&self) -> &ConflictStore {
         &self.conflicts
+    }
+
+    /// 検索の行動の記録まわりの状態（保留分など）。
+    pub(crate) fn analytics(&self) -> &crate::analytics::Analytics {
+        &self.analytics
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
