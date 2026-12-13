@@ -26,7 +26,8 @@ CREATE TABLE fetch_state (
 -- The inbox (change_set, change_file, inbox_entry, owned_revision and their
 -- views) was dropped: fetch results are reported on the spot by `status`, and
 -- each branch's stage is derived from Git on every call (OPEN_DECISIONS #21).
--- The star table will be added as migration 2 (OPEN_DECISIONS #18).
+-- The star table is added by db_migration_2.sql (OPEN_DECISIONS #18).
+-- Do not add tables here: later tables go to their own migration files.
 
 PRAGMA user_version = 1;
 
