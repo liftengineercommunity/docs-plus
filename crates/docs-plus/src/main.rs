@@ -58,7 +58,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 導入する: .docs-plus/config.toml を作り、.gitignore に .docs-plus/config.local.toml を足す（すでにあれば触らない）
+    /// 導入する: 設定ファイルを用意し、MCP と監査の設定例を表示する
     Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
@@ -189,6 +189,18 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Init = cli.command {
         let report = docs_plus::init::run(&overrides)?;
         print!("{}", docs_plus::init::render(&report));
+        println!("\nMCP を登録する（Claude Code）\n\nclaude mcp add docs-plus -- docs-plus mcp");
+        println!(
+            "\n.mcp.json の設定例\n\n{}",
+            include_str!("init-examples/mcp.json").trim_end()
+        );
+        println!("\n対象のリポジトリを固定するには --repo を指定します。");
+        println!("  コマンド: docs-plus mcp --repo /path/to/repo");
+        println!("  JSON の args: [\"mcp\", \"--repo\", \"/path/to/repo\"]");
+        println!(
+            "\nPR で監査を実行するには、以下を .github/workflows/docs-plus-audit.yml に置いてください。\n\n{}",
+            include_str!("init-examples/audit.yml").trim_end()
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Mcp = cli.command {
