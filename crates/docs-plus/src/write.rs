@@ -432,11 +432,10 @@ impl WriteLock {
                 Ok(_) => return Ok(Some(Self { path })),
                 // Windows では、別のプロセスが Drop で消している最中の create_new が
                 // PermissionDenied になる。AlreadyExists と同じく、待って再試行する。
+                // ほかの OS の PermissionDenied は本当の権限エラー（読み取り専用など）なので、すぐ返す。
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                    ) =>
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
                 {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
@@ -449,6 +448,11 @@ impl WriteLock {
                     }
                     let elapsed = start.elapsed();
                     if elapsed >= wait {
+                        // Windows で待っても PermissionDenied のままで、ロックのファイルも無いなら、
+                        // 別の docs+ が持っているのではなく権限の問題なので、そのまま返す。
+                        if e.kind() == std::io::ErrorKind::PermissionDenied && !path.exists() {
+                            return Err(e.into());
+                        }
                         return Ok(None);
                     }
                     std::thread::sleep((wait - elapsed).min(Duration::from_millis(100)));
@@ -1679,6 +1683,24 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// 読み取り専用のディレクトリでは、ロック待ちにせず権限エラーをすぐ返す（Windows 以外）。
+    #[cfg(unix)]
+    #[test]
+    fn try_acquire_returns_permission_error_without_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // root では読み取り専用でも書けるので、確かめられない
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            return;
+        }
+        let start = Instant::now();
+        let r = WriteLock::try_acquire(dir.path(), Duration::from_secs(5));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
