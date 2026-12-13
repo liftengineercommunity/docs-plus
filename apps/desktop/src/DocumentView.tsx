@@ -101,11 +101,25 @@ function DocumentBody({ doc, openDocument }: { doc: DocDetail; openDocument: Ope
 
 function markdownDocPath(current: string, href: string): string | undefined {
   if (/^(?:[a-z][\w+.-]*:|\/|#)/i.test(href)) return;
-  const base = current.split("/").map(encodeURIComponent).join("/");
+
+  const [encodedPath] = href.split(/[?#]/, 1);
+  let relativePath: string;
   try {
-    const path = decodeURIComponent(new URL(href, "https://docs.invalid/" + base).pathname.slice(1));
-    if (/\.md$/i.test(path)) return path;
+    relativePath = decodeURIComponent(encodedPath);
   } catch {
     return;
   }
+  if (relativePath.startsWith("/") || relativePath.includes("\\") || !/\.md$/i.test(relativePath)) return;
+
+  const segments = current.split("/").slice(0, -1);
+  for (const segment of relativePath.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) return;
+      segments.pop();
+    } else {
+      segments.push(segment);
+    }
+  }
+  return segments.join("/");
 }
