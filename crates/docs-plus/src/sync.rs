@@ -374,7 +374,14 @@ mod tests {
         let repo = TestRepo::new();
         repo.commit_files(
             &[
-                ("documents/a.md", "---\ntitle: A\n---\n"),
+                (
+                    "documents/a.md",
+                    "---\ntitle: A\nrelated: [removed-related.md]\n---\n",
+                ),
+                (
+                    "documents/removed-related.md",
+                    "---\ntitle: Removed relation\n---\n",
+                ),
                 ("documents/参照.md", "---\ntitle: B\nrelated: [a.md]\n---\n"),
                 ("documents/c.md", "---\ntitle: C\n---\n"),
                 ("documents/d.md", "---\ntitle: D\n---\n"),
@@ -405,11 +412,13 @@ mod tests {
 
         assert_eq!(app.changed_doc_paths().unwrap(), ["a.md", "追加.md"]);
         let reviewed = app.documents_to_review().unwrap();
-        assert_eq!(reviewed.len(), 2);
+        assert_eq!(reviewed.len(), 3);
         assert_eq!(reviewed[0].path, "c.md");
         assert_eq!(reviewed[0].changed_paths, ["a.md"]);
-        assert_eq!(reviewed[1].path, "参照.md");
-        assert_eq!(reviewed[1].changed_paths, ["a.md", "追加.md"]);
+        assert_eq!(reviewed[1].path, "removed-related.md");
+        assert_eq!(reviewed[1].changed_paths, ["a.md"]);
+        assert_eq!(reviewed[2].path, "参照.md");
+        assert_eq!(reviewed[2].changed_paths, ["a.md", "追加.md"]);
     }
 
     #[test]
