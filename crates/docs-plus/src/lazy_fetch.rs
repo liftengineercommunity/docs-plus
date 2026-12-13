@@ -62,3 +62,143 @@ impl DocsPlus {
         Ok(LazyFetch::Fetched)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use rusqlite::params;
+
+    use super::*;
+    use crate::config::{Config, Overrides};
+    use crate::git::testutil::TestRepo;
+
+    const MINUTE: i64 = 60_000;
+
+    fn open(repo: &TestRepo) -> DocsPlus {
+        let cfg = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        DocsPlus::with_db(cfg, state::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// 最後の fetch が `ago_ms` 前に成功したことにする。返り値はその時刻。
+    fn fetched_ago(dp: &DocsPlus, ago_ms: i64) -> i64 {
+        let at = now_ms() - ago_ms;
+        dp.with_conn(|c| {
+            state::record_fetch(c, Ok(&"a".repeat(40)))?;
+            c.execute(
+                "UPDATE fetch_state SET finished_at_ms = ?1, last_success_at_ms = ?1",
+                params![at],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        at
+    }
+
+    fn finished_at(dp: &DocsPlus) -> Option<i64> {
+        dp.with_conn(state::fetch_state).unwrap().finished_at_ms
+    }
+
+    fn state_at(finished_at_ms: Option<i64>) -> FetchState {
+        FetchState {
+            status: if finished_at_ms.is_some() {
+                "ok"
+            } else {
+                "not_yet"
+            },
+            finished_at_ms,
+            error: None,
+            last_success_at_ms: finished_at_ms,
+        }
+    }
+
+    #[test]
+    fn due_after_the_interval_or_when_never_fetched() {
+        let now = 100 * MINUTE;
+        assert!(is_due(&state_at(None), now));
+        assert!(is_due(&state_at(Some(now - 5 * MINUTE)), now));
+        assert!(!is_due(&state_at(Some(now - 5 * MINUTE + 1)), now));
+        assert!(!is_due(&state_at(Some(now)), now));
+        // 時計が戻ったとき
+        assert!(is_due(&state_at(Some(now + MINUTE)), now));
+    }
+
+    /// シナリオ: 5 分以上たっていれば fetch する
+    #[test]
+    fn fetches_when_the_last_fetch_is_six_minutes_old() {
+        // 前提: 最後の fetch が 6 分前に終わっている
+        let repo = TestRepo::new();
+        let dp = open(&repo);
+        let before = fetched_ago(&dp, 6 * MINUTE);
+        // もし: 読むための共通処理を呼ぶ
+        let r = dp.lazy_fetch().unwrap();
+        // ならば: fetch が 1 回走り、fetch_state の時刻が新しくなる
+        assert_eq!(r, LazyFetch::Fetched);
+        let s = dp.with_conn(state::fetch_state).unwrap();
+        assert_eq!(s.status, "ok");
+        assert!(s.finished_at_ms.unwrap() > before);
+        // 続けて呼んでも、もう fetch しない
+        assert_eq!(dp.lazy_fetch().unwrap(), LazyFetch::Fresh);
+    }
+
+    /// シナリオ: 5 分たっていなければ fetch しない
+    #[test]
+    fn skips_when_the_last_fetch_is_one_minute_old() {
+        // 前提: 最後の fetch が 1 分前に終わっている
+        let repo = TestRepo::new();
+        let dp = open(&repo);
+        let before = fetched_ago(&dp, MINUTE);
+        // もし: 共通処理を呼ぶ
+        let r = dp.lazy_fetch().unwrap();
+        // ならば: fetch は走らず、fetch_state の時刻は変わらない
+        assert_eq!(r, LazyFetch::Fresh);
+        assert_eq!(finished_at(&dp), Some(before));
+    }
+
+    /// シナリオ: ロックが取れなければスキップして前回の結果を使う
+    #[test]
+    fn skips_without_waiting_when_another_process_holds_the_lock() {
+        // 前提: 最後の fetch から 6 分たっていて、別のプロセスがロックを持っている
+        let repo = TestRepo::new();
+        let dp = open(&repo);
+        let before = fetched_ago(&dp, 6 * MINUTE);
+        let held = WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
+        // もし: 共通処理を呼ぶ
+        let start = Instant::now();
+        let r = dp.lazy_fetch().unwrap();
+        // ならば: 待たずに戻り、前回の fetch の結果がそのまま使われる
+        assert_eq!(r, LazyFetch::Locked);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(finished_at(&dp), Some(before));
+        // ロックが外れれば fetch する
+        drop(held);
+        assert_eq!(dp.lazy_fetch().unwrap(), LazyFetch::Fetched);
+    }
+
+    #[test]
+    fn fetches_when_never_fetched() {
+        let repo = TestRepo::new();
+        let dp = open(&repo);
+        assert_eq!(dp.lazy_fetch().unwrap(), LazyFetch::Fetched);
+        assert_eq!(dp.with_conn(state::fetch_state).unwrap().status, "ok");
+    }
+
+    #[test]
+    fn does_not_retry_a_failed_fetch_within_the_interval() {
+        let repo = TestRepo::new();
+        let dp = open(&repo);
+        crate::git::testutil::git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        assert_eq!(dp.lazy_fetch().unwrap(), LazyFetch::Fetched);
+        let s = dp.with_conn(state::fetch_state).unwrap();
+        assert_eq!(s.status, "failed");
+        assert_eq!(dp.lazy_fetch().unwrap(), LazyFetch::Fresh);
+        assert_eq!(finished_at(&dp), s.finished_at_ms);
+    }
+}
