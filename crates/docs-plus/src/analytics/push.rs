@@ -1154,6 +1154,21 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn 画面の起動時の_fetch_も_main_に_push_しない() {
+        // D81: DocsPlus::fetch（画面の起動時に呼ぶ）も読み取りのための fetch なので、記録を送らない
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        let before = git(&repo.origin, &["rev-parse", "main"]);
+        dp.fetch().unwrap();
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
+        assert_eq!(
+            load_push_state(&dp.cfg.state_dir().unwrap()),
+            PushState::default()
+        );
+    }
+
+    #[test]
     fn push_できなくても記録は消えず_検索と_get_は動く() {
         let repo = repo();
         let dp = open(&repo);
