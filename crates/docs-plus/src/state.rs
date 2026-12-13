@@ -128,6 +128,52 @@ pub fn record_fetch(conn: &Connection, result: std::result::Result<&str, &str>) 
     Ok(())
 }
 
+/// スター（自分用の目印。OPEN_DECISIONS #18・SPEC 5.10）。`path` は文書フォルダからの相対パス。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Star {
+    pub path: String,
+    pub starred_at_ms: i64,
+}
+
+/// スターを付ける。すでに付いていれば何もしない（付けた時刻は変えない）。
+/// 返り値は（そのスター, 今回付けたか）。
+pub fn add_star(conn: &Connection, path: &str, now_ms: i64) -> Result<(Star, bool)> {
+    let added = conn.execute(
+        "INSERT INTO star (path, starred_at_ms) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
+        params![path, now_ms],
+    )? == 1;
+    let starred_at_ms = conn.query_row(
+        "SELECT starred_at_ms FROM star WHERE path = ?1",
+        [path],
+        |r| r.get(0),
+    )?;
+    Ok((
+        Star {
+            path: path.to_string(),
+            starred_at_ms,
+        },
+        added,
+    ))
+}
+
+/// スターを外す。返り値は、付いていたか。
+pub fn remove_star(conn: &Connection, path: &str) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM star WHERE path = ?1", [path])? == 1)
+}
+
+/// スターの一覧（付けた時刻が新しい順）。
+pub fn list_stars(conn: &Connection) -> Result<Vec<Star>> {
+    let mut stmt =
+        conn.prepare("SELECT path, starred_at_ms FROM star ORDER BY starred_at_ms DESC, path")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Star {
+            path: r.get(0)?,
+            starred_at_ms: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +297,31 @@ mod tests {
         let conn = open_in_memory().unwrap();
         conn.execute_batch(MIGRATION_2).unwrap();
         assert_eq!(user_version(&conn), 2);
+    }
+
+    #[test]
+    fn adds_removes_and_lists_stars() {
+        let conn = open_in_memory().unwrap();
+        assert!(list_stars(&conn).unwrap().is_empty());
+
+        let (s, added) = add_star(&conn, "ops/oncall.md", 10).unwrap();
+        assert!(added);
+        assert_eq!(s.starred_at_ms, 10);
+        // もう一度付けても、付けた時刻は変えない
+        let (s, added) = add_star(&conn, "ops/oncall.md", 20).unwrap();
+        assert!(!added);
+        assert_eq!(s.starred_at_ms, 10);
+
+        add_star(&conn, "a.md", 30).unwrap();
+        let paths: Vec<String> = list_stars(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.path)
+            .collect();
+        assert_eq!(paths, vec!["a.md", "ops/oncall.md"]);
+
+        assert!(remove_star(&conn, "a.md").unwrap());
+        assert!(!remove_star(&conn, "a.md").unwrap());
+        assert_eq!(list_stars(&conn).unwrap().len(), 1);
     }
 }

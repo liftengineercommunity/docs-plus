@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod paths;
 pub mod rules;
 pub mod search;
+pub mod star;
 pub mod state;
 pub mod sync;
 pub mod text;
