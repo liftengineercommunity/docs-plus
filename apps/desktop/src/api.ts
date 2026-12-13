@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type OpenDocument = (path: string) => void;
+
 export interface AsOf {
   commit: string | null;
   ref: string | null;
@@ -39,6 +41,23 @@ export interface SearchResult {
   has_more: boolean;
 }
 
+export interface DocRef {
+  path: string;
+  title: string | null;
+}
+
+export interface DocDetail extends DocSummary {
+  body: string;
+  related: DocRef[];
+  backlinks: DocRef[];
+}
+
+export interface GetResult {
+  docs: DocDetail[];
+  missing?: string[];
+  not_fetched?: string[];
+}
+
 let startupStatus: Promise<{ status: Status; asOf: AsOf }> | undefined;
 
 export function loadStartupStatus() {
@@ -51,4 +70,8 @@ export function loadStartupStatus() {
 export async function searchDocuments({ query }: { query: string }) {
   const [result, asOf] = await invoke<[SearchResult, AsOf]>("search", { query });
   return { result, asOf };
+}
+
+export function loadDocument(path: string) {
+  return invoke<GetResult>("get_document", { path });
 }

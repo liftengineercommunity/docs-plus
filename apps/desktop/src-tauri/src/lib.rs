@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use docs_plus::app::{AsOf, DocsPlus, Status};
 use docs_plus::config::Overrides;
+use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
 use docs_plus::search::{Filters, SearchParams, SearchResult};
 use tauri::{Manager, State};
@@ -61,6 +62,14 @@ fn search_docs(core: &DocsPlus, query: String) -> CoreResult<(SearchResult, AsOf
     })
 }
 
+fn read_document(core: &DocsPlus, path: String) -> CoreResult<GetResult> {
+    let (result, _) = core.get(&GetParams {
+        paths: vec![path],
+        ..GetParams::default()
+    })?;
+    Ok(result)
+}
+
 #[tauri::command]
 async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
     core.query(startup_status).await
@@ -74,6 +83,11 @@ async fn search(
     core.query(move |core| search_docs(core, query)).await
 }
 
+#[tauri::command]
+async fn get_document(core: State<'_, DesktopCore>, path: String) -> Result<GetResult, String> {
+    core.query(move |core| read_document(core, path)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -85,7 +99,7 @@ pub fn run() {
             app.manage(DesktopCore(core));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, search])
+        .invoke_handler(tauri::generate_handler![status, search, get_document])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

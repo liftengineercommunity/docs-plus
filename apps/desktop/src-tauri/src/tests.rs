@@ -56,7 +56,7 @@ fn opens_repo_and_reports_missing_docs_folder() {
 }
 
 #[test]
-fn searches_up_to_thirty_documents() {
+fn searches_up_to_thirty_and_reads_related_documents() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     git(root, &["init", "-qb", "main"]);
@@ -94,6 +94,19 @@ fn searches_up_to_thirty_documents() {
             .0
             .hits
             .is_empty()
+    );
+
+    let result = read_document(&core, "a.md".into()).unwrap();
+    let doc = &result.docs[0];
+    assert!(doc.body.contains("## 決済を開始する"));
+    assert_eq!(doc.related[0].title.as_deref(), Some("関連"));
+    assert!(doc.related[1].title.is_none());
+    assert_eq!(doc.backlinks.len(), 31);
+    let linked = read_document(&core, doc.backlinks[0].path.clone()).unwrap();
+    assert_eq!(linked.docs[0].summary.title, "参考");
+    assert_eq!(
+        read_document(&core, "missing.md".into()).unwrap().missing,
+        ["missing.md"]
     );
 }
 

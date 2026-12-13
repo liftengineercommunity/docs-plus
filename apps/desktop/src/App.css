@@ -104,6 +104,35 @@ nav button[aria-current] { border-color: var(--accent); color: var(--accent); fo
 .path { display: block; }
 .tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-block: 0.45rem; font-size: 0.8rem; }
 .tags li { padding-inline: 0.5rem; background: var(--accent-light); color: var(--accent); border-radius: 0.25rem; }
-.result-title { margin: 0; color: var(--accent); }
+.text-button, .markdown a {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  text-align: left;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  overflow-wrap: anywhere;
+}
+.back { margin-bottom: 1rem; }
 .excerpt { color: var(--muted); }
 mark { padding-inline: 0.08em; background: #ffea91; color: #302810; }
+
+article > .path { margin-bottom: 0.55rem; }
+.markdown {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 1rem;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.markdown :is(h1, h2, h3, h4, h5, h6) { color: inherit; margin-block: 1rem 0.45rem; }
+.markdown :first-child { margin-top: 0; }
+.markdown p { margin-block: 0.45rem; }
+.markdown :is(pre, table) { max-width: 100%; overflow-x: auto; }
+.markdown pre { padding: 0.7rem; border-radius: 0.3rem; background: #f0f3ef; }
+.markdown table { display: block; border-collapse: collapse; }
+.markdown :is(th, td) { padding: 0.35rem 0.6rem; border: 1px solid var(--line); }
+.markdown blockquote { margin-inline: 0; padding-left: 0.8rem; border-left: 2px solid var(--line); color: var(--muted); }
