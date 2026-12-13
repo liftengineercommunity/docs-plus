@@ -2,6 +2,7 @@
 //!
 //! - 索引は公開ブランチの HEAD が変わったら作り直す（SPEC 5.2。複数の `mcp` プロセスが動いても、
 //!   各呼び出しの冒頭で HEAD を比べるだけで済む）。
+//! - 読むツール（search・list・get・status）の前で lazy fetch する（SPEC 5.4。[`crate::lazy_fetch`]）。
 //! - すべての応答に `as_of`（どの時点の情報か）を付ける（SPEC 5.7・MCP_DESIGN 3章）。
 
 use std::path::PathBuf;
@@ -160,17 +161,32 @@ impl DocsPlus {
         })
     }
 
+    /// 読むツールの前に呼ぶ。必要なら lazy fetch する（SPEC 5.4・OPEN_DECISIONS #1）。
+    /// fetch の失敗は `as_of` で伝えるだけで、読む処理は止めない。状態 DB などで共通処理そのものが
+    /// 失敗したときも、ログに残して前回の結果で読む。
+    fn refresh_for_read(&self) {
+        if let Err(e) = self.lazy_fetch() {
+            tracing::warn!(
+                "lazy fetch に失敗したため、前回の fetch の結果で読みます: {}",
+                e.message
+            );
+        }
+    }
+
     pub fn search(&self, p: &SearchParams) -> Result<(SearchResult, AsOf)> {
+        self.refresh_for_read();
         let idx = self.index()?;
         Ok((search::search(&idx, p), self.as_of(&idx)?))
     }
 
     pub fn list(&self, p: &ListParams) -> Result<(ListResult, AsOf)> {
+        self.refresh_for_read();
         let idx = self.index()?;
         Ok((search::list(&idx, p), self.as_of(&idx)?))
     }
 
     pub fn get(&self, p: &GetParams) -> Result<(GetResult, AsOf)> {
+        self.refresh_for_read();
         let idx = self.index()?;
         Ok((docs::get(&self.cfg, &idx, p)?, self.as_of(&idx)?))
     }
@@ -197,6 +213,7 @@ impl DocsPlus {
     }
 
     pub fn status(&self) -> Result<(Status, AsOf)> {
+        self.refresh_for_read();
         let idx = self.index()?;
         let open_conflicts = self.conflicts.open_conflicts()?;
         let status = Status {
