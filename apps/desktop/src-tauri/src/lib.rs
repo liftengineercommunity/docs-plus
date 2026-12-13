@@ -1,14 +1,64 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use docs_plus::app::{AsOf, DocsPlus, Status};
+use docs_plus::config::Overrides;
+use docs_plus::error::Result as CoreResult;
+use tauri::{Manager, State};
+
+struct DesktopCore(Result<Arc<DocsPlus>, String>);
+
+fn repo_arg(args: &[OsString]) -> Result<Option<PathBuf>, String> {
+    match args {
+        [] => Ok(None),
+        [path] if path != "--repo" => Ok(Some(PathBuf::from(path))),
+        [flag, path] if flag == "--repo" => Ok(Some(PathBuf::from(path))),
+        _ => Err("対象を指定するには --repo にリポジトリのパスを渡してください。".into()),
+    }
+}
+
+fn open_core(repo: Option<PathBuf>) -> CoreResult<DocsPlus> {
+    let core = DocsPlus::open(&Overrides {
+        repo,
+        ..Overrides::default()
+    })?;
+    core.cfg.ensure_docs_dir()?;
+    Ok(core)
+}
+
+impl DesktopCore {
+    async fn query<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&DocsPlus) -> CoreResult<T> + Send + 'static,
+    ) -> Result<T, String> {
+        let core = self.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || run(&core).map_err(|error| error.message))
+            .await
+            .map_err(|error| format!("読み取り処理を完了できませんでした（{error}）"))?
+    }
+}
+
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
+    core.query(DocsPlus::status).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .setup(|app| {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            let core = repo_arg(&args)
+                .and_then(|repo| open_core(repo).map(Arc::new).map_err(|error| error.message));
+            app.manage(DesktopCore(core));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![status])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+#[cfg(test)]
+mod tests;
