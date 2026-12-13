@@ -1,0 +1,115 @@
+name: docs-plus audit
+
+on:
+  pull_request:
+  push:
+    # 既定ブランチが main 以外の場合は、その名前に変更する。
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # build はソースからインストール、binary は Releases から取得
+  DOCS_PLUS_INSTALL: build
+  DOCS_PLUS_REPOSITORY: liftengineercommunity/docs-plus
+  # タグ（例 v0.1.0）。空なら既定ブランチからビルド、または最新リリースを取得
+  DOCS_PLUS_VERSION: ""
+  # 仮のファイル名。公開された Linux x86_64 向け実行ファイルの名前に合わせる
+  DOCS_PLUS_ASSET: docs-plus-linux-x86_64
+
+jobs:
+  audit:
+    # PR では監査し、既定ブランチの push / 手動実行では共有キャッシュを作る。
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    # self-hosted は、信頼できるメンバーだけが実行できる非公開リポジトリで使う。
+    # self-hosted を使う場合は、専用の Linux x64 ランナーに docs-plus-audit を
+    # 付け、リポジトリ変数 DOCS_PLUS_SELF_HOSTED を true に設定する。
+    # ランナーには Bash、Git、rustup（build）または curl（binary）が必要。
+    runs-on: >-
+      ${{ github.event.repository.private &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          vars.DOCS_PLUS_SELF_HOSTED == 'true' &&
+          fromJSON('["self-hosted", "linux", "x64", "docs-plus-audit"]') ||
+          'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare docs-plus installation
+        id: prepare
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            # キャッシュのパスはジョブ間で同じにする。
+            install_root="$RUNNER_TEMP/docs-plus-audit"
+            mkdir -p "$install_root"
+          else
+            install_root="$(mktemp -d "$RUNNER_TEMP/docs-plus.XXXXXX")"
+          fi
+          printf 'root=%s\n' "$install_root" >> "$GITHUB_OUTPUT"
+
+          if [[ "$DOCS_PLUS_INSTALL" == build ]]; then
+            repository="https://github.com/${DOCS_PLUS_REPOSITORY}"
+            if [[ -n "$DOCS_PLUS_VERSION" ]]; then
+              tag="refs/tags/$DOCS_PLUS_VERSION"
+              refs="$(git ls-remote --exit-code "$repository" "$tag" "$tag^{}")"
+              revision="$(awk -v tag="$tag" '
+                $2 == tag { direct = $1 }
+                $2 == tag "^{}" { peeled = $1 }
+                END { print (peeled ? peeled : direct) }
+              ' <<< "$refs")"
+            else
+              ref="$(git ls-remote --exit-code "$repository" HEAD)"
+              revision="${ref%%$'\t'*}"
+            fi
+            if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Could not resolve the docs-plus source commit" >&2
+              exit 1
+            fi
+            printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache compiled docs-plus
+        id: cache
+        if: env.DOCS_PLUS_INSTALL == 'build' && runner.environment == 'github-hosted'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.prepare.outputs.root }}/bin/docs-plus
+          key: docs-plus-audit-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.DOCS_PLUS_REPOSITORY }}-${{ steps.prepare.outputs.revision }}
+      - name: Install docs-plus
+        if: env.DOCS_PLUS_INSTALL != 'build' || steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          INSTALL_ROOT: ${{ steps.prepare.outputs.root }}
+          DOCS_PLUS_REVISION: ${{ steps.prepare.outputs.revision }}
+        run: |
+          repository="https://github.com/${DOCS_PLUS_REPOSITORY}"
+          case "$DOCS_PLUS_INSTALL" in
+            build)
+              rustup update stable
+              cargo +stable install --git "$repository" --rev "$DOCS_PLUS_REVISION" --locked --root "$INSTALL_ROOT" docs-plus
+              ;;
+            binary)
+              release="latest/download"
+              if [[ -n "$DOCS_PLUS_VERSION" ]]; then
+                release="download/${DOCS_PLUS_VERSION}"
+              fi
+              mkdir -p "$INSTALL_ROOT/bin"
+              bin="$INSTALL_ROOT/bin/docs-plus"
+              curl --fail --silent --show-error --location \
+                "$repository/releases/$release/$DOCS_PLUS_ASSET" --output "$bin"
+              chmod +x "$bin"
+              ;;
+            *)
+              echo "DOCS_PLUS_INSTALL must be build or binary" >&2
+              exit 1
+              ;;
+          esac
+      - name: Audit documents
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          INSTALL_ROOT: ${{ steps.prepare.outputs.root }}
+        run: '"$INSTALL_ROOT/bin/docs-plus" audit'

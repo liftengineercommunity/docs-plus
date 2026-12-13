@@ -38,6 +38,119 @@ fn init_prints_mcp_registration_examples() {
     }
 }
 
+#[test]
+fn init_prints_audit_workflow_example() {
+    let sandbox = common::Sandbox::repo("main");
+    sandbox.write("documents/a.md", "# a\n");
+    sandbox.commit("init");
+
+    for config_message in ["作りました:", "すでにあります"] {
+        let output = sandbox.docs_plus(&["init"]);
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+        assert!(
+            output.stdout.contains(config_message),
+            "{config_message:?} が出力されていません\n{}",
+            output.stdout
+        );
+
+        let (_, placement_hint) = output
+            .stdout
+            .split_once(".github/workflows/docs-plus-audit.yml")
+            .expect("監査ワークフローの配置先が出力されていません");
+        let (_, workflow_yaml) = placement_hint
+            .split_once("\n\n")
+            .expect("配置先の案内の後に監査ワークフローがありません");
+        let workflow: serde_json::Value =
+            serde_saphyr::from_str(workflow_yaml).expect("監査ワークフローの YAML が不正です");
+        assert!(
+            workflow["on"].get("pull_request").is_some(),
+            "pull_request トリガーがありません"
+        );
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"])
+        );
+        assert!(workflow["on"].get("workflow_dispatch").is_some());
+        assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
+        assert_eq!(workflow["permissions"]["contents"], "read");
+
+        let audit = &workflow["jobs"]["audit"];
+        let runner = audit["runs-on"]
+            .as_str()
+            .expect("監査ジョブにランナーの選択条件がありません");
+        let expected_runner = r#"${{ github.event.repository.private &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            vars.DOCS_PLUS_SELF_HOSTED == 'true' &&
+            fromJSON('["self-hosted", "linux", "x64", "docs-plus-audit"]') ||
+            'ubuntu-latest' }}"#;
+        assert_eq!(
+            runner.split_whitespace().collect::<Vec<_>>(),
+            expected_runner.split_whitespace().collect::<Vec<_>>(),
+            "監査ジョブのランナー選択条件が異なります"
+        );
+
+        let steps = audit["steps"]
+            .as_array()
+            .expect("監査ジョブの実行手順がありません");
+        let [checkout, prepare, cache, install_step, audit_step] = steps.as_slice() else {
+            panic!("チェックアウト、準備、キャッシュ、インストール、監査の手順が必要です");
+        };
+        assert!(
+            checkout["uses"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("actions/checkout@")),
+            "最初の手順に actions/checkout が必要です"
+        );
+        assert_eq!(checkout["with"]["fetch-depth"], 0);
+        assert_eq!(checkout["with"]["persist-credentials"], false);
+        assert_eq!(prepare["id"], "prepare");
+        assert!(prepare["run"].as_str().unwrap().contains("git ls-remote"));
+
+        assert!(
+            cache["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/cache@")
+        );
+        assert_eq!(
+            cache["if"],
+            "env.DOCS_PLUS_INSTALL == 'build' && runner.environment == 'github-hosted'"
+        );
+        assert_eq!(
+            cache["with"]["path"],
+            "${{ steps.prepare.outputs.root }}/bin/docs-plus"
+        );
+        assert!(
+            cache["with"]["key"]
+                .as_str()
+                .unwrap()
+                .ends_with("${{ steps.prepare.outputs.revision }}")
+        );
+        assert!(cache["with"].get("restore-keys").is_none());
+        assert_eq!(
+            install_step["if"],
+            "env.DOCS_PLUS_INSTALL != 'build' || steps.cache.outputs.cache-hit != 'true'"
+        );
+
+        let install = install_step["run"]
+            .as_str()
+            .expect("docs-plus をインストールするスクリプトがありません");
+        assert!(install.contains("case \"$DOCS_PLUS_INSTALL\" in"));
+        assert!(install.contains("cargo +stable install --git"));
+        assert!(install.contains("--rev \"$DOCS_PLUS_REVISION\""));
+        assert!(install.contains("--root \"$INSTALL_ROOT\""));
+        assert!(install.contains("/releases/$release/$DOCS_PLUS_ASSET"));
+        assert_eq!(audit_step["if"], "github.event_name == 'pull_request'");
+        assert_eq!(audit_step["run"], "\"$INSTALL_ROOT/bin/docs-plus\" audit");
+        assert!(
+            !sandbox
+                .work
+                .join(".github/workflows/docs-plus-audit.yml")
+                .exists()
+        );
+    }
+}
+
 /// #16 init: 設定ファイルを作る
 mod 設定ファイルを作る {
     use crate::common::{Sandbox, count_lines};
