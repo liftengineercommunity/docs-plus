@@ -198,8 +198,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         println!("  コマンド: docs-plus mcp --repo /path/to/repo");
         println!("  JSON の args: [\"mcp\", \"--repo\", \"/path/to/repo\"]");
         println!(
-            "\nPR で監査を実行するには、以下を .github/workflows/docs-plus-audit.yml に置いてください。\n\n{}",
-            include_str!("init-examples/audit.yml").trim_end()
+            "\nPR で監査を実行するには、以下を .github/workflows/docs-plus-audit.yml に置いてください。\n\
+             push の対象は公開ブランチ（{branch}）にしています。GitHub の既定ブランチと違うときは、既定ブランチに合わせてください。\n\n{}",
+            docs_plus::init::audit_workflow(&report.public_branch).trim_end(),
+            branch = report.public_branch,
         );
         return Ok(ExitCode::SUCCESS);
     }

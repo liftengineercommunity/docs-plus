@@ -189,6 +189,9 @@ mod 設定ファイルを作る {
             r.stdout.contains("作りました: .docs-plus/config.toml"),
             "{msg}"
         );
+        // 監査ワークフローの例も、push の対象が公開ブランチ（trunk）になる
+        assert!(r.stdout.contains("    branches: [trunk]\n"), "{msg}");
+        assert!(r.stdout.contains("公開ブランチ（trunk）"), "{msg}");
     }
 
     #[test]

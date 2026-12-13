@@ -35,6 +35,8 @@ pub const LOCAL_CONFIG_FILE: &str = ".docs-plus/config.local.toml";
 pub const DEFAULT_DOCS_DIRS: [&str; 2] = ["documents", "Documents"];
 /// docs+ が使う remote。
 pub const REMOTE: &str = "origin";
+/// 設定にも origin/HEAD にも無いときの公開ブランチ。
+pub const DEFAULT_PUBLIC_BRANCH: &str = "main";
 
 /// コマンドラインからの上書き。
 #[derive(Debug, Clone, Default)]
@@ -116,6 +118,34 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     Ok(d)
 }
 
+/// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
+/// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
+pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
+    git.text(&[
+        "symbolic-ref",
+        "--short",
+        &format!("refs/remotes/{REMOTE}/HEAD"),
+    ])
+    .ok()
+    .and_then(|s| s.strip_prefix(&format!("{REMOTE}/")).map(str::to_string))
+}
+
+/// ローカルの公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
+/// 設定ファイルに `dirs` が無いときの自動判定（`Config::load` と init が使う）。
+pub(crate) fn detect_docs_dir(git: &Git, public_branch: &str) -> Option<String> {
+    let names: Vec<String> = match git.resolve_commit(&format!("refs/heads/{public_branch}")) {
+        Some(oid) => git.top_level_names(&oid).ok()?,
+        None => std::fs::read_dir(git.root())
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect(),
+    };
+    DEFAULT_DOCS_DIRS
+        .iter()
+        .find(|d| names.iter().any(|n| n == *d))
+        .map(|d| d.to_string())
+}
+
 fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -154,12 +184,8 @@ impl Config {
             .public_branch
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty())
-            .or_else(|| {
-                git.text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-                    .ok()
-                    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-            })
-            .unwrap_or_else(|| "main".to_string());
+            .or_else(|| origin_head_branch(&git))
+            .unwrap_or_else(|| DEFAULT_PUBLIC_BRANCH.to_string());
 
         let configured: Vec<String> = file
             .docs
@@ -189,7 +215,7 @@ impl Config {
         (cfg.docs_dir, cfg.docs_dir_source) = match (&o.docs_dir, configured.first()) {
             (Some(d), _) => (clean_dir(d)?, "option"),
             (None, Some(d)) => (d.clone(), "config"),
-            (None, None) => match cfg.detect_docs_dir() {
+            (None, None) => match detect_docs_dir(&cfg.git, &cfg.public_branch) {
                 Some(d) => (d, "auto"),
                 None => (DEFAULT_DOCS_DIRS[0].to_string(), "default"),
             },
@@ -198,21 +224,6 @@ impl Config {
             cfg.docs_dirs.push(cfg.docs_dir.clone());
         }
         Ok(cfg)
-    }
-
-    /// 公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
-    pub(crate) fn detect_docs_dir(&self) -> Option<String> {
-        let names: Vec<String> = match self.read_ref() {
-            Some((_, oid)) => self.git.top_level_names(&oid).ok()?,
-            None => std::fs::read_dir(self.git.root())
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect(),
-        };
-        DEFAULT_DOCS_DIRS
-            .iter()
-            .find(|d| names.iter().any(|n| n == *d))
-            .map(|d| d.to_string())
     }
 
     /// 読み書きの基準のコミット: ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`。OPEN_DECISIONS #20）。

@@ -2,22 +2,21 @@
 //! `.docs-plus/config.local.toml` を `.gitignore` に足す。
 //!
 //! - `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
-//!   自動判定は `Config` と同じ判定を使う（文書フォルダは `Config::detect_docs_dir`、公開ブランチは origin/HEAD → main）。
+//!   自動判定は `Config::load` と同じ関数を使う（`config::detect_docs_dir`・`config::origin_head_branch`）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
 //! - ネットワークに出ない（fetch・push をしない）。状態 DB（`.git/docs-plus/`）も作らない。
 
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, LOCAL_CONFIG_FILE, Overrides, REMOTE,
+    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, DEFAULT_PUBLIC_BRANCH, LOCAL_CONFIG_FILE,
+    Overrides,
 };
 use crate::error::{Error, Result};
 use crate::git::Git;
 
 /// `.gitignore` の場所（リポジトリのルートから）。
 pub const GITIGNORE_FILE: &str = ".gitignore";
-/// origin/HEAD が無いときの公開ブランチ（`Config::load` と同じ既定）。
-const DEFAULT_PUBLIC_BRANCH: &str = "main";
 
 /// 文書フォルダをどう決めたか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +35,8 @@ pub enum DocsDirFrom {
 pub enum BranchFrom {
     /// origin/HEAD が指すブランチ
     OriginHead,
-    /// origin/HEAD が無いので既定（main）
+    /// origin/HEAD が無いので既定（main）。
+    /// `config.toml` には `public_branch` を書かず（コメントアウト）、`Config::load` の自動判定に任せる
     Default,
 }
 
@@ -82,6 +82,9 @@ pub struct InitReport {
     pub docs_dir_arg_unused: bool,
     /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
     pub ignore_warnings: Vec<String>,
+    /// 公開ブランチ（監査ワークフローの例の push 対象に使う）。
+    /// 設定ファイルを読めればその値、読めなければ自動判定（origin/HEAD → main）
+    pub public_branch: String,
     // #19 で `pub prereqs: Prereqs` を足す
 }
 
@@ -120,41 +123,28 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
     let docs_dir_arg_unused =
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
+    let public_branch = match &config {
+        ConfigOutcome::Created(d) => d.public_branch.clone(),
+        // 設定ファイルが壊れていても init は止めない（自動判定の値を使う）
+        ConfigOutcome::AlreadyExists => Config::load(o)
+            .map(|c| c.public_branch)
+            .unwrap_or_else(|_| detect_public_branch(&git).0),
+    };
     Ok(InitReport {
         root,
         config,
         gitignore,
         docs_dir_arg_unused,
         ignore_warnings,
+        public_branch,
     })
 }
 
 /// origin/HEAD が指すブランチ。無ければ main。`Config::load` と同じ判定。
 fn detect_public_branch(git: &Git) -> (String, BranchFrom) {
-    let head = format!("refs/remotes/{REMOTE}/HEAD");
-    let prefix = format!("{REMOTE}/");
-    match git
-        .text(&["symbolic-ref", "--short", &head])
-        .ok()
-        .and_then(|s| s.strip_prefix(prefix.as_str()).map(str::to_string))
-    {
+    match config::origin_head_branch(git) {
         Some(b) => (b, BranchFrom::OriginHead),
         None => (DEFAULT_PUBLIC_BRANCH.to_string(), BranchFrom::Default),
-    }
-}
-
-/// Config::load を通さずに Config のメソッド（detect_docs_dir・read_ref など）を使うための仮の Config。
-/// git と public_branch 以外は使わないので、空の値で埋める。
-fn probe_config(git: &Git, public_branch: &str) -> Config {
-    Config {
-        git: git.clone(),
-        docs_dir: String::new(),
-        docs_dirs: Vec::new(),
-        docs_dir_source: "default",
-        public_branch: public_branch.to_string(),
-        user: String::new(),
-        analytics: false,
-        config_files: Vec::new(),
     }
 }
 
@@ -162,7 +152,7 @@ fn detect(git: &Git, docs_dir_arg: Option<String>) -> Detected {
     let (public_branch, branch_from) = detect_public_branch(git);
     let (docs_dir, docs_dir_from) = match docs_dir_arg {
         Some(d) => (d, DocsDirFrom::Arg),
-        None => match probe_config(git, &public_branch).detect_docs_dir() {
+        None => match config::detect_docs_dir(git, &public_branch) {
             Some(d) => (d, DocsDirFrom::Found),
             None => (DEFAULT_DOCS_DIRS[0].to_string(), DocsDirFrom::Default),
         },
@@ -191,6 +181,16 @@ fn config_toml(d: &Detected) -> String {
     } else {
         format!("dirs = [{}]\n", toml_str(&d.docs_dir))
     };
+    // origin/HEAD が無いときも固定しない（あとで origin/HEAD ができたら、それに従うように）
+    let branch = if d.branch_from == BranchFrom::Default {
+        format!(
+            "# 書かなければ origin/HEAD が指すブランチ（無ければ main）。決めたいときは外して書きます\n\
+             # public_branch = {}\n",
+            toml_str(&d.public_branch)
+        )
+    } else {
+        format!("public_branch = {}\n", toml_str(&d.public_branch))
+    };
     format!(
         "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
          # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
@@ -199,8 +199,7 @@ fn config_toml(d: &Detected) -> String {
          # 文書フォルダ（リポジトリのルートからの相対パス）\n\
          {dirs}\
          # 公開ブランチ（正本として読むブランチ）\n\
-         public_branch = {}\n",
-        toml_str(&d.public_branch)
+         {branch}"
     )
 }
 
@@ -212,16 +211,30 @@ fn write_config(root: &Path, d: &Detected) -> Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
+    let text = config_toml(d);
+    create_new_file(&path, |f| f.write_all(text.as_bytes())).map_err(fail)
+}
+
+/// 無ければ作って `write` で書く。すでにあれば何もせず `Ok(false)`。
+/// 書く途中で失敗したら、作ったファイルを消してからエラーを返す（壊れたファイルを残さない）。
+fn create_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     let mut f = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(fail(e)),
+        Err(e) => return Err(e),
     };
-    f.write_all(config_toml(d).as_bytes()).map_err(fail)?;
+    if let Err(e) = write(&mut f).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -232,9 +245,10 @@ fn gitignore_addition(existing: Option<&str>) -> Option<String> {
     };
     // 先頭の BOM は行の一部ではない
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // git が取り除くのは行末の空白だけ（行頭に空白がある行はルールとして効かない）
     let present = text
         .lines()
-        .map(str::trim)
+        .map(str::trim_end)
         .any(|l| l == LOCAL_CONFIG_FILE || l.strip_prefix('/') == Some(LOCAL_CONFIG_FILE));
     if present {
         return None;
@@ -318,6 +332,35 @@ fn check_ignore(root: &Path) -> Vec<String> {
     w
 }
 
+/// 監査ワークフローの例（`init-examples/audit.yml`）。push の対象を公開ブランチにして返す。
+pub fn audit_workflow(public_branch: &str) -> String {
+    const TEMPLATE: &str = include_str!("init-examples/audit.yml");
+    const PLACEHOLDER: &str = "branches: [main]";
+    debug_assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
+    TEMPLATE.replacen(
+        PLACEHOLDER,
+        &format!("branches: [{}]", yaml_str(public_branch)),
+        1,
+    )
+}
+
+/// YAML の文字列。ブランチ名としてよくある形（英字で始まり、英数字と `._/-` だけ）はそのまま、
+/// それ以外（数字で始まる・true などの予約語・記号を含む）は単引用符で囲む。
+fn yaml_str(s: &str) -> String {
+    const RESERVED: [&str; 11] = [
+        "true", "false", "null", "yes", "no", "on", "off", "y", "n", "~", "",
+    ];
+    let plain = s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && !RESERVED.contains(&s.to_ascii_lowercase().as_str());
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
 /// 結果を表示用の文字列にする（節ごとの行を空行でつなぐ。最後は改行で終わる）。
 pub fn render(r: &InitReport) -> String {
     let sections: Vec<Vec<String>> = vec![
@@ -352,7 +395,7 @@ fn docs_dir_label(d: &Detected) -> String {
 fn branch_label(d: &Detected) -> String {
     let from = match d.branch_from {
         BranchFrom::OriginHead => "origin/HEAD が指すブランチ",
-        BranchFrom::Default => "origin/HEAD が無いので既定",
+        BranchFrom::Default => "origin/HEAD が無いので既定。設定には書かず、自動で決めます",
     };
     format!("{}（{from}）", d.public_branch)
 }
@@ -495,6 +538,32 @@ mod tests {
                 branch_from: BranchFrom::Default,
             }
         );
+        // origin/HEAD が無いときは public_branch を書かない（あとで origin/HEAD ができたら従う）
+        let text = std::fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
+        let t: toml::Table = text.parse().unwrap();
+        assert!(t["docs"].as_table().unwrap().get("public_branch").is_none());
+        assert!(
+            render(&r).contains(
+                "公開ブランチ: main（origin/HEAD が無いので既定。設定には書かず、自動で決めます）"
+            ),
+            "{}",
+            render(&r)
+        );
+    }
+
+    #[test]
+    fn default_public_branch_follows_origin_head_later() {
+        // git init → remote add → push で作ったリポジトリ（origin/HEAD なし）
+        let repo = TestRepo::new();
+        git(&repo.clone, &["remote", "set-head", "origin", "-d"]);
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(created(&r).branch_from, BranchFrom::Default);
+        let load = || Config::load(&ov(&repo.clone)).unwrap().public_branch;
+        assert_eq!(load(), "main");
+        // あとで origin/HEAD ができたら、設定ファイルの値ではなくそれに従う
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:trunk"]);
+        git(&repo.clone, &["remote", "set-head", "origin", "trunk"]);
+        assert_eq!(load(), "trunk");
     }
 
     #[test]
@@ -559,12 +628,90 @@ mod tests {
     }
 
     #[test]
+    fn config_toml_full_text() {
+        let pinned = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Found,
+            public_branch: "trunk".into(),
+            branch_from: BranchFrom::OriginHead,
+        };
+        assert_eq!(
+            config_toml(&pinned),
+            "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
+             # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
+             \n\
+             [docs]\n\
+             # 文書フォルダ（リポジトリのルートからの相対パス）\n\
+             dirs = [\"documents\"]\n\
+             # 公開ブランチ（正本として読むブランチ）\n\
+             public_branch = \"trunk\"\n"
+        );
+        let auto = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Default,
+            public_branch: "main".into(),
+            branch_from: BranchFrom::Default,
+        };
+        assert_eq!(
+            config_toml(&auto),
+            "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
+             # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
+             \n\
+             [docs]\n\
+             # 文書フォルダ（リポジトリのルートからの相対パス）\n\
+             # 書かなければ自動で探します（documents/ か Documents/）。決めたいときは外して書きます\n\
+             # dirs = [\"documents\"]\n\
+             # 公開ブランチ（正本として読むブランチ）\n\
+             # 書かなければ origin/HEAD が指すブランチ（無ければ main）。決めたいときは外して書きます\n\
+             # public_branch = \"main\"\n"
+        );
+        let t: toml::Table = config_toml(&auto).parse().unwrap();
+        assert!(t["docs"].as_table().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_new_file_removes_partial_file_on_error() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.toml");
+        let e = create_new_file(&p, |f| {
+            f.write_all(b"[docs]\n")?;
+            Err(std::io::Error::other("ディスクがいっぱい"))
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), "ディスクがいっぱい");
+        assert!(!p.exists());
+        // 消したので、次は作れる
+        assert!(create_new_file(&p, |f| f.write_all(b"a")).unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+        // すでにあれば触らない
+        assert!(!create_new_file(&p, |f| f.write_all(b"b")).unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[test]
+    fn audit_workflow_uses_public_branch() {
+        let yaml =
+            |b: &str| -> serde_json::Value { serde_saphyr::from_str(&audit_workflow(b)).unwrap() };
+        for b in ["main", "trunk", "release/v1", "1.0", "true", "it's", "a b"] {
+            assert_eq!(
+                yaml(b)["on"]["push"]["branches"],
+                serde_json::json!([b]),
+                "{b}"
+            );
+        }
+        assert!(audit_workflow("trunk").contains("    branches: [trunk]\n"));
+        assert!(audit_workflow("1.0").contains("    branches: ['1.0']\n"));
+        assert!(audit_workflow("it's").contains("    branches: ['it''s']\n"));
+    }
+
+    #[test]
     fn config_toml_quotes_values() {
         let d = Detected {
             docs_dir: "a\"b".into(),
             docs_dir_from: DocsDirFrom::Arg,
             public_branch: "x\\y".into(),
-            branch_from: BranchFrom::Default,
+            branch_from: BranchFrom::OriginHead,
         };
         let t: toml::Table = config_toml(&d).parse().unwrap();
         assert_eq!(t["docs"]["dirs"][0].as_str(), Some("a\"b"));
@@ -594,7 +741,16 @@ mod tests {
         );
         assert_eq!(gitignore_addition(Some(&format!("a\n{l}\n"))), None);
         assert_eq!(gitignore_addition(Some(&format!("/{l}\n"))), None);
-        assert_eq!(gitignore_addition(Some(&format!("a\r\n  {l}  \r\n"))), None);
+        assert_eq!(gitignore_addition(Some(&format!("a\r\n{l}  \r\n"))), None);
+        // 行頭の空白は git が取り除かない（ルールとして効かない）ので、無いものとして足す
+        assert_eq!(
+            gitignore_addition(Some(&format!("a\r\n  {l}  \r\n"))),
+            Some(format!("{l}\r\n"))
+        );
+        assert_eq!(
+            gitignore_addition(Some(&format!("\t{l}\n"))),
+            Some(format!("{l}\n"))
+        );
         assert_eq!(gitignore_addition(Some(&format!("{l}\r"))), None);
         assert_eq!(
             gitignore_addition(Some(&format!("# {l}\n"))),
@@ -638,6 +794,7 @@ mod tests {
             gitignore,
             docs_dir_arg_unused: false,
             ignore_warnings: Vec::new(),
+            public_branch: "main".into(),
         }
     }
 
@@ -653,16 +810,17 @@ mod tests {
             ConfigOutcome::Created(d),
             GitignoreOutcome::Appended,
         ));
-        for want in [
-            "作りました: .docs-plus/config.toml",
-            "文書フォルダ: documents/（自動で見つけました）",
-            "公開ブランチ: main（origin/HEAD が指すブランチ）",
-            "足しました:",
-            "コミットしてください",
-        ] {
-            assert!(out.contains(want), "{want} が無い:\n{out}");
-        }
-        assert!(out.ends_with('\n'));
+        assert_eq!(
+            out,
+            "docs+ init: /tmp/work\n\
+             \n\
+             設定ファイル:\n  \
+             作りました: .docs-plus/config.toml\n    \
+             文書フォルダ: documents/（自動で見つけました）\n    \
+             公開ブランチ: main（origin/HEAD が指すブランチ）\n  \
+             足しました: .gitignore に .docs-plus/config.local.toml\n  \
+             コミットしてください: .docs-plus/config.toml、.gitignore（.docs-plus/config.toml はチームで共通の設定です）\n"
+        );
     }
 
     #[test]
@@ -671,9 +829,14 @@ mod tests {
             ConfigOutcome::AlreadyExists,
             GitignoreOutcome::AlreadyPresent,
         ));
-        assert!(out.contains("すでにあります"), "{out}");
-        assert!(out.contains("足しませんでした"), "{out}");
-        assert!(!out.contains("コミットしてください"), "{out}");
+        assert_eq!(
+            out,
+            "docs+ init: /tmp/work\n\
+             \n\
+             設定ファイル:\n  \
+             作りませんでした: .docs-plus/config.toml はすでにあります（上書きしません）\n  \
+             足しませんでした: .gitignore にはすでに .docs-plus/config.local.toml があります\n"
+        );
     }
 
     #[test]
@@ -682,8 +845,12 @@ mod tests {
         let r = run(&ov(&repo.clone)).unwrap();
         assert_eq!(created(&r).docs_dir_from, DocsDirFrom::Default);
         let text = std::fs::read_to_string(repo.clone.join(CONFIG_FILE)).unwrap();
-        assert!(text.contains("# dirs = [\"documents\"]"), "{text}");
-        assert!(text.contains("自動で探します"), "{text}");
+        assert_eq!(text, config_toml(created(&r)));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 9, "{text}");
+        assert_eq!(lines[6], "# dirs = [\"documents\"]", "{text}");
+        assert_eq!(lines[8], "public_branch = \"main\"", "{text}");
+        assert!(text.ends_with("\"main\"\n"), "{text}");
         let t: toml::Table = text.parse().unwrap();
         assert!(t["docs"].as_table().unwrap().get("dirs").is_none());
         // dirs が無くても読め、自動判定が続く
@@ -692,10 +859,9 @@ mod tests {
         repo.commit_files(&[("Documents/a.md", "# a\n")], "docs");
         let cfg = Config::load(&ov(&repo.clone)).unwrap();
         assert_eq!(cfg.docs_dir, "Documents");
-        let out = render(&r);
-        assert!(
-            out.contains("見つからないので既定（設定には書かず、自動で探します）"),
-            "{out}"
+        assert_eq!(
+            render(&r).lines().nth(4),
+            Some("    文書フォルダ: 見つからないので既定（設定には書かず、自動で探します）")
         );
     }
 
