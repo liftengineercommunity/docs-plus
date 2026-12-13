@@ -29,12 +29,23 @@ fn init_は_mcp_と監査の設定例を表示する() {
         let workflow: serde_json::Value = serde_saphyr::from_str(workflow).unwrap();
         assert!(workflow["on"].get("pull_request").is_some());
         assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
-        let steps = workflow["jobs"]["audit"]["steps"].as_array().unwrap();
+        let audit = &workflow["jobs"]["audit"];
+        let runner = audit["runs-on"].as_str().unwrap();
+        assert!(runner.contains("github.event.repository.private"));
+        assert!(
+            runner.contains("github.event.pull_request.head.repo.full_name == github.repository")
+        );
+        assert!(runner.contains("vars.DOCS_PLUS_SELF_HOSTED == 'true'"));
+        assert!(runner.contains(r#"["self-hosted", "linux", "x64", "docs-plus-audit"]"#));
+        assert!(runner.contains("'ubuntu-latest'"));
+        let steps = audit["steps"].as_array().unwrap();
         assert_eq!(steps[0]["with"]["fetch-depth"], 0);
         let install = steps[1]["run"].as_str().unwrap();
         assert!(install.contains("case \"$DOCS_PLUS_INSTALL\" in"));
         assert!(install.contains("cargo +stable install --git"));
+        assert!(install.contains("--root \"$install_root\""));
         assert!(install.contains("/releases/$release/$DOCS_PLUS_ASSET"));
+        assert!(install.contains(">> \"$GITHUB_PATH\""));
         assert_eq!(steps[2]["run"], "docs-plus audit");
         assert!(
             !sb.work
