@@ -1,9 +1,138 @@
 :root {
-  font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
+  font-family: "Segoe UI", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", sans-serif;
   color: #1e2b25;
   background: #f6f8f5;
+  font-synthesis: none;
+  line-height: 1.6;
+  --surface: #fff;
+  --line: #d7e1d9;
+  --muted: #4f6258;
+  --accent: #155d46;
+  --accent-light: #e5f3ec;
 }
 
-main { width: min(100% - 2rem, 52rem); margin-inline: auto; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.notice { color: #802b14; white-space: pre-wrap; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: 0.62; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.frame { width: min(100% - 2rem, 52rem); margin-inline: auto; }
+.top { background: var(--surface); border-bottom: 1px solid var(--line); }
+.top .frame { padding-top: 1rem; }
+main { padding-block: 1.25rem 3rem; }
+
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 1.6rem; font-weight: 750; color: var(--accent); }
+h2 { font-size: 1.35rem; line-height: 1.35; margin-bottom: 0.85rem; }
+h3 { font-size: 1rem; margin-block: 1.25rem 0.55rem; }
+p + p { margin-top: 0.5rem; }
+.repo, .path { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+
+nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 0.6rem; }
+nav button {
+  padding: 0.6rem 0.3rem;
+  background: none;
+  color: var(--muted);
+  border: 0;
+  border-bottom: 2px solid transparent;
+}
+nav button[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+
+.freshness {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.45rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-bottom: 1.1rem;
+}
+.freshness span { padding-left: 0.3rem; }
+.notice {
+  padding: 0.75rem;
+  margin-block: 0.7rem 1rem;
+  border: 1px solid #e8c5b6;
+  border-radius: 0.45rem;
+  color: #802b14;
+  background: #fff2ec;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.65rem;
+  margin: 0;
+}
+.stats div {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.7rem 0.85rem;
+}
+.stats dt { color: var(--muted); font-size: 0.82rem; }
+.stats dd { margin: 0; font-size: 1.05rem; font-weight: 650; overflow-wrap: anywhere; }
+.origin-summary { padding-left: 1.3rem; margin-block: 0; }
+
+.field { margin-bottom: 1rem; }
+.field label { display: block; color: var(--muted); font-size: 0.86rem; margin-bottom: 0.3rem; }
+.field div { display: flex; gap: 0.55rem; }
+.field input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #9aac9f;
+  border-radius: 0.45rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--surface);
+  color: inherit;
+}
+.field button {
+  padding: 0.5rem 1.1rem;
+  border: 0;
+  border-radius: 0.45rem;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 650;
+}
+
+.entries, .tags { list-style: none; padding: 0; }
+.entries { margin: 0.7rem 0; border-top: 1px solid var(--line); }
+.entries > li { padding: 0.65rem 0; border-bottom: 1px solid var(--line); }
+.entries p { margin-top: 0.25rem; overflow-wrap: anywhere; }
+.path { display: block; }
+.tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-block: 0.45rem; font-size: 0.8rem; }
+.tags li { padding-inline: 0.5rem; background: var(--accent-light); color: var(--accent); border-radius: 0.25rem; }
+.text-button, .markdown a {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  text-align: left;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  overflow-wrap: anywhere;
+}
+.back { margin-bottom: 1rem; }
+.excerpt { color: var(--muted); }
+mark { padding-inline: 0.08em; background: #ffea91; color: #302810; }
+
+article > .path { margin-bottom: 0.55rem; }
+.markdown {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 1rem;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.markdown :is(h1, h2, h3, h4, h5, h6) { color: inherit; margin-block: 1rem 0.45rem; }
+.markdown :first-child { margin-top: 0; }
+.markdown p { margin-block: 0.45rem; }
+.markdown :is(pre, table) { max-width: 100%; overflow-x: auto; }
+.markdown pre { padding: 0.7rem; border-radius: 0.3rem; background: #f0f3ef; }
+.markdown table { display: block; border-collapse: collapse; }
+.markdown :is(th, td) { padding: 0.35rem 0.6rem; border: 1px solid var(--line); }
+.markdown blockquote { margin-inline: 0; padding-left: 0.8rem; border-left: 2px solid var(--line); color: var(--muted); }
