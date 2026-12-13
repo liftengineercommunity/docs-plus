@@ -799,7 +799,8 @@ mod tests {
         let args = |v: Value| v.as_object().unwrap().clone();
         let v = call(&dp, "search", &args(json!({ "query": "当番" }))).unwrap();
         assert_eq!(v["result"]["hits"][0]["path"], "a.md");
-        assert_eq!(v["as_of"]["fetch_status"], "not_yet");
+        // 読むツールの前で lazy fetch する（SPEC 5.4）
+        assert_eq!(v["as_of"]["fetch_status"], "ok");
         assert!(v["next_step"].is_string());
 
         let v = call(&dp, "status", &args(json!({}))).unwrap();
@@ -876,5 +877,83 @@ mod tests {
         .unwrap();
         assert_eq!(paths(&v), ["x.md", "y.md"]);
         assert!(v["result"]["hits"][0].get("signals").is_none());
+    }
+
+    fn repo_with_doc() -> (TestRepo, DocsPlus) {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                "documents/ops/oncall.md",
+                "---\ntitle: 当番\ntags: [ops]\nsummary: s\n---\n夜間\n",
+            )],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        (repo, dp)
+    }
+
+    fn finished_at_ms(dp: &DocsPlus) -> Option<i64> {
+        dp.with_conn(crate::state::fetch_state)
+            .unwrap()
+            .finished_at_ms
+    }
+
+    /// シナリオ: 久しぶりに検索すると、最新の fetch 結果が応答に載る
+    #[test]
+    fn search_after_ten_minutes_fetches_and_reports_it() {
+        // 前提: 最後の fetch から 10 分たっている
+        let (_repo, dp) = repo_with_doc();
+        let old = crate::state::now_ms() - 10 * 60_000;
+        dp.with_conn(|c| {
+            crate::state::record_fetch(c, Ok(&"a".repeat(40)))?;
+            c.execute(
+                "UPDATE fetch_state SET finished_at_ms = ?1, last_success_at_ms = ?1",
+                [old],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        // もし: AI が MCP の search を呼ぶ
+        let before = crate::state::now_ms();
+        let args = json!({ "query": "当番" });
+        let v = call(&dp, "search", args.as_object().unwrap()).unwrap();
+        // ならば: fetch が走り、応答の as_of.fetched_at が今の時刻になる
+        assert!(finished_at_ms(&dp).unwrap() >= before);
+        assert_eq!(
+            v["as_of"]["fetched_at"],
+            crate::app::iso8601(finished_at_ms(&dp).unwrap())
+        );
+        assert_ne!(v["as_of"]["fetched_at"], crate::app::iso8601(old));
+        assert_eq!(v["as_of"]["fetch_status"], "ok");
+        assert_eq!(v["result"]["hits"][0]["path"], "ops/oncall.md");
+    }
+
+    /// シナリオ: 続けて呼んでも fetch は 1 回だけ
+    #[test]
+    fn consecutive_reads_fetch_only_once() {
+        // 前提: 今 fetch を済ませたばかりである
+        let (_repo, dp) = repo_with_doc();
+        let args = |v: Value| v.as_object().unwrap().clone();
+        let first = call(&dp, "search", &args(json!({ "query": "当番" }))).unwrap();
+        let fetched = finished_at_ms(&dp);
+        assert!(fetched.is_some());
+        // もし: list、get、status を続けて呼ぶ
+        for (name, a) in [
+            ("list", json!({})),
+            ("get", json!({ "paths": ["ops/oncall.md"] })),
+            ("status", json!({})),
+        ] {
+            let v = call(&dp, name, &args(a)).unwrap();
+            // ならば: 追加の fetch は走らず、as_of.fetched_at は変わらない
+            assert_eq!(finished_at_ms(&dp), fetched, "{name}");
+            assert_eq!(
+                v["as_of"]["fetched_at"], first["as_of"]["fetched_at"],
+                "{name}"
+            );
+        }
     }
 }

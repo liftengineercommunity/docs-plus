@@ -113,6 +113,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// 文書にスターを付ける（自分用の目印。ローカルの状態 DB に持つ）
+    Star {
+        /// 文書フォルダからの相対パス（例: ops/oncall.md）
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 文書のスターを外す
+    Unstar {
+        /// 文書フォルダからの相対パス（例: ops/oncall.md）
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 自分が付けたスターの一覧（付けた時刻が新しい順）
+    Stars {
+        #[arg(long)]
+        json: bool,
+    },
     /// MCP サーバー（stdio）を起動する。AI クライアントから子プロセスとして起動する
     Mcp,
 }
@@ -463,6 +482,52 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         r.ahead.commits,
                         r.ahead.doc_commits
                     ),
+                }
+            }
+        }
+        Command::Star {
+            path,
+            json: as_json,
+        } => {
+            let (r, as_of) = dp.star(&path)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else if r.already_starred {
+                println!("すでにスターが付いています: {}（{}）", r.path, r.starred_at);
+            } else {
+                println!("スターを付けました: {}", r.path);
+            }
+        }
+        Command::Unstar {
+            path,
+            json: as_json,
+        } => {
+            let (r, as_of) = dp.unstar(&path)?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else if r.removed {
+                println!("スターを外しました: {}", r.path);
+            } else {
+                println!("スターは付いていません: {}", r.path);
+            }
+        }
+        Command::Stars { json: as_json } => {
+            let (r, as_of) = dp.stars()?;
+            if as_json {
+                json(&r, &as_of)?;
+            } else {
+                print_as_of(&as_of);
+                if r.stars.is_empty() {
+                    println!("スターはありません");
+                }
+                for s in &r.stars {
+                    match &s.doc {
+                        Some(d) => println!("{}  {}  {}", s.starred_at, s.path, d.title),
+                        None => println!(
+                            "{}  {}  （公開ブランチにありません。docs-plus unstar で外せます）",
+                            s.starred_at, s.path
+                        ),
+                    }
                 }
             }
         }

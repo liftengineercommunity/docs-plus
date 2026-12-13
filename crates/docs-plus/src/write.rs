@@ -409,8 +409,9 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
+    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（書き込み系・sync）。
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
-        Self::try_acquire(dir, LOCK_WAIT)?.ok_or_else(|| {
+        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| {
             Error::internal(format!(
                 "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
                 dir.join("write.lock").display()
@@ -418,8 +419,13 @@ impl WriteLock {
         })
     }
 
+    /// ロックを取る。別の docs+ が持っていれば、待たずに None を返す（読み取り系の lazy fetch）。
+    pub(crate) fn try_acquire(dir: &Path) -> Result<Option<Self>> {
+        Self::acquire_within(dir, Duration::ZERO)
+    }
+
     /// 最大 `wait` だけ待ってロックを取る。取れなければ `Ok(None)`。
-    pub(crate) fn try_acquire(dir: &Path, wait: Duration) -> Result<Option<Self>> {
+    pub(crate) fn acquire_within(dir: &Path, wait: Duration) -> Result<Option<Self>> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("write.lock");
         let start = Instant::now();
@@ -1692,18 +1698,18 @@ mod tests {
     }
 
     #[test]
-    fn try_acquire_times_out_then_succeeds_after_release() {
+    fn acquire_within_times_out_then_succeeds_after_release() {
         let dir = tempfile::tempdir().unwrap();
-        let held = WriteLock::try_acquire(dir.path(), Duration::from_millis(100))
+        let held = WriteLock::acquire_within(dir.path(), Duration::from_millis(100))
             .unwrap()
             .expect("最初は取れる");
         let start = Instant::now();
-        let second = WriteLock::try_acquire(dir.path(), Duration::from_millis(300)).unwrap();
+        let second = WriteLock::acquire_within(dir.path(), Duration::from_millis(300)).unwrap();
         assert!(second.is_none());
         assert!(start.elapsed() >= Duration::from_millis(300));
         drop(held);
         assert!(
-            WriteLock::try_acquire(dir.path(), Duration::from_millis(100))
+            WriteLock::acquire_within(dir.path(), Duration::from_millis(100))
                 .unwrap()
                 .is_some()
         );
@@ -1712,7 +1718,7 @@ mod tests {
     /// 読み取り専用のディレクトリでは、ロック待ちにせず権限エラーをすぐ返す（Windows 以外）。
     #[cfg(unix)]
     #[test]
-    fn try_acquire_returns_permission_error_without_waiting() {
+    fn acquire_within_returns_permission_error_without_waiting() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -1721,7 +1727,7 @@ mod tests {
             return;
         }
         let start = Instant::now();
-        let r = WriteLock::try_acquire(dir.path(), Duration::from_secs(5));
+        let r = WriteLock::acquire_within(dir.path(), Duration::from_secs(5));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
