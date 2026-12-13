@@ -404,7 +404,22 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
+    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（書き込み系・sync）。
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
+        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| {
+            Error::internal(format!(
+                "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+                dir.join("write.lock").display()
+            ))
+        })
+    }
+
+    /// ロックを取る。別の docs+ が持っていれば、待たずに None を返す（読み取り系の lazy fetch）。
+    pub(crate) fn try_acquire(dir: &Path) -> Result<Option<Self>> {
+        Self::acquire_within(dir, Duration::ZERO)
+    }
+
+    fn acquire_within(dir: &Path, wait: Duration) -> Result<Option<Self>> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("write.lock");
         let start = Instant::now();
@@ -414,7 +429,7 @@ impl WriteLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(_) => return Ok(Some(Self { path })),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
@@ -425,11 +440,8 @@ impl WriteLock {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
-                    if start.elapsed() > LOCK_WAIT {
-                        return Err(Error::internal(format!(
-                            "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
-                            path.display()
-                        )));
+                    if start.elapsed() >= wait {
+                        return Ok(None);
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
