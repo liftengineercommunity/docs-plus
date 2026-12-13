@@ -17,14 +17,14 @@ SQLiteは1クローンにつき1ファイルとし、同じクローンの全MCP
 
 ## テーブルとキー
 
-実行用DDLは [db_schema.sql](db_schema.sql) に記載する（実装はこのファイルをそのまま流す）。OIDはGitのオブジェクトIDの完全形。Git側でSHA-1またはSHA-256の表記を取得し、同じクローンに異なる形式を混在させない。
+実行用DDLは [db_schema.sql](db_schema.sql)（`user_version = 1`）と、その後の migration（[db_migration_2.sql](db_migration_2.sql) …）に記載する。実装は `user_version` が足りないファイルだけを順にそのまま流す。新しいDBも、全部のファイルを順に流して作る。テーブルを足すときは `db_schema.sql` を書き換えず、次の番号の migration を足す（`user_version = 1` の既存DBが上がらなくなるため）。OIDはGitのオブジェクトIDの完全形。Git側でSHA-1またはSHA-256の表記を取得し、同じクローンに異なる形式を混在させない。
 
 | テーブル | 主キー | 保持する情報 |
 | --- | --- | --- |
 | `fetch_state` | PK `singleton`（値は `1`） | 直近のfetch処理の完了時刻・成否・エラーコードと、最後に成功した時刻・そのときのorigin公開HEAD。行がなければ未実行（`fetch_status: not_yet`） |
-| `star`（①② の後に足す） | PK `path` | スターを付けた文書のパスと、付けた時刻 |
+| `star` | PK `path` | スターを付けた文書のパスと、付けた時刻 |
 
-`star` は、作るときに2つ目のmigration（`user_version = 2`）として足す。SQLiteを消すとスターも消える（SPEC 原則5の例外）。自分のスターだけを持ち、利用者の列は持たない。
+`star` は2つ目のmigration（`user_version = 2`、[db_migration_2.sql](db_migration_2.sql)）で足す。SQLiteを消すとスターも消える（SPEC 原則5の例外）。自分のスターだけを持ち、利用者の列は持たない。
 
 ```mermaid
 erDiagram
