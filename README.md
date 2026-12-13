@@ -41,6 +41,7 @@ claude mcp add docs-plus -- /path/to/docs-plus mcp
 
 読み書きの基準は、ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）です。
 
+- 読むツール（`search` / `list` / `get` / `status`。CLI の同じコマンドも）は、最後の fetch から 5 分たっていれば、読む前に fetch します。読む対象はローカルの公開ブランチのままで、fetch に失敗しても読む処理は止めず、`as_of` の `fetch_status` で伝えます。
 - 書き込み（`add` / `update` / `delete`）は、作業ツリーと今いるブランチには触りません。fetch してから、自分のブランチ `docs+/<利用者>/…` にコミットして push し、PR 作成の URL を返します。fetch に失敗しても書き込みは止めず、`as_of` の `fetch_status` で伝えます。
 - origin の公開ブランチが先に進んでいると、`status` の `origin_ahead` に出ます。`docs-plus sync`（MCP の `sync`）でローカルの公開ブランチを ff-only で進めます。作業ブランチへの取り込み（merge / rebase）はしません。
 
