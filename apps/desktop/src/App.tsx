@@ -1,19 +1,21 @@
 import { useEffect, useState } from "react";
 import { loadStartupStatus } from "./api";
 import DocumentView from "./DocumentView";
+import ReviewView from "./ReviewView";
 import SearchView from "./SearchView";
 import StatusView from "./StatusView";
 import { Freshness, Notice } from "./presentation";
 import { useRequest } from "./useRequest";
 import "./App.css";
 
-type Page = "status" | "search" | "document";
+type Page = "status" | "search" | "document" | "review";
 type View = { page: Exclude<Page, "document"> } | { page: "document"; path?: string };
 
 const tabs: { page: Page; label: string }[] = [
   { page: "status", label: "状態" },
   { page: "search", label: "検索" },
   { page: "document", label: "文書" },
+  { page: "review", label: "確認が要る文書" },
 ];
 
 export default function App() {
@@ -83,6 +85,7 @@ export default function App() {
                 back={history.length > 1 ? goBack : undefined}
               />
             )}
+            {view.page === "review" && <ReviewView openDocument={openDocument} />}
           </>
         )}
       </main>

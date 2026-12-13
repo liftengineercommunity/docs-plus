@@ -7,6 +7,7 @@ use docs_plus::config::Overrides;
 use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
 use docs_plus::search::{Filters, SearchParams, SearchResult};
+use docs_plus::sync::ReviewDocument;
 use tauri::{Manager, State};
 
 struct DesktopCore(Result<Arc<DocsPlus>, String>);
@@ -88,6 +89,11 @@ async fn get_document(core: State<'_, DesktopCore>, path: String) -> Result<GetR
     core.query(move |core| read_document(core, path)).await
 }
 
+#[tauri::command]
+async fn review_documents(core: State<'_, DesktopCore>) -> Result<Vec<ReviewDocument>, String> {
+    core.query(DocsPlus::documents_to_review).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -99,7 +105,12 @@ pub fn run() {
             app.manage(DesktopCore(core));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, search, get_document])
+        .invoke_handler(tauri::generate_handler![
+            status,
+            search,
+            get_document,
+            review_documents
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

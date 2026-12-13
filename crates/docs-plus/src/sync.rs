@@ -8,11 +8,15 @@
 //!   別の worktree でチェックアウトしている）ときは止めて、手順だけを返す。自動で reset / stash はしない。
 //! - 索引は公開ブランチの先頭が変わったことで、次の呼び出しのときに作り直される。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Serialize;
 
 use crate::app::DocsPlus;
 use crate::config::REMOTE;
 use crate::error::{Code, Error, Result};
+use crate::frontmatter;
+use crate::index::is_document_path;
 use crate::write::WriteLock;
 
 /// origin の公開ブランチとローカルの公開ブランチの差（status の `origin_ahead`。OPEN_DECISIONS #21）。
@@ -26,6 +30,19 @@ pub struct OriginAhead {
     pub doc_commits: usize,
     /// ローカルの公開ブランチにあって、origin に無いコミットの数（1以上なら sync は止まる）
     pub local_only_commits: usize,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ReviewDocument {
+    pub path: String,
+    pub title: String,
+    /// この文書と関連する、origin 側で変わった文書のパス。
+    pub changed_paths: Vec<String>,
+}
+
+struct IncomingDocChanges {
+    origin_commit: String,
+    paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +66,83 @@ impl DocsPlus {
         let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         self.fetch_origin()?;
         Ok(())
+    }
+
+    fn incoming_public_changes(&self, local: &str) -> Result<Option<IncomingDocChanges>> {
+        let git = &self.cfg.git;
+        let Some(origin_commit) = git.resolve_commit(&self.cfg.origin_public_ref()) else {
+            return Ok(None);
+        };
+        let paths = git
+            .changed_paths_since_merge_base(local, &origin_commit, &self.cfg.docs_dir)?
+            .iter()
+            .filter_map(|path| self.cfg.doc_id(path))
+            .filter(|path| is_document_path(path))
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(IncomingDocChanges {
+            origin_commit,
+            paths,
+        }))
+    }
+
+    /// origin の公開ブランチ側で変わった、文書フォルダからの相対パス。
+    pub fn changed_doc_paths(&self) -> Result<Vec<String>> {
+        let Some((_, local)) = self.cfg.read_ref() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .incoming_public_changes(&local)?
+            .map(|changes| changes.paths)
+            .unwrap_or_default())
+    }
+
+    /// 受け取る変更とつながる、手元で読める文書を返す。
+    pub fn documents_to_review(&self) -> Result<Vec<ReviewDocument>> {
+        let index = self.index()?;
+        let Some(local) = &index.commit else {
+            return Ok(Vec::new());
+        };
+        let Some(changes) = self.incoming_public_changes(local)? else {
+            return Ok(Vec::new());
+        };
+        let changed: BTreeSet<_> = changes.paths.into_iter().collect();
+        let mut candidates = BTreeMap::new();
+        for path in &changed {
+            // 追加・削除された関連も確認できるよう、手元と origin の両方をたどる。
+            let local_related = index
+                .get(path)
+                .into_iter()
+                .flat_map(|doc| &doc.meta.related);
+            let origin_related = self
+                .cfg
+                .git
+                .read_file(&changes.origin_commit, &self.cfg.repo_path(path))
+                .map(|bytes| {
+                    frontmatter::parse(&String::from_utf8_lossy(&bytes), path)
+                        .meta
+                        .related
+                })
+                .unwrap_or_default();
+            let related_paths: BTreeSet<_> = local_related
+                .chain(origin_related.iter())
+                .chain(index.backlinks(path).into_iter().map(|doc| &doc.path))
+                .filter(|related| !changed.contains(*related))
+                .collect();
+            for related in related_paths {
+                if let Some(doc) = index.get(related) {
+                    let review = candidates
+                        .entry(&doc.path)
+                        .or_insert_with(|| ReviewDocument {
+                            path: doc.path.clone(),
+                            title: doc.meta.title.clone(),
+                            changed_paths: Vec::new(),
+                        });
+                    review.changed_paths.push(path.clone());
+                }
+            }
+        }
+        Ok(candidates.into_values().collect())
     }
 
     fn count(&self, range: &str, paths: &[&str]) -> Result<usize> {
@@ -273,6 +367,58 @@ mod tests {
         assert_eq!(offline.commit, as_of.commit);
         assert_eq!(offline.fetch_status, "failed");
         assert!(offline.fetch_error.unwrap().contains("missing.git"));
+    }
+
+    #[test]
+    fn review_lists_related_and_backlinks_for_origin_changes_only() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[
+                (
+                    "documents/a.md",
+                    "---\ntitle: A\nrelated: [removed-related.md]\n---\n",
+                ),
+                (
+                    "documents/removed-related.md",
+                    "---\ntitle: Removed relation\n---\n",
+                ),
+                ("documents/参照.md", "---\ntitle: B\nrelated: [a.md]\n---\n"),
+                ("documents/c.md", "---\ntitle: C\n---\n"),
+                ("documents/d.md", "---\ntitle: D\n---\n"),
+            ],
+            "documents",
+        );
+        let app = open(&repo);
+        assert!(app.documents_to_review().unwrap().is_empty());
+
+        push_from_elsewhere(
+            &repo,
+            &[
+                (
+                    "documents/a.md",
+                    "---\ntitle: A\nrelated: [参照.md, c.md, 追加.md]\n---\nchanged",
+                ),
+                (
+                    "documents/追加.md",
+                    "---\ntitle: E\nrelated: [参照.md]\n---\n",
+                ),
+                ("documents/notes.txt", "not a document"),
+                ("elsewhere.md", "# outside the docs folder"),
+            ],
+        );
+        std::fs::write(repo.clone.join("documents/d.md"), "# local change\n").unwrap();
+        git(&repo.clone, &["commit", "-qam", "local"]);
+        app.fetch().unwrap();
+
+        assert_eq!(app.changed_doc_paths().unwrap(), ["a.md", "追加.md"]);
+        let reviewed = app.documents_to_review().unwrap();
+        assert_eq!(reviewed.len(), 3);
+        assert_eq!(reviewed[0].path, "c.md");
+        assert_eq!(reviewed[0].changed_paths, ["a.md"]);
+        assert_eq!(reviewed[1].path, "removed-related.md");
+        assert_eq!(reviewed[1].changed_paths, ["a.md"]);
+        assert_eq!(reviewed[2].path, "参照.md");
+        assert_eq!(reviewed[2].changed_paths, ["a.md", "追加.md"]);
     }
 
     #[test]

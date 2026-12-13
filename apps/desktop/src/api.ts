@@ -58,6 +58,12 @@ export interface GetResult {
   not_fetched?: string[];
 }
 
+export interface ReviewDocument {
+  path: string;
+  title: string;
+  changed_paths: string[];
+}
+
 let startupStatus: Promise<{ status: Status; asOf: AsOf }> | undefined;
 
 export function loadStartupStatus() {
@@ -74,4 +80,8 @@ export async function searchDocuments({ query }: { query: string }) {
 
 export function loadDocument(path: string) {
   return invoke<GetResult>("get_document", { path });
+}
+
+export function loadReviewDocuments() {
+  return invoke<ReviewDocument[]>("review_documents");
 }
