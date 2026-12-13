@@ -1,10 +1,12 @@
 //! ローカルの状態データ（SQLite・WAL）。clone ごとに `.git/docs-plus/state.sqlite3` に置く（リポジトリには入らない）。
 //!
-//! [documents/db_schema.sql](../../../documents/db_schema.sql) をそのまま流す（DB_DESIGN と実装を1つにする）。
-//! テーブルは足さない（OPEN_DECISIONS #4）。食い違いは `.git/docs-plus/conflicts/` のファイル、
+//! [documents/db_schema.sql](../../../documents/db_schema.sql) と、その後の migration
+//! （[documents/db_migration_2.sql](../../../documents/db_migration_2.sql) …）をそのまま流す
+//! （DB_DESIGN と実装を1つにする）。`user_version` が足りないものだけを順に流す。
+//! テーブルは、スター（OPEN_DECISIONS #18）のほかは足さない（OPEN_DECISIONS #4）。食い違いは `.git/docs-plus/conflicts/` のファイル、
 //! `check_token` は保存しないハッシュで持つ。
 //!
-//! 状態データは「コピー」で、消えても作り直せる（SPEC 原則5）。
+//! 状態データは「コピー」で、消えても作り直せる（SPEC 原則5）。スターだけは例外で、消えると失われる。
 
 use std::path::Path;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use serde::Serialize;
 use crate::error::Result;
 
 const SCHEMA_V1: &str = include_str!("../../../documents/db_schema.sql");
+const MIGRATION_2: &str = include_str!("../../../documents/db_migration_2.sql");
 
 /// 書き込み系がロックを待つ時間（OPEN_DECISIONS #6）。
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +53,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        conn.execute_batch(MIGRATION_2)?;
     }
     Ok(())
 }
@@ -132,7 +138,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         assert_eq!(fetch_state(&conn).unwrap().status, "not_yet");
 
         let head = "a".repeat(40);
