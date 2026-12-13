@@ -58,7 +58,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 導入する: 設定ファイルを作り、前提（コミット・公開ブランチ・origin）を確かめて手順を案内する
+    /// 導入する: 設定ファイルを作り、前提（コミット・公開ブランチ・origin）を確かめて手順を案内し、MCP と監査の設定例を表示する
     Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
@@ -189,6 +189,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Init = cli.command {
         let report = docs_plus::init::run(&overrides)?;
         print!("{}", docs_plus::init::render(&report));
+        println!("\nMCP を登録する（Claude Code）\n\nclaude mcp add docs-plus -- docs-plus mcp");
+        println!(
+            "\n.mcp.json の設定例\n\n{}",
+            include_str!("init-examples/mcp.json").trim_end()
+        );
+        println!("\n対象のリポジトリを固定するには --repo を指定します。");
+        println!("  コマンド: docs-plus mcp --repo /path/to/repo");
+        println!("  JSON の args: [\"mcp\", \"--repo\", \"/path/to/repo\"]");
+        println!(
+            "\nPR で監査を実行するには、以下を .github/workflows/docs-plus-audit.yml に置いてください。\n\
+             push の対象は公開ブランチ（{branch}）にしています。GitHub の既定ブランチと違うときは、既定ブランチに合わせてください。\n\n{}",
+            docs_plus::init::audit_workflow(&report.public_branch).trim_end(),
+            branch = report.public_branch,
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Mcp = cli.command {
@@ -305,6 +319,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 for n in &r.notes {
                     println!("注意: {n}");
                 }
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            // 開いた文書の記録。失敗しても get の結果・終了コードは変えない。
+            // 結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
+            // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
+            // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
+            let now = docs_plus::state::now_ms();
+            let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
+            if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
+                outcome = dp.flush_pending(std::time::Duration::from_secs(10), now);
+            }
+            if let docs_plus::analytics::recorder::RecordOutcome::Failed(msg) = outcome {
+                eprintln!("docs+: 検索の記録に失敗しました: {msg}");
             }
         }
         Command::Status { json: as_json } => {

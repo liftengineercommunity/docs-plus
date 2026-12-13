@@ -2,7 +2,7 @@
 //! `.docs-plus/config.local.toml` を `.gitignore` に足す。
 //!
 //! - 設定ファイルを作るところは `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
-//!   自動判定は `Config` と同じ判定を使う（文書フォルダは `Config::detect_docs_dir`、公開ブランチは origin/HEAD → main）。
+//!   自動判定は `Config::load` と同じ関数を使う（`config::detect_docs_dir`・`config::origin_head_branch`）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
 //! - 前提（コミット・公開ブランチ・origin・設定ファイル）を確かめ、足りなければ手順を案内する。前提が欠けていてもエラーにしない。
 //!   `Config::load` は設定ファイルを作った後の `check_prereqs` の中だけで呼び、失敗しても止めない。
@@ -11,15 +11,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, LOCAL_CONFIG_FILE, Overrides, REMOTE,
+    self, CONFIG_FILE, Config, DEFAULT_DOCS_DIRS, DEFAULT_PUBLIC_BRANCH, LOCAL_CONFIG_FILE,
+    Overrides, REMOTE,
 };
 use crate::error::{Code, Error, Result};
 use crate::git::Git;
 
 /// `.gitignore` の場所（リポジトリのルートから）。
 pub const GITIGNORE_FILE: &str = ".gitignore";
-/// origin/HEAD が無いときの公開ブランチ（`Config::load` と同じ既定）。
-const DEFAULT_PUBLIC_BRANCH: &str = "main";
 
 /// 文書フォルダをどう決めたか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +37,8 @@ pub enum DocsDirFrom {
 pub enum BranchFrom {
     /// origin/HEAD が指すブランチ
     OriginHead,
-    /// origin/HEAD が無いので既定（main）
+    /// origin/HEAD が無いので既定（main）。
+    /// `config.toml` には `public_branch` を書かず（コメントアウト）、`Config::load` の自動判定に任せる
     Default,
 }
 
@@ -82,8 +82,14 @@ pub struct InitReport {
     pub gitignore: GitignoreOutcome,
     /// `--docs-dir` が指定されたが、設定ファイルがすでにあるので使わなかった
     pub docs_dir_arg_unused: bool,
+    /// すでにある `config.toml` を読めなかったときのエラー（init は止めず、表示で知らせる）
+    pub config_warning: Option<String>,
     /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
     pub ignore_warnings: Vec<String>,
+    /// 公開ブランチ（監査ワークフローの例の push 対象に使う）。
+    /// `config.toml` の値（`config.local.toml` は見ない）、無いか読めなければ自動判定（origin/HEAD → main）。
+    /// 前提の確認で使う `prereqs.public_branch`（人ごとの設定も見る）とは別
+    pub public_branch: String,
     /// 導入の前提の確認（SPEC 5.9 の ①②）
     pub prereqs: Prereqs,
 }
@@ -181,12 +187,29 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
     let prereqs = check_prereqs(&git, o);
+    // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）
+    let (public_branch, config_warning) = match &config {
+        ConfigOutcome::Created(d) => (d.public_branch.clone(), None),
+        ConfigOutcome::AlreadyExists => match config::shared_public_branch(&git) {
+            Ok(b) => (config::resolve_public_branch(&git, b.as_deref()), None),
+            // 壊れていても init は止めない（自動判定の値を使い、表示で知らせる）
+            Err(e) => (
+                config::resolve_public_branch(&git, None),
+                Some(format!(
+                    "{}\n直さないと、status や search などがこのエラーで止まります",
+                    e.message.trim_end()
+                )),
+            ),
+        },
+    };
     Ok(InitReport {
         root,
         config,
         gitignore,
         docs_dir_arg_unused,
+        config_warning,
         ignore_warnings,
+        public_branch,
         prereqs,
     })
 }
@@ -195,9 +218,15 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
 /// 公開ブランチは `Config::load` と同じ優先順位（config.local.toml → config.toml → origin/HEAD → main）で、
 /// 設定ファイルが壊れていても読める範囲で決める。設定ファイルを作った後に呼ぶ。
 fn check_prereqs(git: &Git, o: &Overrides) -> Prereqs {
-    let (public_branch, branch_from) = resolve_public_branch(git);
+    let (public_branch, branch_from) = prereq_public_branch(git);
     let config_error = Config::load(o).err().map(|e| e.message);
-    let cfg = probe_config(git, &public_branch);
+    // 読み書きの基準（OPEN_DECISIONS #20）と、origin の公開ブランチ（直近の fetch の時点）
+    let local_public = git
+        .resolve_commit(&format!("refs/heads/{public_branch}"))
+        .is_some();
+    let origin_public = git
+        .resolve_commit(&format!("refs/remotes/{REMOTE}/{public_branch}"))
+        .is_some();
     let root = git.root();
     let add_files = [GITIGNORE_FILE, CONFIG_FILE]
         .into_iter()
@@ -208,8 +237,8 @@ fn check_prereqs(git: &Git, o: &Overrides) -> Prereqs {
         public_branch,
         branch_from,
         commits: commit_state(git.text(&["rev-list", "-n", "1", "--all"])),
-        local_public: cfg.read_ref().is_some(),
-        origin_public: git.resolve_commit(&cfg.origin_public_ref()).is_some(),
+        local_public,
+        origin_public,
         has_origin: git.remote_url(REMOTE).is_some(),
         config_error,
         current_branch: git
@@ -243,7 +272,7 @@ fn file_public_branch(path: &Path) -> Option<String> {
 /// 公開ブランチを、`Config::load` と同じ優先順位で決める（config.local.toml → config.toml → origin/HEAD → main）。
 /// 設定ファイルは `Config` の形でなく toml::Table として読むので、知らないキーがあっても値を拾える。
 /// 値が空（空白だけ）のときは自動判定にする（`Config::load` と同じ）。
-fn resolve_public_branch(git: &Git) -> (String, PrereqBranchFrom) {
+fn prereq_public_branch(git: &Git) -> (String, PrereqBranchFrom) {
     for (file, from) in [
         (LOCAL_CONFIG_FILE, PrereqBranchFrom::LocalConfig),
         (CONFIG_FILE, PrereqBranchFrom::SharedConfig),
@@ -264,30 +293,9 @@ fn resolve_public_branch(git: &Git) -> (String, PrereqBranchFrom) {
 
 /// origin/HEAD が指すブランチ。無ければ main。`Config::load` と同じ判定。
 fn detect_public_branch(git: &Git) -> (String, BranchFrom) {
-    let head = format!("refs/remotes/{REMOTE}/HEAD");
-    let prefix = format!("{REMOTE}/");
-    match git
-        .text(&["symbolic-ref", "--short", &head])
-        .ok()
-        .and_then(|s| s.strip_prefix(prefix.as_str()).map(str::to_string))
-    {
+    match config::origin_head_branch(git) {
         Some(b) => (b, BranchFrom::OriginHead),
         None => (DEFAULT_PUBLIC_BRANCH.to_string(), BranchFrom::Default),
-    }
-}
-
-/// Config::load を通さずに Config のメソッド（detect_docs_dir・read_ref など）を使うための仮の Config。
-/// git と public_branch 以外は使わないので、空の値で埋める。
-fn probe_config(git: &Git, public_branch: &str) -> Config {
-    Config {
-        git: git.clone(),
-        docs_dir: String::new(),
-        docs_dirs: Vec::new(),
-        docs_dir_source: "default",
-        public_branch: public_branch.to_string(),
-        user: String::new(),
-        analytics: false,
-        config_files: Vec::new(),
     }
 }
 
@@ -295,7 +303,7 @@ fn detect(git: &Git, docs_dir_arg: Option<String>) -> Detected {
     let (public_branch, branch_from) = detect_public_branch(git);
     let (docs_dir, docs_dir_from) = match docs_dir_arg {
         Some(d) => (d, DocsDirFrom::Arg),
-        None => match probe_config(git, &public_branch).detect_docs_dir() {
+        None => match config::detect_docs_dir(git, &public_branch) {
             Some(d) => (d, DocsDirFrom::Found),
             None => (DEFAULT_DOCS_DIRS[0].to_string(), DocsDirFrom::Default),
         },
@@ -324,6 +332,16 @@ fn config_toml(d: &Detected) -> String {
     } else {
         format!("dirs = [{}]\n", toml_str(&d.docs_dir))
     };
+    // origin/HEAD が無いときも固定しない（あとで origin/HEAD ができたら、それに従うように）
+    let branch = if d.branch_from == BranchFrom::Default {
+        format!(
+            "# 書かなければ origin/HEAD が指すブランチ（無ければ main）。決めたいときは外して書きます\n\
+             # public_branch = {}\n",
+            toml_str(&d.public_branch)
+        )
+    } else {
+        format!("public_branch = {}\n", toml_str(&d.public_branch))
+    };
     format!(
         "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
          # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
@@ -332,8 +350,7 @@ fn config_toml(d: &Detected) -> String {
          # 文書フォルダ（リポジトリのルートからの相対パス）\n\
          {dirs}\
          # 公開ブランチ（正本として読むブランチ）\n\
-         public_branch = {}\n",
-        toml_str(&d.public_branch)
+         {branch}"
     )
 }
 
@@ -345,17 +362,45 @@ fn write_config(root: &Path, d: &Detected) -> Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
+    let text = config_toml(d);
+    create_new_file(&path, |f| f.write_all(text.as_bytes())).map_err(fail)
+}
+
+/// 無ければ作って `write` で書く。すでにあれば何もせず `Ok(false)`。
+/// 書く途中で失敗したら、作ったファイルを消してからエラーを返す（壊れたファイルを残さない）。
+fn create_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     let mut f = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(fail(e)),
+        Err(e) => return Err(e),
     };
-    f.write_all(config_toml(d).as_bytes()).map_err(fail)?;
+    if let Err(e) = write(&mut f).and_then(|()| f.sync_all()) {
+        drop(f);
+        return Err(write_failed(path, e, std::fs::remove_file(path)));
+    }
     Ok(true)
+}
+
+/// 書き込みに失敗したときのエラー。作りかけのファイルも消せなかったら、そのことを足す
+/// （黙っていると、やり直しても「すでにあります」になり、壊れたファイルが残る）。
+fn write_failed(path: &Path, e: std::io::Error, removed: std::io::Result<()>) -> std::io::Error {
+    match removed {
+        Ok(()) => e,
+        Err(r) => std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}。作りかけの {} が残っています。消してからやり直してください（消せなかった理由: {r}）",
+                path.display()
+            ),
+        ),
+    }
 }
 
 /// `.gitignore` に足す文字列。すでに行があれば None。existing が None（ファイルが無い）なら、その1行だけの内容。
@@ -365,9 +410,10 @@ fn gitignore_addition(existing: Option<&str>) -> Option<String> {
     };
     // 先頭の BOM は行の一部ではない
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // git が取り除くのは行末の空白だけ（行頭に空白がある行はルールとして効かない）
     let present = text
         .lines()
-        .map(str::trim)
+        .map(str::trim_end)
         .any(|l| l == LOCAL_CONFIG_FILE || l.strip_prefix('/') == Some(LOCAL_CONFIG_FILE));
     if present {
         return None;
@@ -451,6 +497,37 @@ fn check_ignore(root: &Path) -> Vec<String> {
     w
 }
 
+/// 監査ワークフローの例（`init-examples/audit.yml`）。push の対象を公開ブランチにして返す。
+pub fn audit_workflow(public_branch: &str) -> String {
+    const TEMPLATE: &str = include_str!("init-examples/audit.yml");
+    // テンプレートの push の対象（1か所だけ）を、init が判定した公開ブランチの名前に置き換えて表示する。
+    // テンプレートのコメントは利用者向けなので、この置き換えの前提はここにだけ書く。
+    const PLACEHOLDER: &str = "branches: [main]";
+    debug_assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
+    TEMPLATE.replacen(
+        PLACEHOLDER,
+        &format!("branches: [{}]", yaml_str(public_branch)),
+        1,
+    )
+}
+
+/// YAML の文字列。ブランチ名としてよくある形（英字で始まり、英数字と `._/-` だけ）はそのまま、
+/// それ以外（数字で始まる・true などの予約語・記号を含む）は単引用符で囲む。
+fn yaml_str(s: &str) -> String {
+    const RESERVED: [&str; 11] = [
+        "true", "false", "null", "yes", "no", "on", "off", "y", "n", "~", "",
+    ];
+    let plain = s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && !RESERVED.contains(&s.to_ascii_lowercase().as_str());
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
 /// 結果を表示用の文字列にする（節ごとの行を空行でつなぐ。最後は改行で終わる）。
 pub fn render(r: &InitReport) -> String {
     let sections: Vec<Vec<String>> = vec![
@@ -486,9 +563,14 @@ fn docs_dir_label(d: &Detected) -> String {
 fn branch_label(d: &Detected) -> String {
     let from = match d.branch_from {
         BranchFrom::OriginHead => "origin/HEAD が指すブランチ",
-        BranchFrom::Default => "origin/HEAD が無いので既定",
+        BranchFrom::Default => "origin/HEAD が無いので既定。設定には書かず、自動で決めます",
     };
     format!("{}（{from}）", d.public_branch)
+}
+
+/// 「注意:」の行。複数行の文（TOML のエラーなど）は、続きの行を字下げする。
+fn note(w: &str) -> String {
+    format!("  注意: {}", w.trim_end().replace('\n', "\n    "))
 }
 
 /// 「設定ファイル」の節の行。
@@ -510,6 +592,14 @@ fn files_lines(r: &InitReport) -> Vec<String> {
                 lines.push(
                     "  --docs-dir は使いませんでした（設定ファイルがすでにあるため）".to_string(),
                 );
+            }
+            // 前提の確認（設定ファイル）で同じエラーを出すときは、ここでは重ねない
+            if let Some(w) = r
+                .config_warning
+                .as_ref()
+                .filter(|_| r.prereqs.config_error.is_none())
+            {
+                lines.push(note(w));
             }
         }
     }
@@ -534,7 +624,7 @@ fn files_lines(r: &InitReport) -> Vec<String> {
         )),
     }
     for w in &r.ignore_warnings {
-        lines.push(format!("  注意: {w}"));
+        lines.push(note(w));
     }
     if !to_commit.is_empty() {
         let tail = if to_commit.contains(&CONFIG_FILE) {
@@ -828,6 +918,32 @@ mod tests {
                 branch_from: BranchFrom::Default,
             }
         );
+        // origin/HEAD が無いときは public_branch を書かない（あとで origin/HEAD ができたら従う）
+        let text = std::fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
+        let t: toml::Table = text.parse().unwrap();
+        assert!(t["docs"].as_table().unwrap().get("public_branch").is_none());
+        assert!(
+            render(&r).contains(
+                "公開ブランチ: main（origin/HEAD が無いので既定。設定には書かず、自動で決めます）"
+            ),
+            "{}",
+            render(&r)
+        );
+    }
+
+    #[test]
+    fn default_public_branch_follows_origin_head_later() {
+        // git init → remote add → push で作ったリポジトリ（origin/HEAD なし）
+        let repo = TestRepo::new();
+        git(&repo.clone, &["remote", "set-head", "origin", "-d"]);
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(created(&r).branch_from, BranchFrom::Default);
+        let load = || Config::load(&ov(&repo.clone)).unwrap().public_branch;
+        assert_eq!(load(), "main");
+        // あとで origin/HEAD ができたら、設定ファイルの値ではなくそれに従う
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:trunk"]);
+        git(&repo.clone, &["remote", "set-head", "origin", "trunk"]);
+        assert_eq!(load(), "trunk");
     }
 
     #[test]
@@ -892,12 +1008,181 @@ mod tests {
     }
 
     #[test]
+    fn config_toml_full_text() {
+        let pinned = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Found,
+            public_branch: "trunk".into(),
+            branch_from: BranchFrom::OriginHead,
+        };
+        assert_eq!(
+            config_toml(&pinned),
+            "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
+             # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
+             \n\
+             [docs]\n\
+             # 文書フォルダ（リポジトリのルートからの相対パス）\n\
+             dirs = [\"documents\"]\n\
+             # 公開ブランチ（正本として読むブランチ）\n\
+             public_branch = \"trunk\"\n"
+        );
+        let auto = Detected {
+            docs_dir: "documents".into(),
+            docs_dir_from: DocsDirFrom::Default,
+            public_branch: "main".into(),
+            branch_from: BranchFrom::Default,
+        };
+        assert_eq!(
+            config_toml(&auto),
+            "# docs+ の設定（チームで共通。コミットする）。docs-plus init が作りました\n\
+             # 人ごとの設定（利用者名など）は .docs-plus/config.local.toml に書きます（コミットしない）\n\
+             \n\
+             [docs]\n\
+             # 文書フォルダ（リポジトリのルートからの相対パス）\n\
+             # 書かなければ自動で探します（documents/ か Documents/）。決めたいときは外して書きます\n\
+             # dirs = [\"documents\"]\n\
+             # 公開ブランチ（正本として読むブランチ）\n\
+             # 書かなければ origin/HEAD が指すブランチ（無ければ main）。決めたいときは外して書きます\n\
+             # public_branch = \"main\"\n"
+        );
+        let t: toml::Table = config_toml(&auto).parse().unwrap();
+        assert!(t["docs"].as_table().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_new_file_removes_partial_file_on_error() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.toml");
+        let e = create_new_file(&p, |f| {
+            f.write_all(b"[docs]\n")?;
+            Err(std::io::Error::other("ディスクがいっぱい"))
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), "ディスクがいっぱい");
+        assert!(!p.exists());
+        // 消したので、次は作れる
+        assert!(create_new_file(&p, |f| f.write_all(b"a")).unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+        // すでにあれば触らない
+        assert!(!create_new_file(&p, |f| f.write_all(b"b")).unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[test]
+    fn write_failed_reports_leftover_file() {
+        let p = Path::new("x/config.toml");
+        let e = || std::io::Error::other("ディスクがいっぱい");
+        assert_eq!(
+            write_failed(p, e(), Ok(())).to_string(),
+            "ディスクがいっぱい"
+        );
+        let msg = write_failed(p, e(), Err(std::io::Error::other("使用中"))).to_string();
+        assert!(msg.starts_with("ディスクがいっぱい。"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "作りかけの {} が残っています。消してからやり直してください",
+                p.display()
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("使用中"), "{msg}");
+    }
+
+    #[test]
+    fn existing_config_branch_ignores_local_config() {
+        let repo = TestRepo::new();
+        run(&ov(&repo.clone)).unwrap();
+        // 人ごとの public_branch は、チームで共有する監査の例に入れない
+        std::fs::write(
+            repo.clone.join(LOCAL_CONFIG_FILE),
+            "[docs]\npublic_branch = \"mine\"\n",
+        )
+        .unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(r.config, ConfigOutcome::AlreadyExists);
+        assert_eq!(r.public_branch, "main");
+        assert_eq!(r.config_warning, None);
+        // config.toml の値は使う
+        std::fs::write(
+            repo.clone.join(CONFIG_FILE),
+            "[docs]\npublic_branch = \" trunk \"\n",
+        )
+        .unwrap();
+        assert_eq!(run(&ov(&repo.clone)).unwrap().public_branch, "trunk");
+    }
+
+    #[test]
+    fn warns_about_broken_existing_config() {
+        let repo = TestRepo::new();
+        let p = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\npublic_branh = \"trunk\"\n").unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert_eq!(r.public_branch, "main");
+        let w = r.config_warning.as_deref().unwrap();
+        assert!(w.contains("config.toml を読めません"), "{w}");
+        assert!(w.contains("public_branh"), "{w}");
+        // 同じエラーは前提の確認（設定ファイル）で出すので、設定ファイルの節では重ねない
+        let out = render(&r);
+        assert_eq!(out.matches("TOML parse error").count(), 1, "{out}");
+        assert!(!out.contains("注意: "), "{out}");
+        assert!(out.contains("[未] 設定の読み込みに失敗しました"), "{out}");
+    }
+
+    #[test]
+    fn config_warning_lines_are_indented() {
+        // 前提の確認で設定のエラーが出ないときは、設定ファイルの節に注意として出す
+        let mut r = sample_report(
+            ConfigOutcome::AlreadyExists,
+            GitignoreOutcome::AlreadyPresent,
+        );
+        r.config_warning = Some("x を読めません: 1行目\n2行目\n直してください".into());
+        let out = render(&r);
+        assert!(
+            out.contains(
+                "  作りませんでした: .docs-plus/config.toml はすでにあります（上書きしません）\n  \
+                 注意: x を読めません: 1行目\n    2行目\n    直してください\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn audit_workflow_uses_public_branch() {
+        let yaml =
+            |b: &str| -> serde_json::Value { serde_saphyr::from_str(&audit_workflow(b)).unwrap() };
+        for b in ["main", "trunk", "release/v1", "1.0", "true", "it's", "a b"] {
+            assert_eq!(
+                yaml(b)["on"]["push"]["branches"],
+                serde_json::json!([b]),
+                "{b}"
+            );
+        }
+        assert!(
+            audit_workflow("trunk")
+                .lines()
+                .any(|l| l == "    branches: [trunk]")
+        );
+        assert!(
+            audit_workflow("1.0")
+                .lines()
+                .any(|l| l == "    branches: ['1.0']")
+        );
+        assert!(
+            audit_workflow("it's")
+                .lines()
+                .any(|l| l == "    branches: ['it''s']")
+        );
+    }
+
+    #[test]
     fn config_toml_quotes_values() {
         let d = Detected {
             docs_dir: "a\"b".into(),
             docs_dir_from: DocsDirFrom::Arg,
             public_branch: "x\\y".into(),
-            branch_from: BranchFrom::Default,
+            branch_from: BranchFrom::OriginHead,
         };
         let t: toml::Table = config_toml(&d).parse().unwrap();
         assert_eq!(t["docs"]["dirs"][0].as_str(), Some("a\"b"));
@@ -927,7 +1212,16 @@ mod tests {
         );
         assert_eq!(gitignore_addition(Some(&format!("a\n{l}\n"))), None);
         assert_eq!(gitignore_addition(Some(&format!("/{l}\n"))), None);
-        assert_eq!(gitignore_addition(Some(&format!("a\r\n  {l}  \r\n"))), None);
+        assert_eq!(gitignore_addition(Some(&format!("a\r\n{l}  \r\n"))), None);
+        // 行頭の空白は git が取り除かない（ルールとして効かない）ので、無いものとして足す
+        assert_eq!(
+            gitignore_addition(Some(&format!("a\r\n  {l}  \r\n"))),
+            Some(format!("{l}\r\n"))
+        );
+        assert_eq!(
+            gitignore_addition(Some(&format!("\t{l}\n"))),
+            Some(format!("{l}\n"))
+        );
         assert_eq!(gitignore_addition(Some(&format!("{l}\r"))), None);
         assert_eq!(
             gitignore_addition(Some(&format!("# {l}\n"))),
@@ -970,7 +1264,9 @@ mod tests {
             config,
             gitignore,
             docs_dir_arg_unused: false,
+            config_warning: None,
             ignore_warnings: Vec::new(),
+            public_branch: "main".into(),
             prereqs: ok_prereqs(),
         }
     }
@@ -1002,16 +1298,21 @@ mod tests {
             ConfigOutcome::Created(d),
             GitignoreOutcome::Appended,
         ));
-        for want in [
-            "作りました: .docs-plus/config.toml",
-            "文書フォルダ: documents/（自動で見つけました）",
-            "公開ブランチ: main（origin/HEAD が指すブランチ）",
-            "足しました:",
-            "コミットしてください",
-        ] {
-            assert!(out.contains(want), "{want} が無い:\n{out}");
-        }
-        assert!(out.ends_with('\n'));
+        // 前提の確認の節は prereq_lines のテストで見る。ここではその見出しまでを全文で比べる
+        let head = &out[..out.find("前提の確認:\n").unwrap() + "前提の確認:\n".len()];
+        assert_eq!(
+            head,
+            "docs+ init: /tmp/work\n\
+             \n\
+             設定ファイル:\n  \
+             作りました: .docs-plus/config.toml\n    \
+             文書フォルダ: documents/（自動で見つけました）\n    \
+             公開ブランチ: main（origin/HEAD が指すブランチ）\n  \
+             足しました: .gitignore に .docs-plus/config.local.toml\n  \
+             コミットしてください: .docs-plus/config.toml、.gitignore（.docs-plus/config.toml はチームで共通の設定です）\n\
+             \n\
+             前提の確認:\n"
+        );
     }
 
     #[test]
@@ -1020,9 +1321,18 @@ mod tests {
             ConfigOutcome::AlreadyExists,
             GitignoreOutcome::AlreadyPresent,
         ));
-        assert!(out.contains("すでにあります"), "{out}");
-        assert!(out.contains("足しませんでした"), "{out}");
-        assert!(!out.contains("コミットしてください"), "{out}");
+        // 前提の確認の節は prereq_lines のテストで見る。ここではその見出しまでを全文で比べる
+        let head = &out[..out.find("前提の確認:\n").unwrap() + "前提の確認:\n".len()];
+        assert_eq!(
+            head,
+            "docs+ init: /tmp/work\n\
+             \n\
+             設定ファイル:\n  \
+             作りませんでした: .docs-plus/config.toml はすでにあります（上書きしません）\n  \
+             足しませんでした: .gitignore にはすでに .docs-plus/config.local.toml があります\n\
+             \n\
+             前提の確認:\n"
+        );
     }
 
     #[test]
@@ -1031,8 +1341,12 @@ mod tests {
         let r = run(&ov(&repo.clone)).unwrap();
         assert_eq!(created(&r).docs_dir_from, DocsDirFrom::Default);
         let text = std::fs::read_to_string(repo.clone.join(CONFIG_FILE)).unwrap();
-        assert!(text.contains("# dirs = [\"documents\"]"), "{text}");
-        assert!(text.contains("自動で探します"), "{text}");
+        assert_eq!(text, config_toml(created(&r)));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 9, "{text}");
+        assert_eq!(lines[6], "# dirs = [\"documents\"]", "{text}");
+        assert_eq!(lines[8], "public_branch = \"main\"", "{text}");
+        assert!(text.ends_with("\"main\"\n"), "{text}");
         let t: toml::Table = text.parse().unwrap();
         assert!(t["docs"].as_table().unwrap().get("dirs").is_none());
         // dirs が無くても読め、自動判定が続く
@@ -1041,10 +1355,9 @@ mod tests {
         repo.commit_files(&[("Documents/a.md", "# a\n")], "docs");
         let cfg = Config::load(&ov(&repo.clone)).unwrap();
         assert_eq!(cfg.docs_dir, "Documents");
-        let out = render(&r);
-        assert!(
-            out.contains("見つからないので既定（設定には書かず、自動で探します）"),
-            "{out}"
+        assert_eq!(
+            render(&r).lines().nth(4),
+            Some("    文書フォルダ: 見つからないので既定（設定には書かず、自動で探します）")
         );
     }
 
@@ -1166,7 +1479,8 @@ mod tests {
         assert_eq!(
             prereqs_of(tmp.path()),
             Prereqs {
-                branch_from: PrereqBranchFrom::SharedConfig,
+                // origin/HEAD が無いので config.toml に public_branch は書かれず、既定の main で確かめる
+                branch_from: PrereqBranchFrom::Default,
                 commits: Commits::No,
                 local_public: false,
                 origin_public: false,
@@ -1393,13 +1707,13 @@ mod tests {
         let git_ = Git::discover(root).unwrap();
         // 何も無ければ origin/HEAD
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("main".into(), PrereqBranchFrom::OriginHead)
         );
         // 共通の設定
         write_cfg(root, CONFIG_FILE, "[docs]\npublic_branch = \"shared\"\n");
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("shared".into(), PrereqBranchFrom::SharedConfig)
         );
         // 人ごとの設定が優先
@@ -1409,7 +1723,7 @@ mod tests {
             "[docs]\npublic_branch = \"mine\"\n",
         );
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("mine".into(), PrereqBranchFrom::LocalConfig)
         );
         // どちらも Config::load の結果と一致する
@@ -1420,7 +1734,7 @@ mod tests {
         // 人ごとの設定が壊れた TOML なら共通の設定へ
         write_cfg(root, LOCAL_CONFIG_FILE, "これは = [壊れた\n");
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("shared".into(), PrereqBranchFrom::SharedConfig)
         );
         // 知らないキーがあっても値は拾える（Config::load は失敗する）
@@ -1432,14 +1746,14 @@ mod tests {
         write_cfg(root, LOCAL_CONFIG_FILE, "");
         assert!(Config::load(&ov(root)).is_err());
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("shared".into(), PrereqBranchFrom::SharedConfig)
         );
         // 空の値は自動判定（人ごとの空が共通の値より優先。Config::load と同じ）
         write_cfg(root, LOCAL_CONFIG_FILE, "[docs]\npublic_branch = \"  \"\n");
         write_cfg(root, CONFIG_FILE, "[docs]\npublic_branch = \"shared\"\n");
         assert_eq!(
-            resolve_public_branch(&git_),
+            prereq_public_branch(&git_),
             ("main".into(), PrereqBranchFrom::OriginHead)
         );
         assert_eq!(Config::load(&ov(root)).unwrap().public_branch, "main");

@@ -299,6 +299,58 @@ impl Git {
         )
     }
 
+    /// (名前, blob の OID) の並びから、トップレベルだけのツリーを作る（`mktree -z`）。
+    /// 作業ツリーにも index にも触らない。戻り値はツリーの OID。
+    pub fn mktree_blobs(&self, files: &[(&str, &str)]) -> Result<String> {
+        let mut input = Vec::new();
+        for (name, blob) in files {
+            if name.contains(['/', '\0', '\n']) {
+                return Err(Error::invalid(format!(
+                    "ツリーに入れられない名前です: {name:?}"
+                )));
+            }
+            input.extend_from_slice(format!("100644 blob {blob}\t{name}").as_bytes());
+            input.push(0);
+        }
+        let out = self.run_with(&["mktree", "-z"], Some(&input), &[])?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// ツリーからコミットを作る（`commit-tree`）。HEAD も ref も動かさない。
+    /// `local_only` なら作者・コミッターを固定の `docs+ <docs-plus@localhost>` にする
+    /// （利用者の git 設定に依存しない）。署名はしない。
+    pub fn commit_tree(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        local_only: bool,
+    ) -> Result<String> {
+        let mut args: Vec<&str> = vec!["commit-tree", tree, "--no-gpg-sign"];
+        for p in parents {
+            args.push("-p");
+            args.push(p);
+        }
+        args.push("-m");
+        args.push(message);
+        let fixed: [(&str, &OsStr); 4] = [
+            ("GIT_AUTHOR_NAME", OsStr::new("docs+")),
+            ("GIT_AUTHOR_EMAIL", OsStr::new("docs-plus@localhost")),
+            ("GIT_COMMITTER_NAME", OsStr::new("docs+")),
+            ("GIT_COMMITTER_EMAIL", OsStr::new("docs-plus@localhost")),
+        ];
+        let envs: &[(&str, &OsStr)] = if local_only { &fixed } else { &[] };
+        let out = self.run_with(&args, None, envs)?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// ref を `new` に更新する（`update-ref`）。`old` が Some なら今の値がそれと一致するときだけ、
+    /// None なら「まだ無い」ときだけ成功する（空文字を渡す）。
+    pub fn update_ref(&self, name: &str, new: &str, old: Option<&str>, reason: &str) -> Result<()> {
+        self.run(&["update-ref", "-m", reason, name, new, old.unwrap_or("")])?;
+        Ok(())
+    }
+
     /// `remote` の URL。
     pub fn remote_url(&self, remote: &str) -> Option<String> {
         self.config(&format!("remote.{remote}.url"))
@@ -308,6 +360,34 @@ impl Git {
     pub fn fetch(&self, remote: &str) -> Result<()> {
         self.run(&["fetch", "--prune", "--quiet", remote])?;
         Ok(())
+    }
+
+    /// 共通の祖先から `tip` 側で変わったパス。改名は削除と追加の両方を返す。
+    pub(crate) fn changed_paths_since_merge_base(
+        &self,
+        base: &str,
+        tip: &str,
+        dir: &str,
+    ) -> Result<Vec<String>> {
+        let range = format!("{base}...{tip}");
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &range,
+        ];
+        if !dir.is_empty() {
+            args.extend(["--", dir]);
+        }
+        let out = self.run(&args)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
     }
 }
 
@@ -343,14 +423,20 @@ pub(crate) mod testutil {
     impl TestRepo {
         /// main に1コミットある origin と、その clone を作る。
         pub fn new() -> Self {
+            Self::with_object_format("sha1")
+        }
+
+        /// オブジェクト形式（`sha1` か `sha256`）を指定して作る。
+        pub fn with_object_format(format: &str) -> Self {
+            let fmt = format!("--object-format={format}");
             let tmp = tempfile::tempdir().expect("tempdir");
             let origin = tmp.path().join("origin.git");
             let clone = tmp.path().join("work");
             git(
                 tmp.path(),
-                &["init", "-q", "--bare", "-b", "main", "origin.git"],
+                &["init", "-q", "--bare", &fmt, "-b", "main", "origin.git"],
             );
-            git(tmp.path(), &["init", "-q", "-b", "main", "work"]);
+            git(tmp.path(), &["init", "-q", &fmt, "-b", "main", "work"]);
             for (k, v) in [
                 ("user.name", "Test User"),
                 ("user.email", "test@example.com"),
@@ -429,5 +515,78 @@ mod tests {
                 .contains(&"documents".to_string())
         );
         assert!(git.resolve_commit("origin/none").is_none());
+    }
+
+    /// mktree → commit-tree → update-ref を通しで行い、HEAD・ブランチ・作業ツリーが動かないことを確かめる。
+    fn plumbing_roundtrip(repo: &TestRepo) {
+        let git = Git::discover(&repo.clone).unwrap();
+        let head_before = git.text(&["rev-parse", "HEAD"]).unwrap();
+        let branch_before = git.text(&["symbolic-ref", "HEAD"]).unwrap();
+        let status_before = git.text(&["status", "--porcelain"]).unwrap();
+
+        let blob = git.hash_object(b"{}\n", true).unwrap();
+        let tree = git
+            .mktree_blobs(&[("a.json", &blob), ("日本 語.json", &blob)])
+            .unwrap();
+        let names = git.top_level_names(&tree).unwrap();
+        assert_eq!(
+            names,
+            vec!["a.json".to_string(), "日本 語.json".to_string()]
+        );
+
+        let c1 = git.commit_tree(&tree, &[], "first", true).unwrap();
+        // 親が無い
+        assert_eq!(
+            git.text(&["rev-list", "--parents", "-n1", &c1]).unwrap(),
+            c1
+        );
+        assert_eq!(
+            git.text(&["log", "-1", "--format=%an <%ae>|%cn <%ce>", &c1])
+                .unwrap(),
+            "docs+ <docs-plus@localhost>|docs+ <docs-plus@localhost>"
+        );
+
+        let r = "refs/heads/docs-plus-analytics";
+        git.update_ref(r, &c1, None, "test: create").unwrap();
+        assert_eq!(git.resolve_commit(r).unwrap(), c1);
+        // 既にあるのに「まだ無い」指定は失敗
+        let c2 = git.commit_tree(&tree, &[&c1], "second", true).unwrap();
+        assert!(git.update_ref(r, &c2, None, "x").is_err());
+        // 前の値が違えば失敗
+        assert!(git.update_ref(r, &c2, Some(&head_before), "x").is_err());
+        assert_eq!(git.resolve_commit(r).unwrap(), c1);
+        // 前の値が合えば成功
+        git.update_ref(r, &c2, Some(&c1), "test: advance").unwrap();
+        assert_eq!(git.resolve_commit(r).unwrap(), c2);
+
+        assert_eq!(git.text(&["rev-parse", "HEAD"]).unwrap(), head_before);
+        assert_eq!(git.text(&["symbolic-ref", "HEAD"]).unwrap(), branch_before);
+        assert_eq!(git.text(&["status", "--porcelain"]).unwrap(), status_before);
+    }
+
+    #[test]
+    fn plumbing_creates_parentless_commit_and_ref() {
+        plumbing_roundtrip(&TestRepo::new());
+    }
+
+    #[test]
+    fn plumbing_works_with_sha256() {
+        let repo = TestRepo::with_object_format("sha256");
+        let git = Git::discover(&repo.clone).unwrap();
+        let head = git.text(&["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(head.len(), 64);
+        plumbing_roundtrip(&repo);
+    }
+
+    #[test]
+    fn commit_tree_non_local_uses_configured_identity() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let tree = git.mktree_blobs(&[]).unwrap();
+        let c = git.commit_tree(&tree, &[], "m", false).unwrap();
+        assert_eq!(
+            git.text(&["log", "-1", "--format=%an", &c]).unwrap(),
+            "Test User"
+        );
     }
 }

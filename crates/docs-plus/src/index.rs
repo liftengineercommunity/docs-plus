@@ -100,6 +100,11 @@ pub struct Index {
     pub skipped: Vec<Skipped>,
 }
 
+/// 文書フォルダ内の Markdown を対象にし、隠しファイルと隠しフォルダを外す。
+pub(crate) fn is_document_path(path: &str) -> bool {
+    path.to_lowercase().ends_with(".md") && !path.split('/').any(|part| part.starts_with('.'))
+}
+
 fn build_ignore(content: Option<&[u8]>) -> Gitignore {
     let mut b = GitignoreBuilder::new("");
     if let Some(c) = content {
@@ -153,10 +158,7 @@ impl Index {
             let Some(id) = e.path.strip_prefix(&prefix) else {
                 continue;
             };
-            if !e.is_file()
-                || !id.to_lowercase().ends_with(".md")
-                || id.split('/').any(|seg| seg.starts_with('.'))
-            {
+            if !e.is_file() || !is_document_path(id) {
                 continue;
             }
             if ignore.matched_path_or_any_parents(id, false).is_ignore() {

@@ -335,7 +335,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
         "get" => {
             let p: GetParams = parse(args)?;
             let (r, _) = dp.get(&p)?;
-            envelope(dp, serde_json::to_value(r)?, None)
+            let out = envelope(dp, serde_json::to_value(&r)?, None)?;
+            // 開いた文書の記録。失敗しても get の結果は変えない（warn ログだけ）。
+            dp.record_get(crate::analytics::Actor::Ai, &p, &r, crate::state::now_ms());
+            Ok(out)
         }
         "status" => {
             let (s, _) = dp.status()?;
@@ -616,7 +619,9 @@ pub fn serve(overrides: Overrides) -> Result<()> {
         .build()
         .map_err(|e| Error::internal(format!("非同期の実行環境を作れません: {e}")))?;
     rt.block_on(async move {
-        let service = Server::new(dp)
+        let server = Server::new(dp);
+        let dp_end = server.dp.clone();
+        let service = server
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーを起動できません: {e}")))?;
@@ -624,6 +629,11 @@ pub fn serve(overrides: Overrides) -> Result<()> {
             .waiting()
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーが止まりました: {e}")))?;
+        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。
+        let _ = tokio::task::spawn_blocking(move || {
+            dp_end.flush_pending(std::time::Duration::from_secs(10), crate::state::now_ms())
+        })
+        .await;
         Ok(())
     })
 }
