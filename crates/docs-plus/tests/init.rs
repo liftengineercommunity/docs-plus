@@ -1,6 +1,30 @@
 //! `docs-plus init` の振る舞い。issue のシナリオをそのままテストにする。
 mod common;
 
+#[test]
+fn init_は_mcp_の設定例を表示する() {
+    let sb = common::Sandbox::repo("main");
+    sb.write("documents/a.md", "# a\n");
+    sb.commit("init");
+
+    for config_message in ["作りました:", "すでにあります"] {
+        let output = sb.docs_plus(&["init"]);
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+
+        let (files, examples) = output.stdout.split_once("MCP を登録する").unwrap();
+        assert!(files.contains(config_message));
+        assert!(examples.contains("claude mcp add docs-plus -- docs-plus mcp\n"));
+        assert!(examples.contains("docs-plus mcp --repo /path/to/repo"));
+        let (_, examples) = examples.split_once(".mcp.json の設定例\n\n").unwrap();
+        let (json, _) = examples.split_once("\n\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(json).unwrap();
+        let server = &json["mcpServers"]["docs-plus"];
+        assert_eq!(server["command"], "docs-plus");
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+        assert!(!sb.work.join(".mcp.json").exists());
+    }
+}
+
 /// #16 init: 設定ファイルを作る
 mod 設定ファイルを作る {
     use crate::common::{Sandbox, count_lines};
