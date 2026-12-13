@@ -2,7 +2,7 @@
 mod common;
 
 #[test]
-fn init_は_mcp_の設定例を表示する() {
+fn init_は_mcp_と監査の設定例を表示する() {
     let sb = common::Sandbox::repo("main");
     sb.write("documents/a.md", "# a\n");
     sb.commit("init");
@@ -22,6 +22,25 @@ fn init_は_mcp_の設定例を表示する() {
         assert_eq!(server["command"], "docs-plus");
         assert_eq!(server["args"], serde_json::json!(["mcp"]));
         assert!(!sb.work.join(".mcp.json").exists());
+
+        let (_, workflow) = examples
+            .split_once(".github/workflows/docs-plus-audit.yml に置いてください。\n\n")
+            .unwrap();
+        let workflow: serde_json::Value = serde_saphyr::from_str(workflow).unwrap();
+        assert!(workflow["on"].get("pull_request").is_some());
+        assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
+        let steps = workflow["jobs"]["audit"]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["with"]["fetch-depth"], 0);
+        let install = steps[1]["run"].as_str().unwrap();
+        assert!(install.contains("case \"$DOCS_PLUS_INSTALL\" in"));
+        assert!(install.contains("cargo +stable install --git"));
+        assert!(install.contains("/releases/$release/$DOCS_PLUS_ASSET"));
+        assert_eq!(steps[2]["run"], "docs-plus audit");
+        assert!(
+            !sb.work
+                .join(".github/workflows/docs-plus-audit.yml")
+                .exists()
+        );
     }
 }
 

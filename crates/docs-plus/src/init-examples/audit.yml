@@ -1,0 +1,57 @@
+name: docs-plus audit
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # build はソースからインストール、binary は Releases から取得
+  DOCS_PLUS_INSTALL: build
+  DOCS_PLUS_REPOSITORY: liftengineercommunity/docs-plus
+  # タグ（例 v0.1.0）。空なら既定ブランチからビルド、または最新リリースを取得
+  DOCS_PLUS_VERSION: ""
+  # 仮のファイル名。公開された Linux x86_64 向け実行ファイルの名前に合わせる
+  DOCS_PLUS_ASSET: docs-plus-linux-x86_64
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install docs-plus
+        shell: bash
+        run: |
+          repository="https://github.com/${DOCS_PLUS_REPOSITORY}"
+          case "$DOCS_PLUS_INSTALL" in
+            build)
+              tag=()
+              if [[ -n "$DOCS_PLUS_VERSION" ]]; then
+                tag=(--tag "$DOCS_PLUS_VERSION")
+              fi
+              rustup update stable
+              cargo +stable install --git "$repository" --locked "${tag[@]}" docs-plus
+              ;;
+            binary)
+              release="latest/download"
+              if [[ -n "$DOCS_PLUS_VERSION" ]]; then
+                release="download/${DOCS_PLUS_VERSION}"
+              fi
+              mkdir -p "$RUNNER_TEMP/docs-plus-bin"
+              bin="$RUNNER_TEMP/docs-plus-bin/docs-plus"
+              curl --fail --silent --show-error --location \
+                "$repository/releases/$release/$DOCS_PLUS_ASSET" --output "$bin"
+              chmod +x "$bin"
+              printf '%s\n' "$RUNNER_TEMP/docs-plus-bin" >> "$GITHUB_PATH"
+              ;;
+            *)
+              echo "DOCS_PLUS_INSTALL must be build or binary" >&2
+              exit 1
+              ;;
+          esac
+      - name: Audit documents
+        run: docs-plus audit
