@@ -711,7 +711,8 @@ mod tests {
         let args = |v: Value| v.as_object().unwrap().clone();
         let v = call(&dp, "search", &args(json!({ "query": "当番" }))).unwrap();
         assert_eq!(v["result"]["hits"][0]["path"], "a.md");
-        assert_eq!(v["as_of"]["fetch_status"], "not_yet");
+        // 読むツールの前で lazy fetch する（SPEC 5.4）
+        assert_eq!(v["as_of"]["fetch_status"], "ok");
         assert!(v["next_step"].is_string());
 
         let v = call(&dp, "status", &args(json!({}))).unwrap();
