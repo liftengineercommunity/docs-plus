@@ -41,8 +41,13 @@ impl DesktopCore {
 }
 
 fn startup_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
-    core.fetch()?;
-    core.status()
+    let fetch_error = core.fetch().err();
+    let (status, mut as_of) = core.status()?;
+    if let Some(error) = fetch_error {
+        as_of.fetch_status = "failed";
+        as_of.fetch_error = Some(error.message);
+    }
+    Ok((status, as_of))
 }
 
 fn search_docs(core: &DocsPlus, query: String) -> CoreResult<(SearchResult, AsOf)> {
