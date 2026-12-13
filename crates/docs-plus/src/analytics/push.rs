@@ -1126,6 +1126,34 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn lazy_fetch_は_main_に_push_しない() {
+        // D78: 読み取りのついでの fetch では記録を送らない（送るのは書き込み系と sync）
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        // 最後の fetch を 10 分前にして、lazy fetch が走るようにする
+        let old = crate::state::now_ms() - 10 * 60_000;
+        dp.with_conn(|c| {
+            c.execute(
+                "UPDATE fetch_state SET finished_at_ms = ?1, last_success_at_ms = ?1",
+                [old],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = git(&repo.origin, &["rev-parse", "main"]);
+        assert!(matches!(
+            dp.lazy_fetch().unwrap(),
+            crate::lazy_fetch::LazyFetch::Fetched
+        ));
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
+        assert_eq!(
+            load_push_state(&dp.cfg.state_dir().unwrap()),
+            PushState::default()
+        );
+    }
+
+    #[test]
     fn push_できなくても記録は消えず_検索と_get_は動く() {
         let repo = repo();
         let dp = open(&repo);
