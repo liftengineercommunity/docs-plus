@@ -1,14 +1,15 @@
 import { Fragment, useState } from "react";
 import { searchDocuments } from "./api";
-import type { AsOf, SearchResult } from "./api";
+import type { AsOf, OpenDocument, SearchResult } from "./api";
 import { Freshness, Notice, Tags } from "./presentation";
 import { useRequest } from "./useRequest";
 
 interface SearchViewProps {
   asOf: AsOf;
+  openDocument: OpenDocument;
 }
 
-export default function SearchView({ asOf }: SearchViewProps) {
+export default function SearchView({ asOf, openDocument }: SearchViewProps) {
   const [searchText, setSearchText] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState<{ query: string } | null>(null);
   const search = useRequest(submittedSearch, searchDocuments);
@@ -39,13 +40,13 @@ export default function SearchView({ asOf }: SearchViewProps) {
       {search.status === "error" && <Notice error={search.message} />}
       <Freshness asOf={search.status === "success" ? search.data.asOf : asOf} />
       {search.status === "success" && (
-        <SearchResults result={search.data.result} />
+        <SearchResults result={search.data.result} openDocument={openDocument} />
       )}
     </>
   );
 }
 
-function SearchResults({ result }: { result: SearchResult }) {
+function SearchResults({ result, openDocument }: { result: SearchResult; openDocument: OpenDocument }) {
   if (result.hits.length === 0) return <p role="status">見つかりませんでした</p>;
 
   return (
@@ -54,7 +55,9 @@ function SearchResults({ result }: { result: SearchResult }) {
       <ul className="entries">
         {result.hits.map((hit) => (
           <li key={hit.path}>
-            <h3 className="result-title">{hit.title}</h3>
+            <button type="button" className="text-button" onClick={() => openDocument(hit.path)}>
+              {hit.title}
+            </button>
             <code className="path">{hit.path}</code>
             <p>{hit.summary}</p>
             <Tags tags={hit.tags} />
