@@ -22,6 +22,23 @@ export interface Status {
   };
 }
 
+interface DocSummary {
+  path: string;
+  title: string;
+  tags: string[];
+  summary: string;
+  updated_at?: number;
+}
+
+interface SearchHit extends DocSummary {
+  excerpt?: { text: string; hit: boolean }[];
+}
+
+export interface SearchResult {
+  hits: SearchHit[];
+  has_more: boolean;
+}
+
 let startupStatus: Promise<{ status: Status; asOf: AsOf }> | undefined;
 
 export function loadStartupStatus() {
@@ -29,4 +46,9 @@ export function loadStartupStatus() {
   startupStatus ??= invoke<[Status, AsOf]>("status")
     .then(([status, asOf]) => ({ status, asOf }));
   return startupStatus;
+}
+
+export async function searchDocuments({ query }: { query: string }) {
+  const [result, asOf] = await invoke<[SearchResult, AsOf]>("search", { query });
+  return { result, asOf };
 }

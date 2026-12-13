@@ -28,7 +28,17 @@ h1 { font-size: 1.6rem; font-weight: 750; color: var(--accent); }
 h2 { font-size: 1.35rem; line-height: 1.35; margin-bottom: 0.85rem; }
 h3 { font-size: 1rem; margin-block: 1.25rem 0.55rem; }
 p + p { margin-top: 0.5rem; }
-.repo { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+.repo, .path { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+
+nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 0.6rem; }
+nav button {
+  padding: 0.6rem 0.3rem;
+  background: none;
+  color: var(--muted);
+  border: 0;
+  border-bottom: 2px solid transparent;
+}
+nav button[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 650; }
 
 .freshness {
   display: flex;
@@ -65,3 +75,35 @@ p + p { margin-top: 0.5rem; }
 .stats dt { color: var(--muted); font-size: 0.82rem; }
 .stats dd { margin: 0; font-size: 1.05rem; font-weight: 650; overflow-wrap: anywhere; }
 .origin-summary { padding-left: 1.3rem; margin-block: 0; }
+
+.field { margin-bottom: 1rem; }
+.field label { display: block; color: var(--muted); font-size: 0.86rem; margin-bottom: 0.3rem; }
+.field div { display: flex; gap: 0.55rem; }
+.field input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #9aac9f;
+  border-radius: 0.45rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--surface);
+  color: inherit;
+}
+.field button {
+  padding: 0.5rem 1.1rem;
+  border: 0;
+  border-radius: 0.45rem;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 650;
+}
+
+.entries, .tags { list-style: none; padding: 0; }
+.entries { margin: 0.7rem 0; border-top: 1px solid var(--line); }
+.entries > li { padding: 0.65rem 0; border-bottom: 1px solid var(--line); }
+.entries p { margin-top: 0.25rem; overflow-wrap: anywhere; }
+.path { display: block; }
+.tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-block: 0.45rem; font-size: 0.8rem; }
+.tags li { padding-inline: 0.5rem; background: var(--accent-light); color: var(--accent); border-radius: 0.25rem; }
+.result-title { margin: 0; color: var(--accent); }
+.excerpt { color: var(--muted); }
+mark { padding-inline: 0.08em; background: #ffea91; color: #302810; }

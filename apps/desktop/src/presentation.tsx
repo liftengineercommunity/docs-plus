@@ -28,3 +28,11 @@ export function Freshness({ asOf }: { asOf: AsOf }) {
     </>
   );
 }
+
+export function Tags({ tags }: { tags: string[] }) {
+  return tags.length > 0 && (
+    <ul className="tags" aria-label="タグ">
+      {tags.map((tag) => <li key={tag}>{tag}</li>)}
+    </ul>
+  );
+}
