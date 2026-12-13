@@ -51,14 +51,15 @@ impl DocsPlus {
         if !is_due(&self.with_conn(state::fetch_state)?, now) {
             return Ok(LazyFetch::Fresh);
         }
-        let Some(_lock) = WriteLock::try_acquire(&self.cfg.state_dir()?)? else {
+        let Some(lock) = WriteLock::try_acquire(&self.cfg.state_dir()?)? else {
             return Ok(LazyFetch::Locked);
         };
         // ロックを待つ間に、別の docs+ が fetch を済ませたかもしれない
         if !is_due(&self.with_conn(state::fetch_state)?, now) {
             return Ok(LazyFetch::Fresh);
         }
-        self.fetch_origin()?;
+        // 読み取りのついでの fetch なので、検索の記録の push はしない（D78。push は書き込み系と sync で行う）
+        self.fetch_origin_with(&lock, now, false)?;
         Ok(LazyFetch::Fetched)
     }
 }
