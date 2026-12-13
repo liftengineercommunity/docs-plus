@@ -25,6 +25,7 @@ docs-plus list --newest                # 更新が新しい順の一覧
 docs-plus get ops/oncall.md --section 連絡
 docs-plus audit                        # 作法・リンク切れ・表記ゆれ。問題があれば終了コード 1
 docs-plus sync --dry-run               # ローカルの公開ブランチを origin に ff-only で進められるか（--dry-run を外すと進める）
+docs-plus star ops/oncall.md           # 自分用のスターを付ける（unstar で外す・stars で一覧）
 ```
 
 どのコマンドも `--json` で MCP と同じ形（`as_of` と `result`）を出します。
@@ -72,7 +73,7 @@ analytics = false
 
 - 読ませない文書は、文書フォルダ直下の `.docsplusignore` に gitignore と同じ書き方で書きます。
 - 消すほどではないが目立たせたくない文書は、frontmatter に `status: archived` を付けます（`--include-archived` のときだけ出ます）。
-- ローカルの状態は `.git/docs-plus/` に置きます（リポジトリには入りません）。fetch の状態は `state.sqlite3`、判断待ちの食い違いは `conflicts/<id>.yml` です。
+- ローカルの状態は `.git/docs-plus/` に置きます（リポジトリには入りません）。fetch の状態とスターは `state.sqlite3`（スターだけは Git から作り直せないので、消すと失われます）、判断待ちの食い違いは `conflicts/<id>.yml` です。
 
 ## 文書の形
 
