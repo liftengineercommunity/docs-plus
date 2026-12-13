@@ -62,7 +62,7 @@ impl DocsPlus {
             Ok(d) => d,
             Err(e) => return fail(e.to_string()),
         };
-        match WriteLock::try_acquire(&dir, RECORD_LOCK_WAIT) {
+        match WriteLock::acquire_within(&dir, RECORD_LOCK_WAIT) {
             Ok(Some(lock)) => match self.write_pending_locked(&lock, now_ms) {
                 Ok(outcome) => outcome,
                 Err(e) => fail(e.to_string()),
@@ -87,7 +87,7 @@ impl DocsPlus {
             Ok(d) => d,
             Err(e) => return fail(e.to_string()),
         };
-        match WriteLock::try_acquire(&dir, wait) {
+        match WriteLock::acquire_within(&dir, wait) {
             Ok(Some(lock)) => match self.write_pending_locked(&lock, now_ms) {
                 Ok(outcome) => outcome,
                 Err(e) => fail(e.to_string()),

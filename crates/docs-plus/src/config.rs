@@ -223,6 +223,27 @@ impl Config {
         self.git.resolve_commit(&local).map(|oid| (local, oid))
     }
 
+    /// 画面を開く前に、読み取り対象に文書フォルダがあることを確かめる。
+    pub fn ensure_docs_dir(&self) -> Result<()> {
+        if self.docs_dir.is_empty() {
+            return Ok(());
+        }
+        let exists = match self.read_ref() {
+            Some((_, commit)) => self
+                .git
+                .text(&["cat-file", "-t", &format!("{commit}:{}", self.docs_dir)])
+                .is_ok_and(|kind| kind == "tree"),
+            None => self.git.root().join(&self.docs_dir).is_dir(),
+        };
+        if exists {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "文書フォルダ「{}」が見つかりません。対象のリポジトリや設定を確認してください。",
+            self.docs_dir
+        )))
+    }
+
     /// ローカルの公開ブランチの ref（`refs/heads/<公開ブランチ>`）。
     pub fn local_public_ref(&self) -> String {
         format!("refs/heads/{}", self.public_branch)
