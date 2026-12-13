@@ -66,6 +66,11 @@ fn init_prints_audit_workflow_example() {
             workflow["on"].get("pull_request").is_some(),
             "pull_request トリガーがありません"
         );
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"])
+        );
+        assert!(workflow["on"].get("workflow_dispatch").is_some());
         assert_eq!(workflow["env"]["DOCS_PLUS_INSTALL"], "build");
         assert_eq!(workflow["permissions"]["contents"], "read");
 
@@ -87,8 +92,8 @@ fn init_prints_audit_workflow_example() {
         let steps = audit["steps"]
             .as_array()
             .expect("監査ジョブの実行手順がありません");
-        let [checkout, install_step, audit_step] = steps.as_slice() else {
-            panic!("チェックアウト、インストール、監査の3手順が必要です");
+        let [checkout, prepare, cache, install_step, audit_step] = steps.as_slice() else {
+            panic!("チェックアウト、準備、キャッシュ、インストール、監査の手順が必要です");
         };
         assert!(
             checkout["uses"]
@@ -98,15 +103,45 @@ fn init_prints_audit_workflow_example() {
         );
         assert_eq!(checkout["with"]["fetch-depth"], 0);
         assert_eq!(checkout["with"]["persist-credentials"], false);
+        assert_eq!(prepare["id"], "prepare");
+        assert!(prepare["run"].as_str().unwrap().contains("git ls-remote"));
+
+        assert!(
+            cache["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/cache@")
+        );
+        assert_eq!(
+            cache["if"],
+            "env.DOCS_PLUS_INSTALL == 'build' && runner.environment == 'github-hosted'"
+        );
+        assert_eq!(
+            cache["with"]["path"],
+            "${{ steps.prepare.outputs.root }}/bin/docs-plus"
+        );
+        assert!(
+            cache["with"]["key"]
+                .as_str()
+                .unwrap()
+                .ends_with("${{ steps.prepare.outputs.revision }}")
+        );
+        assert!(cache["with"].get("restore-keys").is_none());
+        assert_eq!(
+            install_step["if"],
+            "env.DOCS_PLUS_INSTALL != 'build' || steps.cache.outputs.cache-hit != 'true'"
+        );
+
         let install = install_step["run"]
             .as_str()
             .expect("docs-plus をインストールするスクリプトがありません");
         assert!(install.contains("case \"$DOCS_PLUS_INSTALL\" in"));
         assert!(install.contains("cargo +stable install --git"));
-        assert!(install.contains("--root \"$install_root\""));
+        assert!(install.contains("--rev \"$DOCS_PLUS_REVISION\""));
+        assert!(install.contains("--root \"$INSTALL_ROOT\""));
         assert!(install.contains("/releases/$release/$DOCS_PLUS_ASSET"));
-        assert!(install.contains(">> \"$GITHUB_PATH\""));
-        assert_eq!(audit_step["run"], "docs-plus audit");
+        assert_eq!(audit_step["if"], "github.event_name == 'pull_request'");
+        assert_eq!(audit_step["run"], "\"$INSTALL_ROOT/bin/docs-plus\" audit");
         assert!(
             !sandbox
                 .work
