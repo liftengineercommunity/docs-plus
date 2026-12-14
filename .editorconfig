@@ -1,0 +1,7 @@
+# エディタの設定（改行は .gitattributes と同じく LF）
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
