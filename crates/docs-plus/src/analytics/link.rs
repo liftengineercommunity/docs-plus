@@ -5,7 +5,7 @@
 
 use crate::app::DocsPlus;
 use crate::rules::{loggable_query, query_has_secret};
-use crate::search::{SearchParams, SearchResult, split_labels};
+use crate::search::{Rank, SearchParams, SearchResult, split_labels};
 use crate::text::normalize_query;
 
 use super::LINK_WINDOW_MS;
@@ -15,26 +15,21 @@ use super::LINK_WINDOW_MS;
 pub struct LastSearch {
     /// 保存してよい検索語の正規形。ラベルだけ・秘密情報・長すぎは None（結びつけない）。
     pub query: Option<String>,
-    /// 検索の条件（元の検索語・絞り込み・並べ方。offset は除く）。ページ送りの続きかを見分ける
-    pub scope: String,
+    /// 検索の条件。ページ送りの続きかを見分ける
+    pub scope: SearchScope,
     pub paths: Vec<String>,
     pub at_ms: i64,
 }
 
-/// ページ送りの続きかを見分けるための、offset を除いた検索の条件。
-fn search_scope(p: &SearchParams) -> String {
-    let f = &p.filters;
-    format!(
-        "{:?}",
-        (
-            &p.query,
-            &f.tags,
-            &f.folder,
-            f.include_archived,
-            f.limit,
-            p.rank
-        )
-    )
+/// ページ送りの続きかを見分けるための、検索の条件（元の検索語・絞り込み・並べ方。offset は除く）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchScope {
+    pub query: String,
+    pub tags: Vec<String>,
+    pub folder: Option<String>,
+    pub include_archived: bool,
+    pub limit: Option<usize>,
+    pub rank: Rank,
 }
 
 /// 検索語を保存用の正規形にする。
@@ -73,7 +68,15 @@ impl DocsPlus {
         if !self.cfg.analytics {
             return;
         }
-        let scope = search_scope(p);
+        let f = &p.filters;
+        let scope = SearchScope {
+            query: p.query.clone(),
+            tags: f.tags.clone(),
+            folder: f.folder.clone(),
+            include_archived: f.include_archived,
+            limit: f.limit,
+            rank: p.rank,
+        };
         let paths = r.hits.iter().map(|h| h.doc.path.clone());
         match self.analytics().last_search.lock() {
             Ok(mut slot) => match slot.as_mut() {
@@ -115,7 +118,7 @@ mod tests {
     fn ls(query: Option<&str>, at_ms: i64) -> LastSearch {
         LastSearch {
             query: query.map(str::to_string),
-            scope: String::new(),
+            scope: SearchScope::default(),
             paths: vec!["spec/payment-errors.md".into()],
             at_ms,
         }
@@ -138,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn length_counts_normalized_chars() {
+    fn length_counts_words_without_labels_before_dedup() {
         assert_eq!(
             query_key(&"あ".repeat(64)).map(|k| k.chars().count()),
             Some(64)
@@ -172,13 +175,17 @@ mod tests {
         assert_eq!(query_key(&format!("エラー ghp_{half} {rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half} {rest} エラー")), None);
         assert_eq!(query_key(&format!("{rest} ghp_{half} {rest} エラー")), None);
+        // 4 つ以上に分けても保存しない。
+        let quarter = "a1B2a1B2a";
+        let four = format!("ghp_{quarter} {quarter} {quarter} {quarter}");
+        assert_eq!(query_key(&four), None);
+        assert_eq!(query_key(&format!("エラー {four} 決済")), None);
         // 普通の複数語は今までどおり保存できる。
         assert_eq!(query_key("決済 エラー"), Some("エラー 決済".into()));
-        // 普通の語どうしがつながって、秘密情報のパターンに当たることはない。
-        assert_eq!(
-            query_key("sk-ant api key rotation policy"),
-            Some("api key policy rotation sk-ant".into())
-        );
+        // 隣り合う語をつなぐので、普通の語どうしがパターンに当たることもある。
+        // 誤検出は記録が落ちるだけなので、秘密情報を残さないほうを優先している。
+        assert_eq!(query_key("sk-ant api key rotation policy"), None);
+        assert_eq!(query_key("sk-ant-api03 format documentation"), None);
     }
 
     #[test]

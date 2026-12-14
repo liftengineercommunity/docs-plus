@@ -242,9 +242,13 @@ pub fn find_secrets(field: &str, value: &str) -> Vec<SecretHit> {
 
 /// 検索語に秘密情報らしきものがあるか。
 ///
-/// 空白や `[ ]` で分けて書かれた秘密情報も拾うため、隣り合う 2〜3 語をつないだ形も調べる。
-/// 全部の語をつなぐと、前後の普通の語と地続きになって `\b` が成り立たず取り逃がしたり、
-/// 普通の語どうしがつながってパターンに当たったりするので、つなぐのは隣り合う語どうしに限る。
+/// 空白や `[ ]` で分けて書かれた秘密情報も拾うため、隣り合う語の並び（2 語から全部の語まで）を
+/// つないだ形も調べる。全部の語をつなぐだけだと、前後の普通の語と地続きになって `\b` が成り立たず
+/// 取り逃がすので、途中で切った並びも調べる（語は 64 文字までなので数は少ない）。
+///
+/// Why not 誤検出を減らす: 普通の語どうしがつながってパターンに当たることがある
+/// （例: `sk-ant api key rotation policy`）。誤検出は検索語の記録が落ちるだけなので、
+/// 秘密情報を残さないほうを優先する。間に別の語を挟んで分けたもの（`ghp_<前半> エラー <後半>`）は拾えない。
 pub fn query_has_secret(query: &str) -> bool {
     let hit = |s: &str| !find_secrets("query", s).is_empty();
     if hit(query) {
@@ -254,7 +258,7 @@ pub fn query_has_secret(query: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
         .filter(|w| !w.is_empty())
         .collect();
-    (2..=3).any(|n| words.windows(n).any(|w| hit(&w.concat())))
+    (2..=words.len()).any(|n| words.windows(n).any(|w| hit(&w.concat())))
 }
 
 /// 検索語を記録してよいか（改行を含むもの・秘密情報らしきもの・長すぎるものは記録しない）。
