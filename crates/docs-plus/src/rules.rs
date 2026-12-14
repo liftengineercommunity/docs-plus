@@ -240,9 +240,28 @@ pub fn find_secrets(field: &str, value: &str) -> Vec<SecretHit> {
     hits
 }
 
-/// 検索語を記録してよいか（秘密情報らしきものや、長すぎるものは記録しない）。
+/// 検索語に秘密情報らしきものがあるか。
+///
+/// 空白や `[ ]` で分けて書かれた秘密情報も拾うため、隣り合う 2〜3 語をつないだ形も調べる。
+/// 全部の語をつなぐと、前後の普通の語と地続きになって `\b` が成り立たず取り逃がしたり、
+/// 普通の語どうしがつながってパターンに当たったりするので、つなぐのは隣り合う語どうしに限る。
+pub fn query_has_secret(query: &str) -> bool {
+    let hit = |s: &str| !find_secrets("query", s).is_empty();
+    if hit(query) {
+        return true;
+    }
+    let words: Vec<&str> = query
+        .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .filter(|w| !w.is_empty())
+        .collect();
+    (2..=3).any(|n| words.windows(n).any(|w| hit(&w.concat())))
+}
+
+/// 検索語を記録してよいか（改行を含むもの・秘密情報らしきもの・長すぎるものは記録しない）。
 pub fn loggable_query(query: &str) -> bool {
-    query.chars().count() <= QUERY_LOG_MAX_CHARS && find_secrets("query", query).is_empty()
+    query.chars().count() <= QUERY_LOG_MAX_CHARS
+        && !query.contains(['\n', '\r'])
+        && !query_has_secret(query)
 }
 
 #[cfg(test)]

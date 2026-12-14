@@ -660,13 +660,23 @@ mod tests {
     }
 
     fn search(dp: &DocsPlus, q: &str, now_ms: i64) -> crate::search::SearchResult {
-        let (r, _) = dp
-            .search(&crate::search::SearchParams {
+        search_with(
+            dp,
+            crate::search::SearchParams {
                 query: q.into(),
                 ..Default::default()
-            })
-            .unwrap();
-        dp.remember_search(q, &r, now_ms);
+            },
+            now_ms,
+        )
+    }
+
+    fn search_with(
+        dp: &DocsPlus,
+        p: crate::search::SearchParams,
+        now_ms: i64,
+    ) -> crate::search::SearchResult {
+        let (r, _) = dp.search(&p).unwrap();
+        dp.remember_search(&p, &r, now_ms);
         r
     }
 
@@ -724,7 +734,10 @@ mod tests {
         let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
         dp.record_get(Actor::Ai, &p, &g, NOW + 60_000);
         let json = log_json(&repo);
-        assert!(json.contains("spec/payment-errors.md"), "{json}");
+        assert_eq!(
+            day_json(&repo, "ai")["open"],
+            serde_json::json!(["spec/payment-errors.md"])
+        );
         assert!(
             !json.contains(&token) && !json.contains(&token.to_lowercase()),
             "{json}"
@@ -797,5 +810,95 @@ mod tests {
                 && d["ai"]["open"] == serde_json::json!(["spec/payment-errors.md"])
         });
         assert!(found, "{v}");
+    }
+
+    #[test]
+    fn paging_keeps_earlier_pages() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let page = |offset: Option<usize>| crate::search::SearchParams {
+            query: "要約".into(),
+            filters: crate::search::Filters {
+                limit: Some(1),
+                offset,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = search_with(&dp, page(None), NOW);
+        let second = search_with(&dp, page(Some(1)), NOW + 1000);
+        assert_eq!(first.hits.len(), 1);
+        assert_eq!(second.hits.len(), 1);
+        let p1 = first.hits[0].doc.path.clone();
+        let p2 = second.hits[0].doc.path.clone();
+        assert_ne!(p1, p2);
+        // 1 ページ目にあった文書も、2 ページ目の文書も結びつく
+        let (p, g) = get(&dp, &[p1.as_str(), p2.as_str()], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
+        let mut want = vec![p1, p2];
+        want.sort();
+        assert_eq!(
+            day_json(&repo, "ai")["search_open"],
+            serde_json::json!({ "要約": want })
+        );
+    }
+
+    #[test]
+    fn offset_with_other_conditions_replaces() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        // 別の検索語で offset つき: ページ送りの続きではないので置き換える
+        search_with(
+            &dp,
+            crate::search::SearchParams {
+                query: "当番".into(),
+                filters: crate::search::Filters {
+                    offset: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            NOW + 1000,
+        );
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
+        assert_eq!(day_json(&repo, "ai")["search_open"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn failed_mcp_search_forgets_the_last_search() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let args = |v: serde_json::Value| v.as_object().unwrap().clone();
+        crate::mcp::call(
+            &dp,
+            "search",
+            &args(serde_json::json!({ "query": "決済 エラー" })),
+        )
+        .unwrap();
+        assert!(dp.analytics().last_search.lock().unwrap().is_some());
+        // 引数が読めない search は失敗し、直前の検索を消す
+        // （索引を読めずに失敗したときも同じ経路で消す。テストでは起こしにくいので引数で確かめる）
+        assert!(
+            crate::mcp::call(
+                &dp,
+                "search",
+                &args(serde_json::json!({ "query": "当番", "rank": "unknown" })),
+            )
+            .is_err()
+        );
+        assert!(dp.analytics().last_search.lock().unwrap().is_none());
+        mcp_get(
+            &dp,
+            serde_json::json!({ "paths": ["spec/payment-errors.md"] }),
+        );
+        let v: serde_json::Value = serde_json::from_str(&log_json(&repo)).unwrap();
+        let linked = v["days"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|d| d["ai"]["search_open"] != serde_json::json!({}));
+        assert!(!linked, "{v}");
     }
 }

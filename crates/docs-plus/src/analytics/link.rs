@@ -4,8 +4,8 @@
 //! 「その検索語から開いた」として記録する。保存する検索語は `[ラベル]` を除いた正規形。
 
 use crate::app::DocsPlus;
-use crate::rules::{QUERY_LOG_MAX_CHARS, find_secrets};
-use crate::search::{SearchResult, split_labels};
+use crate::rules::{loggable_query, query_has_secret};
+use crate::search::{SearchParams, SearchResult, split_labels};
 use crate::text::normalize_query;
 
 use super::LINK_WINDOW_MS;
@@ -15,34 +15,41 @@ use super::LINK_WINDOW_MS;
 pub struct LastSearch {
     /// 保存してよい検索語の正規形。ラベルだけ・秘密情報・長すぎは None（結びつけない）。
     pub query: Option<String>,
+    /// 検索の条件（元の検索語・絞り込み・並べ方。offset は除く）。ページ送りの続きかを見分ける
+    pub scope: String,
     pub paths: Vec<String>,
     pub at_ms: i64,
+}
+
+/// ページ送りの続きかを見分けるための、offset を除いた検索の条件。
+fn search_scope(p: &SearchParams) -> String {
+    let f = &p.filters;
+    format!(
+        "{:?}",
+        (
+            &p.query,
+            &f.tags,
+            &f.folder,
+            f.include_archived,
+            f.limit,
+            p.rank
+        )
+    )
 }
 
 /// 検索語を保存用の正規形にする。
 ///
 /// `[ラベル]` を除いた語を `normalize_query` にかける。ラベルだけなら None。
-/// 秘密情報は元の語と正規形の両方で調べ（正規形は小文字なので、大文字のパターンを逃す）、
-/// 64 文字は正規形で数える。
+/// 記録してよいかの判定は `loggable_query` に任せる（上限の 64 文字は、ラベルを除いた語を
+/// 重複を除く前の形で数える）。ラベルの中の秘密情報も拾うため、元の語も調べる。
+/// ラベルを除いた語のほうは、`[x]` で分けた秘密情報が `loggable_query` の中でつながる。
 pub fn query_key(raw: &str) -> Option<String> {
     let (rest, _labels) = split_labels(raw);
+    if !loggable_query(&rest) || raw.contains(['\n', '\r']) || query_has_secret(raw) {
+        return None;
+    }
     let key = normalize_query(&rest);
-    if key.is_empty() || key.chars().count() > QUERY_LOG_MAX_CHARS {
-        return None;
-    }
-    // 改行や [ラベル] で分かれた秘密情報も拾うため、空白とラベルを除いてつないだ形にも検出をかける。
-    let joined: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
-    let raw_joined: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if raw.contains(['\n', '\r'])
-        || !find_secrets("query", raw).is_empty()
-        || !find_secrets("query", &rest).is_empty()
-        || !find_secrets("query", &key).is_empty()
-        || !find_secrets("query", &joined).is_empty()
-        || !find_secrets("query", &raw_joined).is_empty()
-    {
-        return None;
-    }
-    Some(key)
+    (!key.is_empty()).then_some(key)
 }
 
 impl LastSearch {
@@ -58,18 +65,44 @@ impl LastSearch {
 }
 
 impl DocsPlus {
-    /// search の結果を覚える（前の検索は置き換える）。`[user] analytics = false` なら覚えない。
-    pub fn remember_search(&self, raw_query: &str, r: &SearchResult, now_ms: i64) {
+    /// search の結果を覚える。`[user] analytics = false` なら覚えない。
+    ///
+    /// 前の検索は置き換える。ただし、条件が同じで offset だけ違う search（ページ送りの続き）なら、
+    /// 前のページの結果を残したまま足し込む（前のページの文書を get しても結びつくように）。
+    pub fn remember_search(&self, p: &SearchParams, r: &SearchResult, now_ms: i64) {
         if !self.cfg.analytics {
             return;
         }
-        let last = LastSearch {
-            query: query_key(raw_query),
-            paths: r.hits.iter().map(|h| h.doc.path.clone()).collect(),
-            at_ms: now_ms,
-        };
+        let scope = search_scope(p);
+        let paths = r.hits.iter().map(|h| h.doc.path.clone());
         match self.analytics().last_search.lock() {
-            Ok(mut slot) => *slot = Some(last),
+            Ok(mut slot) => match slot.as_mut() {
+                Some(last) if r.offset > 0 && last.scope == scope => {
+                    for path in paths {
+                        if !last.paths.contains(&path) {
+                            last.paths.push(path);
+                        }
+                    }
+                    last.at_ms = now_ms;
+                }
+                _ => {
+                    *slot = Some(LastSearch {
+                        query: query_key(&p.query),
+                        scope,
+                        paths: paths.collect(),
+                        at_ms: now_ms,
+                    })
+                }
+            },
+            Err(_) => tracing::warn!("直前の検索のロックが壊れています"),
+        }
+    }
+
+    /// 覚えている直前の検索を消す。search が失敗したときに呼ぶ
+    /// （失敗した検索の後に、その前の検索の結果と誤って結びつかないように）。
+    pub fn forget_search(&self) {
+        match self.analytics().last_search.lock() {
+            Ok(mut slot) => *slot = None,
             Err(_) => tracing::warn!("直前の検索のロックが壊れています"),
         }
     }
@@ -82,6 +115,7 @@ mod tests {
     fn ls(query: Option<&str>, at_ms: i64) -> LastSearch {
         LastSearch {
             query: query.map(str::to_string),
+            scope: String::new(),
             paths: vec!["spec/payment-errors.md".into()],
             at_ms,
         }
@@ -112,6 +146,11 @@ mod tests {
         assert_eq!(query_key(&"あ".repeat(65)), None);
         // ラベルは数えない。
         assert!(query_key(&format!("[tag] {}", "あ".repeat(64))).is_some());
+        // 重複を除く前の語で数える（重複を除くと 64 文字に収まる長い文章も通さない）。
+        let sentence =
+            "the payment error happens when the user retries the payment after the timeout";
+        assert!(normalize_query(sentence).chars().count() <= 64);
+        assert_eq!(query_key(sentence), None);
     }
 
     #[test]
@@ -129,8 +168,17 @@ mod tests {
         assert_eq!(query_key(&format!("ghp_{half}\n{rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half} {rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half}[x]{rest}")), None);
+        // 分けたトークンの前後に別の語があっても保存しない。
+        assert_eq!(query_key(&format!("エラー ghp_{half} {rest}")), None);
+        assert_eq!(query_key(&format!("ghp_{half} {rest} エラー")), None);
+        assert_eq!(query_key(&format!("{rest} ghp_{half} {rest} エラー")), None);
         // 普通の複数語は今までどおり保存できる。
         assert_eq!(query_key("決済 エラー"), Some("エラー 決済".into()));
+        // 普通の語どうしがつながって、秘密情報のパターンに当たることはない。
+        assert_eq!(
+            query_key("sk-ant api key rotation policy"),
+            Some("api key policy rotation sk-ant".into())
+        );
     }
 
     #[test]
