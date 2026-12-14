@@ -310,4 +310,62 @@ mod 設定ファイルを作る {
             "{msg}"
         );
     }
+
+    #[test]
+    fn config_local_toml_がコミット済みなら_git_rm_cached_を案内する() {
+        // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[user]\nname = \"someone\"\n",
+        );
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 0 で、コミットから外す方法（git rm --cached）を案内する。
+        // .gitignore の行は足すので、.gitignore を確かめる警告は出ない
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("config.local.toml がすでにコミットされています"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout
+                .contains("git rm --cached .docs-plus/config.local.toml"),
+            "{msg}"
+        );
+        assert!(
+            !r.stdout
+                .contains("config.local.toml が git に無視されません"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn 設定の_dirs_が不正なら_init_は止めずに注意を出す() {
+        // 前提: `.docs-plus/config.toml` の `dirs` にリポジトリの外を指す値が書いてある（構文は正しい）
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(".docs-plus/config.toml", "[docs]\ndirs = [\"../x\"]\n");
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 0 で、status などが止まることを注意として表示する
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("直さないと、status や search などがこのエラーで止まります"),
+            "{msg}"
+        );
+        let status = sb.docs_plus(&["status"]);
+        assert_ne!(status.code, Some(0), "{msg}");
+    }
 }
