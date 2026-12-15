@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn push_は時間を超えたら止めて_err_にする() {
+    fn push_times_out_with_err() {
         let repo = TestRepo::new();
         let hook = repo.clone.join(".git").join("hooks").join("pre-push");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
