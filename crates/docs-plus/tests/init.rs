@@ -229,7 +229,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn git_のリポジトリの外で_init_する() {
+    fn init_outside_git_repo() {
         // 前提: git のリポジトリではないフォルダ
         let sb = Sandbox::plain_dir();
 
@@ -245,7 +245,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn gitignore_が広いと_config_toml_がコミットできないので警告する() {
+    fn warns_when_broad_gitignore_blocks_config_toml() {
         // 前提: `.gitignore` に `.docs-plus/` のような広いルールがあり、設定ファイルがすでにある
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -288,7 +288,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn gitignore_の否定で_config_local_toml_が無視されないと警告する() {
+    fn warns_when_gitignore_negation_unignores_config_local_toml() {
         // 前提: `.gitignore` の後ろの行が `config.local.toml` の無視を打ち消している
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -312,7 +312,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn config_local_toml_がコミット済みなら_git_rm_cached_を案内する() {
+    fn suggests_git_rm_cached_when_config_local_toml_is_committed() {
         // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
