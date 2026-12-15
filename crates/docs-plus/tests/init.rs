@@ -326,7 +326,7 @@ mod 設定ファイルを作る {
         let r = sb.docs_plus(&["init"]);
 
         // ならば: 終了コード 0 で、コミットから外す方法（ルートを指す git rm --cached :/...）を案内し、
-        // コミットすると、ほかの人の手元からは pull で消えることも伝える。
+        // コミットすると、ほかの人の手元からは pull で消えること、手で変えている人は pull が止まることも伝える。
         // .gitignore の行は足すので、.gitignore を確かめる警告は出ない
         let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
         assert_eq!(r.code, Some(0), "{msg}");
@@ -343,6 +343,10 @@ mod 設定ファイルを作る {
         assert!(
             r.stdout
                 .contains("コミットすると、ほかの人の手元からは pull で消えます"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout.contains("手で変えている人は pull が止まる"),
             "{msg}"
         );
         assert!(

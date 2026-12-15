@@ -376,7 +376,7 @@ fn check_ignore(root: &Path) -> Vec<String> {
         // :/ はリポジトリのルートからのパス（サブフォルダで打っても通る）。cmd.exe では単引用符が引用にならないので囲まない
         w.push(format!(
             "{LOCAL_CONFIG_FILE} がすでにコミットされています。.gitignore の行はコミット済みのファイルには効きません。\n\
-             git rm --cached :/{LOCAL_CONFIG_FILE} でコミットから外してください（自分の手元のファイルは残ります。コミットすると、ほかの人の手元からは pull で消えます）"
+             git rm --cached :/{LOCAL_CONFIG_FILE} でコミットから外してください（自分の手元のファイルは残ります。コミットすると、ほかの人の手元からは pull で消えます。手で変えている人は pull が止まるので、ファイルを退避して pull し、あとで戻してもらってください）"
         ));
     }
     if is_ignored_by_rules(root, LOCAL_CONFIG_FILE) == Some(false) {

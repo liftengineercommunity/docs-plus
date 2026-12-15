@@ -416,10 +416,13 @@ mod tests {
             "{}",
             e.message
         );
+        assert_eq!(e.code, crate::error::Code::Internal);
 
         // config.local.toml も、どちらのファイルかが出る
-        std::fs::remove_file(&shared).unwrap();
-        std::fs::write(repo.clone.join(LOCAL_CONFIG_FILE), &bytes).unwrap();
+        let repo = TestRepo::new();
+        let local = repo.clone.join(LOCAL_CONFIG_FILE);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, &bytes).unwrap();
         let e = Config::load(&Overrides {
             repo: Some(repo.clone.clone()),
             docs_dir: None,
@@ -430,5 +433,6 @@ mod tests {
             "{}",
             e.message
         );
+        assert_eq!(e.code, crate::error::Code::Internal);
     }
 }
