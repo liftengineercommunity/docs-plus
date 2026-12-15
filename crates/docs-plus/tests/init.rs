@@ -156,7 +156,7 @@ mod 設定ファイルを作る {
     use crate::common::{Sandbox, count_lines};
 
     #[test]
-    fn 設定ファイルが無いリポジトリで_init_する() {
+    fn init_in_repo_without_config() {
         // 前提: コミットが1つ以上あり、`documents/` フォルダがあり、`.docs-plus/` が無いリポジトリ
         let sb = Sandbox::repo("trunk");
         sb.write("documents/a.md", "# a\n");
@@ -195,7 +195,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn すでに設定ファイルがあるリポジトリで_init_する() {
+    fn init_in_repo_with_existing_config() {
         // 前提: `.docs-plus/config.toml` があり、利用者が `public_branch` を書き換えている
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -272,7 +272,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn 普通の_gitignore_なら警告しない() {
+    fn no_warning_for_plain_gitignore() {
         // 前提: 普通のリポジトリ
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -357,7 +357,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn サブフォルダで_init_しても_案内の_git_rm_cached_がそのまま通る() {
+    fn git_rm_cached_hint_works_from_subfolder() {
         // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている。`documents/` フォルダがある
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -396,7 +396,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn 設定の_dirs_が不正なら_init_は止めずに注意を出す() {
+    fn invalid_dirs_warns_without_stopping_init() {
         // 前提: `.docs-plus/config.toml` の `dirs` にリポジトリの外を指す値が書いてある（構文は正しい）
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");

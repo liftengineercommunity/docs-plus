@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn 設定ファイルを_utf8_で読めないと構文エラーと同じ種類でどのファイルかが出る() {
+    fn non_utf8_config_is_invalid_argument_with_file_name() {
         let repo = TestRepo::new();
         // BOM（FF FE）付きの UTF-16LE（UTF-8 としては不正なバイト）
         let mut bytes: Vec<u8> = vec![0xff, 0xfe];
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn 設定ファイルの中身と関係ない読み込みの失敗は_internal() {
+    fn config_io_error_unrelated_to_content_is_internal() {
         // config.toml の場所にフォルダがあると、中身を読む前に入出力が失敗する
         // （Windows では権限エラー、Unix ではフォルダのエラー。どちらも UTF-8 の誤りではない）
         let repo = TestRepo::new();
