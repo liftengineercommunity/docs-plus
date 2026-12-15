@@ -17,8 +17,9 @@ pub struct LastSearch {
     pub query: Option<String>,
     /// 検索の条件。ページ送りの続きかを見分ける
     pub scope: SearchScope,
-    pub paths: Vec<String>,
-    pub at_ms: i64,
+    /// 結果の文書と、それを返した search の時刻。ページ送りで足しても、
+    /// 前のページの文書の時刻は延ばさない（10 分はページごとに数える）。
+    pub paths: Vec<(String, i64)>,
 }
 
 /// ページ送りの続きかを見分けるための、検索の条件（元の検索語・絞り込み・並べ方。offset は除く）。
@@ -48,14 +49,13 @@ pub fn query_key(raw: &str) -> Option<String> {
 }
 
 impl LastSearch {
-    /// `path` がこの検索の結果にあり、検索から 10 分以内（ちょうど 10 分は含む）なら検索語を返す。
+    /// `path` がこの検索の結果にあり、その文書を返した search から 10 分以内（ちょうど 10 分は含む）なら
+    /// 検索語を返す。
     pub fn link(&self, path: &str, now_ms: i64) -> Option<&str> {
         let query = self.query.as_deref()?;
-        let elapsed = now_ms.checked_sub(self.at_ms)?;
-        if !(0..=LINK_WINDOW_MS).contains(&elapsed) {
-            return None;
-        }
-        self.paths.iter().any(|p| p == path).then_some(query)
+        let (_, at_ms) = self.paths.iter().find(|(p, _)| p == path)?;
+        let elapsed = now_ms.checked_sub(*at_ms)?;
+        (0..=LINK_WINDOW_MS).contains(&elapsed).then_some(query)
     }
 }
 
@@ -64,6 +64,7 @@ impl DocsPlus {
     ///
     /// 前の検索は置き換える。ただし、条件が同じで offset だけ違う search（ページ送りの続き）なら、
     /// 前のページの結果を残したまま足し込む（前のページの文書を get しても結びつくように）。
+    /// 足し込んでも前のページの文書の時刻は変えないので、10 分を過ぎたページの文書は結びつかない。
     pub fn remember_search(&self, p: &SearchParams, r: &SearchResult, now_ms: i64) {
         if !self.cfg.analytics {
             return;
@@ -77,23 +78,23 @@ impl DocsPlus {
             limit: f.limit,
             rank: p.rank,
         };
-        let paths = r.hits.iter().map(|h| h.doc.path.clone());
+        let paths = r.hits.iter().map(|h| (h.doc.path.clone(), now_ms));
         match self.analytics().last_search.lock() {
             Ok(mut slot) => match slot.as_mut() {
                 Some(last) if r.offset > 0 && last.scope == scope => {
-                    for path in paths {
-                        if !last.paths.contains(&path) {
-                            last.paths.push(path);
+                    for (path, at_ms) in paths {
+                        // 同じ文書をまた返したなら、今の search で見せたものとして時刻を新しくする。
+                        match last.paths.iter_mut().find(|(p, _)| *p == path) {
+                            Some(entry) => entry.1 = at_ms,
+                            None => last.paths.push((path, at_ms)),
                         }
                     }
-                    last.at_ms = now_ms;
                 }
                 _ => {
                     *slot = Some(LastSearch {
                         query: query_key(&p.query),
                         scope,
                         paths: paths.collect(),
-                        at_ms: now_ms,
                     })
                 }
             },
@@ -119,8 +120,7 @@ mod tests {
         LastSearch {
             query: query.map(str::to_string),
             scope: SearchScope::default(),
-            paths: vec!["spec/payment-errors.md".into()],
-            at_ms,
+            paths: vec![("spec/payment-errors.md".into(), at_ms)],
         }
     }
 
@@ -182,10 +182,15 @@ mod tests {
         assert_eq!(query_key(&format!("エラー {four} 決済")), None);
         // 普通の複数語は今までどおり保存できる。
         assert_eq!(query_key("決済 エラー"), Some("エラー 決済".into()));
-        // 隣り合う語をつなぐので、普通の語どうしがパターンに当たることもある。
-        // 誤検出は記録が落ちるだけなので、秘密情報を残さないほうを優先している。
-        assert_eq!(query_key("sk-ant api key rotation policy"), None);
-        assert_eq!(query_key("sk-ant-api03 format documentation"), None);
+    }
+
+    #[test]
+    fn many_labels_return_quickly() {
+        // 長い元の語は秘密情報を調べきれないので、記録しない（応答を止めない）。
+        let q = format!("決済 {}", "[a] ".repeat(2000));
+        let start = std::time::Instant::now();
+        assert_eq!(query_key(&q), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

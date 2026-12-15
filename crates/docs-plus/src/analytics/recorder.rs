@@ -844,6 +844,33 @@ mod tests {
     }
 
     #[test]
+    fn paging_does_not_extend_earlier_pages() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let page = |offset: Option<usize>| crate::search::SearchParams {
+            query: "要約".into(),
+            filters: crate::search::Filters {
+                limit: Some(1),
+                offset,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let min = 60_000;
+        let first = search_with(&dp, page(None), NOW);
+        let second = search_with(&dp, page(Some(1)), NOW + 25 * min);
+        let p1 = first.hits[0].doc.path.clone();
+        let p2 = second.hits[0].doc.path.clone();
+        // 30 分前の 1 ページ目の文書は結びつかず、5 分前の 2 ページ目の文書だけ結びつく
+        let (p, g) = get(&dp, &[p1.as_str(), p2.as_str()], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 30 * min);
+        assert_eq!(
+            day_json(&repo, "ai")["search_open"],
+            serde_json::json!({ "要約": [p2] })
+        );
+    }
+
+    #[test]
     fn offset_with_other_conditions_replaces() {
         let repo = spec_repo();
         let dp = open(&repo);
