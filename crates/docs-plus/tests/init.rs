@@ -325,7 +325,8 @@ mod 設定ファイルを作る {
         // もし: `docs-plus init` を実行する
         let r = sb.docs_plus(&["init"]);
 
-        // ならば: 終了コード 0 で、コミットから外す方法（git rm --cached）を案内する。
+        // ならば: 終了コード 0 で、コミットから外す方法（ルートを指す git rm --cached :/...）を案内し、
+        // コミットすると、ほかの人の手元からは pull で消えることも伝える。
         // .gitignore の行は足すので、.gitignore を確かめる警告は出ない
         let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
         assert_eq!(r.code, Some(0), "{msg}");
@@ -336,7 +337,12 @@ mod 設定ファイルを作る {
         );
         assert!(
             r.stdout
-                .contains("git rm --cached .docs-plus/config.local.toml"),
+                .contains("git rm --cached :/.docs-plus/config.local.toml"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout
+                .contains("コミットすると、ほかの人の手元からは pull で消えます"),
             "{msg}"
         );
         assert!(
@@ -344,6 +350,45 @@ mod 設定ファイルを作る {
                 .contains("config.local.toml が git に無視されません"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn サブフォルダで_init_しても_案内の_git_rm_cached_がそのまま通る() {
+        // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている。`documents/` フォルダがある
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[user]\nname = \"someone\"\n",
+        );
+        sb.commit("init");
+
+        // もし: サブフォルダ `documents` を指して `docs-plus init` を実行する
+        let r = sb.docs_plus(&["--repo", "documents", "init"]);
+
+        // ならば: 終了コード 0 で、git rm --cached :/.docs-plus/config.local.toml を案内する。
+        // 案内どおりに `documents` で打っても通り、コミットから外れる（手元のファイルは残る）
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("git rm --cached :/.docs-plus/config.local.toml"),
+            "{msg}"
+        );
+        sb.git(&[
+            "-C",
+            "documents",
+            "rm",
+            "--cached",
+            "-q",
+            ":/.docs-plus/config.local.toml",
+        ]);
+        let tracked = sb.git(&["ls-files"]);
+        assert!(
+            !tracked.contains(".docs-plus/config.local.toml"),
+            "{tracked}"
+        );
+        assert!(sb.read(".docs-plus/config.local.toml").is_some(), "{msg}");
     }
 
     #[test]

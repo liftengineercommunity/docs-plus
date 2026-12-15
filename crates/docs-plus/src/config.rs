@@ -167,7 +167,12 @@ fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(Error::internal(format!(
+                "{} を読めません: {e}",
+                path.display()
+            )));
+        }
     };
     toml::from_str(&text)
         .map(Some)
@@ -389,6 +394,41 @@ mod tests {
                 docs_dir: Some("../x".into())
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn 設定ファイルを_utf8_で読めないとエラーにどのファイルかが出る() {
+        let repo = TestRepo::new();
+        // BOM（FF FE）付きの UTF-16LE（UTF-8 としては不正なバイト）
+        let mut bytes: Vec<u8> = vec![0xff, 0xfe];
+        bytes.extend("[docs]\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let shared = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::write(&shared, &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
+            "{}",
+            e.message
+        );
+
+        // config.local.toml も、どちらのファイルかが出る
+        std::fs::remove_file(&shared).unwrap();
+        std::fs::write(repo.clone.join(LOCAL_CONFIG_FILE), &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.local.toml を読めません"),
+            "{}",
+            e.message
         );
     }
 }

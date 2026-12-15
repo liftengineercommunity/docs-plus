@@ -1,7 +1,7 @@
-//! `docs+ init`（SPEC 5.9）。導入の最初の一歩: `.docs-plus/config.toml` を作り、
+//! `docs+ init`。導入の最初の一歩: `.docs-plus/config.toml` を作り、
 //! `.docs-plus/config.local.toml` を `.gitignore` に足す。
 //!
-//! - `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
+//! - 成否は `Config::load` に頼らない（注意を出すためにだけ呼び、エラーでも止めない。設定ファイルが壊れていても、コミットが無くても動く）。
 //!   自動判定は `Config::load` と同じ関数を使う（`config::detect_docs_dir`・`config::origin_head_branch`）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
 //! - ネットワークに出ない（fetch・push をしない）。状態 DB（`.git/docs-plus/`）も作らない。
@@ -87,7 +87,6 @@ pub struct InitReport {
     /// 公開ブランチ（監査ワークフローの例の push 対象に使う）。
     /// `config.toml` の値（`config.local.toml` は見ない）、無いか読めなければ自動判定（origin/HEAD → main）
     pub public_branch: String,
-    // #19 で `pub prereqs: Prereqs` を足す
 }
 
 /// init を実行する。エラーになるのは、リポジトリの外・`--docs-dir` が不正・ファイルを読み書きできないときだけ。
@@ -374,9 +373,10 @@ fn check_ignore(root: &Path) -> Vec<String> {
     }
     // すでにコミットされていると、.gitignore を直しても無視されない。先に確かめて、案内を分ける
     if is_tracked(root, LOCAL_CONFIG_FILE) == Some(true) {
+        // :/ はリポジトリのルートからのパス（サブフォルダで打っても通る）。cmd.exe では単引用符が引用にならないので囲まない
         w.push(format!(
             "{LOCAL_CONFIG_FILE} がすでにコミットされています。.gitignore の行はコミット済みのファイルには効きません。\n\
-             git rm --cached {LOCAL_CONFIG_FILE} でコミットから外してください（手元のファイルは残ります）"
+             git rm --cached :/{LOCAL_CONFIG_FILE} でコミットから外してください（自分の手元のファイルは残ります。コミットすると、ほかの人の手元からは pull で消えます）"
         ));
     }
     if is_ignored_by_rules(root, LOCAL_CONFIG_FILE) == Some(false) {
