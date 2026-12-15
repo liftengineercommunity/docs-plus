@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn 保存して読むと同値() {
+    fn save_then_load_roundtrips() {
         let d = tempfile::tempdir().unwrap();
         let s = sample();
         save_push_state(d.path(), &s).unwrap();
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn 無いときは既定値() {
+    fn missing_file_is_default() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(load_push_state(d.path()), PushState::default());
         assert_eq!(
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn 壊れているときは既定値でエラーにしない() {
+    fn corrupt_file_is_default_without_error() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join(PUSH_STATE_FILE);
         for bad in [&b"{ not json"[..], b"", b"42", b"null", b"\xff\xfe\x00"] {
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn 上書き保存できて一時ファイルが残らない() {
+    fn overwrite_leaves_no_temp_file() {
         let d = tempfile::tempdir().unwrap();
         let mut s = sample();
         save_push_state(d.path(), &s).unwrap();
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn 保存先のフォルダが無くても保存できる() {
+    fn saves_even_without_parent_dir() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("a").join("b");
         save_push_state(&dir, &sample()).unwrap();
@@ -570,7 +570,7 @@ mod push_tests {
     }
 
     #[test]
-    fn main_に自分のファイルだけが入る() {
+    fn only_own_file_goes_to_main() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -606,7 +606,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 先を越されても入る() {
+    fn push_succeeds_after_being_raced() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -631,7 +631,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 二回目は送るものが無い() {
+    fn second_push_has_nothing_to_send() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -649,7 +649,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 別のマシンの自分の記録と和集合になり_search_open_も残る() {
+    fn unions_own_log_from_other_machine_keeping_search_open() {
         let repo = repo();
         let dp = open(&repo);
         let day = day_key(day_index(NOW));
@@ -690,7 +690,7 @@ mod push_tests {
     }
 
     #[test]
-    fn main_の自分のファイルが壊れていれば上書きしない() {
+    fn does_not_overwrite_corrupt_own_file_on_main() {
         let repo = repo();
         let dp = open(&repo);
         repo.push_from_other(&[(FILE, "{ broken")], "壊れた");
@@ -710,7 +710,7 @@ mod push_tests {
     const DAY_MS: i64 = 86_400_000;
 
     #[test]
-    fn 古い日だけがローカルに残っていてもコミットを増やさない() {
+    fn old_local_days_do_not_add_commits() {
         let repo = repo();
         let dp = open(&repo);
         // 1. main に何も無く、ローカルが 90 日より古い日だけ
@@ -742,7 +742,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 大文字小文字だけ違う記録ファイルが_main_にあれば_push_しない() {
+    fn skips_push_when_case_only_different_log_on_main() {
         let repo = repo();
         let dp = open(&repo);
         repo.push_from_other(
@@ -768,7 +768,7 @@ mod push_tests {
     }
 
     #[test]
-    fn main_のファイルを読む_git_が失敗したら上書きしない() {
+    fn does_not_overwrite_when_reading_main_file_fails() {
         let repo = repo();
         let dp = open(&repo);
         repo.push_from_other(
@@ -791,7 +791,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 利用者名が既定値なら_push_しない() {
+    fn skips_push_for_default_user_name() {
         for name in ["寺", "unknown"] {
             let repo = repo();
             git(&repo.clone, &["config", "user.name", name]);
@@ -811,7 +811,7 @@ mod push_tests {
     }
 
     #[test]
-    fn 権限が無いと失敗し_ローカルの記録は残る() {
+    fn permission_denied_fails_and_keeps_local_log() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -866,7 +866,7 @@ mod after_fetch_tests {
     const HOUR: i64 = PUSH_INTERVAL_MS;
 
     #[test]
-    fn 一時間の条件で_push_する() {
+    fn pushes_on_hourly_condition() {
         let repo = repo();
         let dp = open(&repo);
         let dir = dp.cfg.state_dir().unwrap();
@@ -909,7 +909,7 @@ mod after_fetch_tests {
     }
 
     #[test]
-    fn 失敗は残り_ローカルは消えず_権限が戻れば送られる() {
+    fn failure_is_kept_and_sent_after_permission_restored() {
         let repo = repo();
         let dp = open(&repo);
         let dir = dp.cfg.state_dir().unwrap();
@@ -957,7 +957,7 @@ mod after_fetch_tests {
     }
 
     #[test]
-    fn fetch_が失敗したら_skipped_で状態は変わらない() {
+    fn fetch_failure_is_skipped_and_keeps_state() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -973,7 +973,7 @@ mod after_fetch_tests {
     }
 
     #[test]
-    fn opt_out_なら_disabled() {
+    fn opt_out_is_disabled() {
         let repo = repo();
         let mut dp = open(&repo);
         dp.cfg.analytics = false;
@@ -985,7 +985,7 @@ mod after_fetch_tests {
     }
 
     #[test]
-    fn 保留分は_fetch_が失敗しても書かれる() {
+    fn pending_is_written_even_if_fetch_fails() {
         let repo = repo();
         let dp = open(&repo);
         let l = lock(&dp);
@@ -1031,7 +1031,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn 自分の記録が_fetch_のついでに_main_に入る() {
+    fn own_log_reaches_main_along_with_fetch() {
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, NOW);
@@ -1083,7 +1083,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn sync_からも_push_され_ロックを二重に取らない() {
+    fn sync_pushes_without_double_locking() {
         let repo = repo();
         let dp = open(&repo);
         // sync は実時刻で push するので、記録も実時刻にする（90 日の窓から外れない）
@@ -1103,7 +1103,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn sync_dry_run_は_main_に_push_しない() {
+    fn sync_dry_run_does_not_push_to_main() {
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
@@ -1126,7 +1126,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn lazy_fetch_は_main_に_push_しない() {
+    fn lazy_fetch_does_not_push_to_main() {
         // D78: 読み取りのついでの fetch では記録を送らない（送るのは書き込み系と sync）
         let repo = repo();
         let dp = open(&repo);
@@ -1154,7 +1154,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn 画面の起動時の_fetch_も_main_に_push_しない() {
+    fn startup_fetch_does_not_push_to_main() {
         // D81: DocsPlus::fetch（画面の起動時に呼ぶ）も読み取りのための fetch なので、記録を送らない
         let repo = repo();
         let dp = open(&repo);
@@ -1169,7 +1169,7 @@ mod fetch_origin_tests {
     }
 
     #[test]
-    fn push_できなくても記録は消えず_検索と_get_は動く() {
+    fn push_failure_keeps_log_and_search_get_work() {
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, NOW);
