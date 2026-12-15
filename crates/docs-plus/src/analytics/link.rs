@@ -38,10 +38,15 @@ pub struct SearchScope {
 /// `[ラベル]` を除いた語を `normalize_query` にかける。ラベルだけなら None。
 /// 記録してよいかの判定は `loggable_query` に任せる（上限の 64 文字は、ラベルを除いた語を
 /// 重複を除く前の形で数える）。ラベルの中の秘密情報も拾うため、元の語も調べる。
+/// 元の語は `split_labels` と同じく NFKC にしてから調べる（全角の `［ ］` で分けた秘密情報も、
+/// ラベルとして除かれる前につなげて拾うため）。
 /// ラベルを除いた語のほうは、`[x]` で分けた秘密情報が `loggable_query` の中でつながる。
 pub fn query_key(raw: &str) -> Option<String> {
     let (rest, _labels) = split_labels(raw);
-    if !loggable_query(&rest) || raw.contains(['\n', '\r']) || query_has_secret(raw) {
+    if !loggable_query(&rest)
+        || raw.contains(['\n', '\r'])
+        || query_has_secret(&crate::text::normalize(raw))
+    {
         return None;
     }
     let key = normalize_query(&rest);
@@ -171,6 +176,9 @@ mod tests {
         assert_eq!(query_key(&format!("ghp_{half}\n{rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half} {rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half}[x]{rest}")), None);
+        // 全角の［ ］で分けても保存しない（NFKC でラベルになって除かれる）。
+        assert_eq!(query_key(&format!("ghp_{half}［{rest}］")), None);
+        assert_eq!(query_key(&format!("ghp_{half}［x］{rest}")), None);
         // 分けたトークンの前後に別の語があっても保存しない。
         assert_eq!(query_key(&format!("エラー ghp_{half} {rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half} {rest} エラー")), None);
