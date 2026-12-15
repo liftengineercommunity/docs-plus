@@ -259,10 +259,17 @@ pub const QUERY_SECRET_SCAN_MAX_CHARS: usize = 256;
 /// （例: `sk-ant api key rotation policy`・`sk-proj key rotation steps`）。受け入れた制限で、
 /// 誤検出は検索語の記録が落ちるだけなので、秘密情報を残さないほうを優先する。
 /// 間に別の語を挟んで分けたもの（`ghp_<前半> エラー <後半>`）は拾えない。
+///
+/// ゼロ幅スペースなどの見えない書式文字は、調べる前に取り除く（トークンの途中に挟んでも
+/// 見た目は変わらず、パターンに当たらなくなるため）。
+/// Why not ハイフンなどの記号でもつなぐ: 普通の検索語にもよく出るので誤検出が増える。
+/// `AKIA1234-5678ABCDEFGH` のように記号を挟んで分けたものは拾えない（受け入れた制限）。
 pub fn query_has_secret(query: &str) -> bool {
     if query.chars().count() > QUERY_SECRET_SCAN_MAX_CHARS {
         return true;
     }
+    let cleaned: String = query.chars().filter(|c| !is_invisible_format(*c)).collect();
+    let query = cleaned.as_str();
     let hit = |s: &str| !find_secrets("query", s).is_empty();
     if hit(query) {
         return true;
@@ -272,6 +279,20 @@ pub fn query_has_secret(query: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     (2..=words.len()).any(|n| words.windows(n).any(|w| hit(&w.concat())))
+}
+
+/// 見えない書式文字か（ゼロ幅スペース・ゼロ幅接合子・方向制御・BOM・ソフトハイフンなど）。
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
 }
 
 /// 検索語を記録してよいか（改行を含むもの・秘密情報らしきもの・長すぎるものは記録しない）。
@@ -322,6 +343,14 @@ mod tests {
         assert!(summary_problem("1行目\n2行目").is_some());
         assert!(summary_problem(&"あ".repeat(81)).is_some());
         assert!(summary_problem(&"あ".repeat(80)).is_none());
+    }
+
+    #[test]
+    fn invisible_format_chars_do_not_hide_secrets() {
+        assert!(query_has_secret("AKIA1234\u{200B}5678ABCDEFGH エラー"));
+        assert!(query_has_secret("AKIA1234\u{2060}5678ABCDEFGH"));
+        assert!(query_has_secret("\u{FEFF}AKIA12345678ABCDEFGH"));
+        assert!(!query_has_secret("決済\u{200B} エラー"));
     }
 
     #[test]
