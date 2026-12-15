@@ -240,9 +240,45 @@ pub fn find_secrets(field: &str, value: &str) -> Vec<SecretHit> {
     hits
 }
 
-/// 検索語を記録してよいか（秘密情報らしきものや、長すぎるものは記録しない）。
+/// `query_has_secret` が調べる検索語（ラベルを含む元の語）の長さの上限。
+/// 記録する語は 64 文字までなので、ラベルを足してもふつうは収まる。256 文字なら語は最大 128 個で、
+/// つなぐ文字数は約 36 万に収まる。
+pub const QUERY_SECRET_SCAN_MAX_CHARS: usize = 256;
+
+/// 検索語に秘密情報らしきものがあるか。
+///
+/// 空白や `[ ]` で分けて書かれた秘密情報も拾うため、隣り合う語の並び（2 語から全部の語まで）を
+/// つないだ形も調べる。全部の語をつなぐだけだと、前後の普通の語と地続きになって `\b` が成り立たず
+/// 取り逃がすので、途中で切った並びも調べる。
+///
+/// 並びの数は語数の 2 乗、つなぐ文字数は 3 乗で増えるので、`QUERY_SECRET_SCAN_MAX_CHARS` を超える
+/// 入力は調べずに「秘密情報あり」とみなす（記録しない）。MCP の search の query には長さの上限が無く、
+/// ラベルを大量に並べた検索語で応答が止まるのを防ぐため。
+///
+/// Why not 誤検出を減らす: 普通の語どうしがつながってパターンに当たることがある
+/// （例: `sk-ant api key rotation policy`・`sk-proj key rotation steps`）。受け入れた制限で、
+/// 誤検出は検索語の記録が落ちるだけなので、秘密情報を残さないほうを優先する。
+/// 間に別の語を挟んで分けたもの（`ghp_<前半> エラー <後半>`）は拾えない。
+pub fn query_has_secret(query: &str) -> bool {
+    if query.chars().count() > QUERY_SECRET_SCAN_MAX_CHARS {
+        return true;
+    }
+    let hit = |s: &str| !find_secrets("query", s).is_empty();
+    if hit(query) {
+        return true;
+    }
+    let words: Vec<&str> = query
+        .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .filter(|w| !w.is_empty())
+        .collect();
+    (2..=words.len()).any(|n| words.windows(n).any(|w| hit(&w.concat())))
+}
+
+/// 検索語を記録してよいか（改行を含むもの・秘密情報らしきもの・長すぎるものは記録しない）。
 pub fn loggable_query(query: &str) -> bool {
-    query.chars().count() <= QUERY_LOG_MAX_CHARS && find_secrets("query", query).is_empty()
+    query.chars().count() <= QUERY_LOG_MAX_CHARS
+        && !query.contains(['\n', '\r'])
+        && !query_has_secret(query)
 }
 
 #[cfg(test)]
