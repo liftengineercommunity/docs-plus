@@ -156,7 +156,7 @@ mod 設定ファイルを作る {
     use crate::common::{Sandbox, count_lines};
 
     #[test]
-    fn 設定ファイルが無いリポジトリで_init_する() {
+    fn init_in_repo_without_config() {
         // 前提: コミットが1つ以上あり、`documents/` フォルダがあり、`.docs-plus/` が無いリポジトリ
         let sb = Sandbox::repo("trunk");
         sb.write("documents/a.md", "# a\n");
@@ -200,7 +200,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn すでに設定ファイルがあるリポジトリで_init_する() {
+    fn init_in_repo_with_existing_config() {
         // 前提: `.docs-plus/config.toml` があり、利用者が `public_branch` を書き換えている
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -234,7 +234,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn git_のリポジトリの外で_init_する() {
+    fn init_outside_git_repo() {
         // 前提: git のリポジトリではないフォルダ
         let sb = Sandbox::plain_dir();
 
@@ -250,7 +250,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn gitignore_が広いと_config_toml_がコミットできないので警告する() {
+    fn warns_when_broad_gitignore_blocks_config_toml() {
         // 前提: `.gitignore` に `.docs-plus/` のような広いルールがあり、設定ファイルがすでにある
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -277,7 +277,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn 普通の_gitignore_なら警告しない() {
+    fn no_warning_for_plain_gitignore() {
         // 前提: 普通のリポジトリ
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -293,7 +293,7 @@ mod 設定ファイルを作る {
     }
 
     #[test]
-    fn gitignore_の否定で_config_local_toml_が無視されないと警告する() {
+    fn warns_when_gitignore_negation_unignores_config_local_toml() {
         // 前提: `.gitignore` の後ろの行が `config.local.toml` の無視を打ち消している
         let sb = Sandbox::repo("main");
         sb.write("documents/a.md", "# a\n");
@@ -326,7 +326,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn コミットが無い空のリポジトリで_init_する() {
+    fn init_in_empty_repo_without_commits() {
         // 前提: `git init` しただけで、コミットが1つも無いリポジトリ
         let sb = Sandbox::repo("main");
 
@@ -348,7 +348,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn origin_が無いリポジトリで_init_する() {
+    fn init_in_repo_without_origin() {
         // 前提: コミットはあるが、`origin` が登録されていないリポジトリ
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -370,7 +370,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 前提が済んだリポジトリで_init_する() {
+    fn init_in_repo_with_prereqs_done() {
         // 前提: コミットも公開ブランチも `origin` もあるリポジトリ
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -394,7 +394,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 設定ファイルを読めないリポジトリで_init_する() {
+    fn init_in_repo_with_unreadable_config() {
         // 前提: コミットも `origin` もあるが、`config.toml` に知らないキー（`dirz`）があって `Config::load` が失敗するリポジトリ
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -426,7 +426,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn リポジトリの外で_init_すると始め方が案内される() {
+    fn init_outside_repo_shows_how_to_start() {
         // 前提: git のリポジトリではないフォルダ
         let sb = Sandbox::plain_dir();
 
@@ -443,7 +443,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 公開ブランチが_origin_に無いリポジトリで_init_すると_push_を案内する() {
+    fn init_suggests_push_when_public_branch_missing_on_origin() {
         // 前提: ローカルに公開ブランチ（main）があり origin もあるが、main は origin に push されていない
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -472,7 +472,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 公開ブランチが_origin_にだけあるリポジトリで_sync_の案内どおりにローカルへ作れる() {
+    fn sync_hint_creates_local_public_branch_from_origin() {
         // 前提: 公開ブランチ（release）が origin にだけあり、ローカルに無い
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -509,7 +509,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 設定が壊れていても_読める範囲の公開ブランチで確かめて_実際のエラーを表示する() {
+    fn broken_config_checks_readable_public_branch_and_shows_real_error() {
         // 前提: config.toml に知らないキーがあり、config.local.toml の public_branch が release。release は origin にもローカルにもある
         let sb = Sandbox::repo("main");
         sb.write("README.md", "# r\n");
@@ -545,7 +545,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn repo_を指定してリポジトリの外を指すと_パスの確認を案内する() {
+    fn repo_option_outside_repo_suggests_checking_path() {
         // 前提: git のリポジトリではないフォルダ
         let sb = Sandbox::plain_dir();
 
@@ -563,7 +563,7 @@ mod 前提を確かめて案内する {
     }
 
     #[test]
-    fn 初期コミットの手順は今あるファイルと今のブランチに合わせる() {
+    fn initial_commit_steps_match_current_files_and_branch() {
         // 前提: 公開ブランチ名（main）と同じ名前のブランチで、コミットが無い
         let same = Sandbox::repo("main");
         let r = same.docs_plus(&["init"]);
