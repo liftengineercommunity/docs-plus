@@ -179,6 +179,8 @@ mod tests {
         // 全角の［ ］で分けても保存しない（NFKC でラベルになって除かれる）。
         assert_eq!(query_key(&format!("ghp_{half}［{rest}］")), None);
         assert_eq!(query_key(&format!("ghp_{half}［x］{rest}")), None);
+        // ゼロ幅スペースを挟んでも保存しない。
+        assert_eq!(query_key("AKIA1234\u{200B}5678ABCDEFGH エラー"), None);
         // 分けたトークンの前後に別の語があっても保存しない。
         assert_eq!(query_key(&format!("エラー ghp_{half} {rest}")), None);
         assert_eq!(query_key(&format!("ghp_{half} {rest} エラー")), None);
