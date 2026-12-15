@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn 状態の変換() {
+    fn state_conversion() {
         // 何も無い
         let s = from_push_state(true, &PushState::default());
         assert_eq!(s.last_push_status, "not_yet");
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn 記録が無ければ_not_yet_で未_push_は_0() {
+    fn no_log_is_not_yet_with_zero_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         let s = dp.analytics_status_at(NOW);
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn 記録があって_push_前は_not_yet_で未_push_が_1_以上() {
+    fn log_before_push_is_not_yet_with_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md", "ops/oncall.md"]);
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn push_後は_ok_と時刻で未_push_は_0() {
+    fn after_push_is_ok_with_time_and_zero_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn 権限で拒否されると_failed_と理由が出て_記録は未_push_のまま() {
+    fn permission_denied_is_failed_with_reason_and_stays_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_out_なら_enabled_false_で_git_を見ない() {
+    fn opt_out_is_enabled_false_without_git() {
         let repo = repo();
         let mut dp = open(&repo);
         record(&dp, &["ops/release.md"]);
@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn main_の自分のファイルが壊れていると未_push_は_null() {
+    fn corrupt_own_file_on_main_gives_null_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_の読み込みに失敗したら未_push_は_null() {
+    fn origin_read_failure_gives_null_unpushed() {
         use crate::analytics::day::{day_index, day_key};
         let repo = repo();
         let dp = open(&repo);
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn 公開ブランチに記録のフォルダが無ければ_全部が未_push() {
+    fn all_unpushed_without_log_dir_on_public_branch() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md", "ops/oncall.md"]);
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn 九十日より古い日は未_push_に数えない() {
+    fn days_older_than_90_are_not_counted_unpushed() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/oncall.md"]);
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn nothingtopush_のあとは_ok_になる() {
+    fn ok_after_nothing_to_push() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
@@ -391,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn json_の形() {
+    fn json_shape() {
         let repo = repo();
         let dp = open(&repo);
         let v = serde_json::to_value(dp.analytics_status_at(NOW)).unwrap();

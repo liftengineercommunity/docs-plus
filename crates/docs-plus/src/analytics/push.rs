@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn 失敗の理由から_url_の認証部分を取り除く() {
+    fn failure_reason_strips_url_credentials() {
         let e = sanitize_push_error(
             "fatal: unable to access 'https://user:ghp_SECRET@github.com/o/r.git/': denied",
         );
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn 失敗の理由を_1_行にして_300_文字に切る() {
+    fn failure_reason_is_one_line_within_300_chars() {
         assert_eq!(
             sanitize_push_error("remote: a\r\nremote: b\n\n  c  \n"),
             "remote: a / remote: b / c"
@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_の理由は整えてから保存する() {
+    fn failed_reason_is_sanitized_before_saving() {
         let s = apply_outcome(
             &PushState::default(),
             &PushOutcome::Failed("x https://u:TOKEN@h.com/r\nremote: ng".into()),
@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn 失敗の分類() {
+    fn failure_classification() {
         let c = classify_push_error;
         assert!(c("remote: error: GH006: Protected branch update failed").contains("権限"));
         assert!(c("push は許可されていません").contains("権限"));
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn 項目が欠けていても_bom_があっても読める() {
+    fn reads_with_missing_fields_and_bom() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join(PUSH_STATE_FILE);
         std::fs::write(&f, "{\"last_attempt_at_ms\": 5, \"知らない項目\": 1}").unwrap();
@@ -832,7 +832,7 @@ mod push_tests {
     }
 
     #[test]
-    fn pushed_と_nothingtopush_と_failed_で状態を保存する() {
+    fn saves_state_on_pushed_nothing_to_push_and_failed() {
         let repo = repo();
         let dp = open(&repo);
         let dir = dp.cfg.state_dir().unwrap();
