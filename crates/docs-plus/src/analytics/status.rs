@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn 壊れた_bob_は_warnings_に出て_alice_は使える() {
+    fn corrupt_bob_goes_to_warnings_and_alice_is_used() {
         let repo = repo();
         repo.commit_files(
             &[
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn 警告が無ければ_warnings_は空_opt_out_でも空() {
+    fn warnings_empty_without_issues_and_on_opt_out() {
         let repo = repo();
         repo.commit_files(&[(".docs-plus/analytics/alice.json", &alice_json())], "a");
         let mut dp = open(&repo);
@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn 警告は_1_行にそろえる() {
+    fn warnings_are_single_line() {
         assert_eq!(one_line("a\nb\r\nc\td"), "a b  c d");
         assert_eq!(one_line("bob.json を読めません"), "bob.json を読めません");
     }
