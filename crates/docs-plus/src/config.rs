@@ -167,6 +167,14 @@ fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // UTF-8 でない（UTF-16 で保存したなど）のは、TOML の構文エラーと同じく利用者が直せる誤り。
+        // 権限が無いなど、中身と関係ない失敗だけを Internal にする。
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(Error::invalid(format!(
+                "{} を読めません（UTF-8 で保存してください）: {e}",
+                path.display()
+            )));
+        }
         Err(e) => {
             return Err(Error::internal(format!(
                 "{} を読めません: {e}",
@@ -398,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn 設定ファイルを_utf8_で読めないとエラーにどのファイルかが出る() {
+    fn 設定ファイルを_utf8_で読めないと構文エラーと同じ種類でどのファイルかが出る() {
         let repo = TestRepo::new();
         // BOM（FF FE）付きの UTF-16LE（UTF-8 としては不正なバイト）
         let mut bytes: Vec<u8> = vec![0xff, 0xfe];
@@ -416,7 +424,7 @@ mod tests {
             "{}",
             e.message
         );
-        assert_eq!(e.code, crate::error::Code::Internal);
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
 
         // config.local.toml も、どちらのファイルかが出る
         let repo = TestRepo::new();
@@ -430,6 +438,25 @@ mod tests {
         .unwrap_err();
         assert!(
             e.message.contains("config.local.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn 設定ファイルの中身と関係ない読み込みの失敗は_internal() {
+        // config.toml の場所にフォルダがあると、中身を読む前に入出力が失敗する
+        // （Windows では権限エラー、Unix ではフォルダのエラー。どちらも UTF-8 の誤りではない）
+        let repo = TestRepo::new();
+        std::fs::create_dir_all(repo.clone.join(CONFIG_FILE)).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
             "{}",
             e.message
         );
