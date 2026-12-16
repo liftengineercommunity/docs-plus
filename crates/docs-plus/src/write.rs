@@ -706,6 +706,37 @@ impl DocsPlus {
             .collect())
     }
 
+    /// 自分のブランチ（ローカルと origin。別のマシンで push した分も入れる）。返り値は（ブランチ名, 先頭）。
+    /// 先頭は `prepare` と同じく、ローカルが無い・遅れているならリモートの先頭にする。
+    fn own_branch_tips(&self) -> Result<Vec<(String, String)>> {
+        let git = &self.cfg.git;
+        let ns = user_namespace(&self.cfg.user);
+        let remote = git.text(&[
+            "for-each-ref",
+            "--format=%(refname:strip=3) %(objectname)",
+            &format!("refs/remotes/{REMOTE}/{ns}/"),
+        ])?;
+        let mut tips: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
+            Default::default();
+        for (name, tip) in self.own_branches()? {
+            tips.entry(name).or_default().0 = Some(tip);
+        }
+        for (name, tip) in remote.lines().filter_map(|l| l.rsplit_once(' ')) {
+            tips.entry(name.to_string()).or_default().1 = Some(tip.to_string());
+        }
+        Ok(tips
+            .into_iter()
+            .filter_map(|(name, (local, remote))| {
+                let tip = match (local, remote) {
+                    (Some(l), Some(r)) if self.is_ancestor(&l, &r) => r,
+                    (Some(l), _) => l,
+                    (None, r) => r?,
+                };
+                Some((name, tip))
+            })
+            .collect())
+    }
+
     /// status の my_branches。stage は git から毎回出す（OPEN_DECISIONS #21）。
     ///
     /// - `synced`: ブランチで変えた文書の blob が、ローカルの公開ブランチとすべて一致する
@@ -1397,41 +1428,64 @@ impl DocsPlus {
     /// add の前に、大文字小文字（と Unicode の正規化）だけが違う名前が無いか確かめる（#77）。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、そうした文書は
-    /// checkout で 1 つのファイル（フォルダなら 1 つのフォルダ）に重なる。比べる相手は、書く先の
-    /// 基準（ローカルの公開ブランチ＋このブランチ）にある文書フォルダのファイルと、自分のほかの
-    /// 未マージのブランチで変えたファイル（両方マージされると公開ブランチで重なるため）。
+    /// checkout で 1 つのファイル（フォルダなら 1 つのフォルダ）に重なる。同じパスの add と違って
+    /// PR の衝突にもならないので、書く前に次と比べる。
+    ///
+    /// - 書く先の基準（ローカルの公開ブランチ＋このブランチ）にある文書フォルダのファイル
+    /// - origin の公開ブランチのファイル（まだ sync していない分。マージ済みの自分のブランチの分も入る）
+    /// - 自分のほかの未マージのブランチ（別のマシンで push した分も）で変えたファイル
+    ///
     /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
     fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<()> {
         let git = &self.cfg.git;
+        let docs_dir = &self.cfg.docs_dir;
         let doc_path = |p: &str| self.cfg.doc_id(p).map(str::to_string);
         let mut existing: Vec<(String, Option<String>)> = git
-            .ls_tree(&prep.base, &self.cfg.docs_dir)?
+            .ls_tree(&prep.base, docs_dir)?
             .iter()
             .filter_map(|e| doc_path(&e.path))
             .map(|p| (p, None))
             .collect();
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
-        for (name, tip) in self.own_branches()? {
-            if name == prep.branch || self.merged(&prep.public, origin_public.as_deref(), &tip)? {
+        if let Some(o) = origin_public.as_deref().filter(|o| *o != prep.public) {
+            let source = format!(
+                "origin の {}（まだ sync していない分）",
+                self.cfg.public_branch
+            );
+            existing.extend(
+                git.ls_tree(o, docs_dir)?
+                    .iter()
+                    .filter_map(|e| doc_path(&e.path))
+                    .map(|p| (p, Some(source.clone()))),
+            );
+        }
+        for (name, tip) in self.own_branch_tips()? {
+            if name == prep.branch {
                 continue;
             }
-            let changed: std::collections::HashSet<String> = self
-                .changed_paths(&prep.public, &tip)?
-                .into_iter()
-                .collect();
+            // 比べられないブランチ（公開ブランチの履歴が書き換わって共通の祖先が無いなど）は飛ばす。
+            // ここで止めると、関係のない文書の add まで書けなくなるため
+            let changed = match self.merged(&prep.public, origin_public.as_deref(), &tip) {
+                Ok(false) => match self.changed_paths(&prep.public, &tip) {
+                    Ok(c) => c.into_iter().collect::<std::collections::HashSet<_>>(),
+                    Err(_) => continue,
+                },
+                Ok(true) | Err(_) => continue,
+            };
+            let source = format!("自分の未マージのブランチ {name}");
             existing.extend(
-                git.ls_tree(&tip, &self.cfg.docs_dir)?
+                git.ls_tree(&tip, docs_dir)?
                     .iter()
                     .filter(|e| changed.contains(&e.path))
                     .filter_map(|e| doc_path(&e.path))
-                    .map(|p| (p, Some(name.clone()))),
+                    .map(|p| (p, Some(source.clone()))),
             );
         }
         let Some(hit) = case_collision(path, &existing) else {
             return Ok(());
         };
-        let place = match &hit.branch {
-            Some(b) => format!("自分の未マージのブランチ {b} に"),
+        let place = match &hit.source {
+            Some(source) => format!("{source}に"),
             None => String::new(),
         };
         let message = if hit.folder {
@@ -1686,18 +1740,18 @@ struct CaseCollision {
     existing: String,
     /// フォルダの名前が重なったか（false ならファイル）
     folder: bool,
-    /// 自分の未マージのブランチで見つかったなら、その名前
-    branch: Option<String>,
+    /// 書く先の基準のほかで見つかったなら、その場所（`origin の main` や自分のほかのブランチ）
+    source: Option<String>,
 }
 
-/// `path` が、`existing`（パスと、見つけたブランチ）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
+/// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
 /// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りのものがあれば重ならないとみなす。
 fn case_collision(path: &str, existing: &[(String, Option<String>)]) -> Option<CaseCollision> {
     use std::collections::{HashMap, HashSet};
     // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
     let mut exact: HashSet<&str> = HashSet::new();
     let mut folded: HashMap<String, (&str, bool, &Option<String>)> = HashMap::new();
-    for (p, branch) in existing {
+    for (p, source) in existing {
         let names = p
             .match_indices('/')
             .map(|(i, _)| (&p[..i], true))
@@ -1706,7 +1760,7 @@ fn case_collision(path: &str, existing: &[(String, Option<String>)]) -> Option<C
             exact.insert(name);
             folded
                 .entry(fs_fold(name))
-                .or_insert((name, folder, branch));
+                .or_insert((name, folder, source));
         }
     }
     let file = std::iter::once(path);
@@ -1715,12 +1769,12 @@ fn case_collision(path: &str, existing: &[(String, Option<String>)]) -> Option<C
         if exact.contains(name) {
             return None;
         }
-        let (found, folder, branch) = folded.get(&fs_fold(name))?;
+        let (found, folder, source) = folded.get(&fs_fold(name))?;
         Some(CaseCollision {
             requested: name.to_string(),
             existing: found.to_string(),
             folder: *folder,
-            branch: (*branch).clone(),
+            source: (*source).clone(),
         })
     })
 }
@@ -1924,7 +1978,7 @@ mod tests {
                 requested: "OPS/ONCALL.md".into(),
                 existing: "ops/oncall.md".into(),
                 folder: false,
-                branch: None,
+                source: None,
             }
         );
         // フォルダだけが違う（深いフォルダも見る）
@@ -1946,13 +2000,13 @@ mod tests {
             (hit.requested.as_str(), hit.existing.as_str()),
             ("I", "\u{131}")
         );
-        // 見つけたブランチを返す
+        // 見つけた場所を返す
         let existing = vec![(
             "spec/new.md".to_string(),
             Some("docs+/u/spec-new-1".to_string()),
         )];
         let hit = case_collision("spec/NEW.md", &existing).unwrap();
-        assert_eq!(hit.branch.as_deref(), Some("docs+/u/spec-new-1"));
+        assert_eq!(hit.source.as_deref(), Some("docs+/u/spec-new-1"));
     }
 
     /// 大文字小文字だけ違うパスは、Windows・macOS の checkout で 1 つのファイルに重なるので add で断る（#77）
@@ -2000,6 +2054,65 @@ mod tests {
         assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
         assert!(e.message.contains("spec/"), "{}", e.message);
         assert_eq!(dp.status().unwrap().0.my_branches.pushed, 1);
+    }
+
+    /// 別のマシンで push した自分のブランチ（ローカルに無い）の文書とも比べる（#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_case_from_own_remote_only_doc() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let branch = dp.add_doc(a).unwrap().branch.unwrap();
+        // このマシンにはローカルのブランチが無い（origin にだけある）
+        git(&repo.clone, &["branch", "-q", "-D", &branch]);
+
+        let e = dp.add_doc(add("spec/NEW.md", "別の仕様")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains(&branch), "{}", e.message);
+    }
+
+    /// origin でマージ済みで、まだ sync していない文書とも比べる（ローカルの公開ブランチにはまだ無い。#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_case_from_origin_public_not_synced() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let branch = dp.add_doc(a).unwrap().branch.unwrap();
+        // origin で PR がマージされた（ローカルの main は sync していないので進まない）
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("refs/heads/{branch}:refs/heads/main"),
+            ],
+        );
+
+        let e = dp.add_doc(add("spec/NEW.md", "別の仕様")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("origin の main"), "{}", e.message);
+    }
+
+    /// 比べられない自分のブランチ（公開ブランチと共通の祖先が無い）があっても、関係のない add は止めない（#77）
+    #[test]
+    fn add_skips_own_branch_without_merge_base_in_case_check() {
+        let repo = base_repo();
+        let tree = git(&repo.clone, &["mktree"]);
+        let orphan = git(&repo.clone, &["commit-tree", &tree, "-m", "orphan"]);
+        git(
+            &repo.clone,
+            &["update-ref", "refs/heads/docs+/Test-User/orphan", &orphan],
+        );
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
     }
 
     /// 同じ group（同じブランチ）の中の文書とも比べる（#77）
