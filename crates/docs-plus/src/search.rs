@@ -617,7 +617,7 @@ mod tests {
         // ラベルは除いて比べるので、Q は効く。
         let r = search_with(&idx, &q("デプロイ [x]"), &s, NOW);
         assert_eq!(r.hits[0].signals.unwrap().query_opens, 1.0);
-        // ラベルだけなら検索語が無く Q は 0（R は効く）。
+        // ラベルだけなら検索語が無く Q は 0。R は signals に出る（0 点なので並びには効かない）。
         let r = search_with(&idx, &q("[x]"), &s, NOW);
         assert_eq!(r.hits[0].signals.unwrap().query_opens, 0.0);
         assert_eq!(r.hits[0].signals.unwrap().reads_30d, 1.0);

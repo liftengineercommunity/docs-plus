@@ -119,7 +119,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             "search",
-            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。関連度の差はひっくり返らない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。",
+            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
             json!({ "type": "object", "properties": search_props }),
             read_only(),
         ),
@@ -383,7 +383,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。fetch のたびに 1 時間ごとに送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
                     crate::analytics::push::classify_push_error(
                         s.analytics.last_push_error.as_deref().unwrap_or("")
                     )
@@ -787,7 +787,7 @@ mod tests {
         assert!(next.contains("権限またはブランチ保護"), "{next}");
         assert!(!next.contains("権限がありません"), "{next}");
         assert!(next.contains("ローカルに残っており"), "{next}");
-        assert!(next.contains("1 時間ごと"), "{next}");
+        assert!(next.contains("1 時間たっていれば"), "{next}");
     }
 
     #[test]

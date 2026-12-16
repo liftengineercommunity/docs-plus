@@ -178,16 +178,21 @@ impl DocsPlus {
             None
         });
         let tree_failed = !failures.is_empty();
-        let key = (tree, git.resolve_commit(LOCAL_REF), today);
+        let tip = git.resolve_commit(LOCAL_REF);
         let Ok(mut cache) = self.analytics().ranking.lock() else {
             tracing::warn!("順位の表のロックが壊れています");
             return Arc::new(Signals::default());
         };
-        if !tree_failed && cache.key.as_ref() == Some(&key) {
+        if !tree_failed
+            && cache
+                .key
+                .as_ref()
+                .is_some_and(|(t, l, d)| *t == tree && *l == tip && *d == today)
+        {
             return Arc::clone(&cache.signals);
         }
         // 全員分（origin の公開ブランチが無い・analytics が無ければ空）
-        let mut team = if key.0.is_some() {
+        let mut team = if tree.is_some() {
             read_team(git, &origin_ref).unwrap_or_else(|e| {
                 tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
                 failures.push(format!("全員分の記録を読めません（{}）", e.message));
@@ -198,15 +203,22 @@ impl DocsPlus {
         };
         // 自分の分: main の分とローカルの和集合
         let slug = crate::write::user_slug(&self.cfg.user);
+        let mut local_tip = None;
         let local = match read_local(git, &self.cfg.user) {
-            Ok(l) => Some(l.log),
+            Ok(l) => {
+                local_tip = l.tip;
+                Some(l.log)
+            }
             Err(e) => {
                 tracing::warn!("検索の順位に使う記録を読めません: {}", e.message);
                 failures.push(format!("ローカルの記録を読めません（{}）", e.message));
                 None
             }
         };
-        let ok = failures.is_empty();
+        // 鍵は読んだ中身に合わせる。ローカルは read_local が返した先頭を使い、全員分は上で取ったツリーと
+        // 読んだツリーが違えば（その間に fetch された等）覚えない。鍵と中身が食い違ったまま当たらないように。
+        let ok = failures.is_empty() && team.tree == tree;
+        let key = (tree, local_tip, today);
         if let Some(local) = local {
             // ファイル名の完全一致（`<slug>.json`）。大文字小文字だけ違う別人とは混ぜない。
             match team.logs.iter_mut().find(|(u, _)| *u == slug) {
