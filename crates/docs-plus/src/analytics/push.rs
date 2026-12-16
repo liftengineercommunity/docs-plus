@@ -83,6 +83,26 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
     Ok(())
 }
 
+/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`NUL`・`COM1`・`aux.team` など。
+/// 最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが main に入ると、
+/// Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let b = base.as_bytes();
+            b.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && b[3].is_ascii_digit()
+        }
+    }
+}
+
 /// 結果を PushState に反映する（Pushed か Failed のときだけ呼ぶ）。
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
@@ -167,6 +187,16 @@ impl DocsPlus {
                  config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
             )));
         }
+        let slug = crate::write::user_slug(user);
+        let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
+        // Windows の予約名のファイルは、Windows の clone で main を取り出せなくするので書かない
+        // （Windows の git はツリーを作る時点で断るが、ほかの OS の git は通してしまう）
+        if is_windows_reserved_name(&slug) {
+            return Ok(PushOutcome::Failed(format!(
+                "利用者名（{user:?}）から作るファイル名（{file}）が Windows の予約名のため、main には push しません\
+                 （Windows で main を取り出せなくなるため）。config.local.toml の [user] name を別の名前にしてください。記録はローカルに残っています"
+            )));
+        }
         if let Err(e) = self.write_pending_locked(lock, now_ms) {
             return Ok(PushOutcome::Failed(e.to_string()));
         }
@@ -174,8 +204,6 @@ impl DocsPlus {
             Ok(l) => l.log,
             Err(e) => return Ok(PushOutcome::Failed(e.to_string())),
         };
-        let slug = crate::write::user_slug(user);
-        let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
         let public = &self.cfg.public_branch;
         let origin_ref = self.cfg.origin_public_ref();
         let state_dir = self.cfg.state_dir()?;
@@ -667,6 +695,48 @@ mod push_tests {
             assert_eq!(origin_head(&repo), head);
             let saved = load_push_state(&dp.cfg.state_dir().unwrap());
             assert_eq!(saved.last_outcome.as_deref(), Some("failed"));
+        }
+    }
+
+    #[test]
+    fn skips_push_for_windows_reserved_file_name() {
+        // `con.json` などが main に入ると、Windows の clone で main を取り出せなくなる
+        for name in ["con", "Aux.Team", "com1", "NUL"] {
+            let repo = repo();
+            git(&repo.clone, &["config", "user.name", name]);
+            let dp = open(&repo);
+            record(&dp, vec![open_event("ops/release.md")], NOW);
+            let head = origin_head(&repo);
+            let l = lock(&dp);
+            let out = dp.push_analytics(&l, NOW);
+            assert!(
+                matches!(out, PushOutcome::Failed(ref m) if m.contains("予約名")),
+                "{name}: {out:?}"
+            );
+            assert_eq!(origin_head(&repo), head, "{name}");
+            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+            assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_names_are_detected() {
+        for s in [
+            "con", "CON", "Prn", "aux", "nul", "COM1", "lpt9", "com0", "Aux.Team",
+        ] {
+            assert!(is_windows_reserved_name(s), "{s}");
+        }
+        for s in [
+            "Conan",
+            "console",
+            "auxiliary",
+            "com",
+            "COM10",
+            "lpt",
+            "nul-team",
+            "user",
+        ] {
+            assert!(!is_windows_reserved_name(s), "{s}");
         }
     }
 
