@@ -151,8 +151,8 @@ fn init_prints_audit_workflow_example() {
     }
 }
 
-/// #16 init: 設定ファイルを作る
-mod 設定ファイルを作る {
+/// init: 設定ファイルを作る
+mod creates_config {
     use crate::common::{Sandbox, count_lines};
 
     #[test]
