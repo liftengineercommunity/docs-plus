@@ -696,7 +696,10 @@ impl DocsPlus {
         // allow_push が false のときは「fetch していない」扱いにする（保留分の書き込みだけ行い、push しない）
         match self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms) {
             crate::analytics::push::PushOutcome::Failed(e) => {
-                tracing::warn!("検索の行動の記録を送れませんでした: {e}");
+                tracing::warn!(
+                    "検索の行動の記録を送れませんでした: {}",
+                    crate::analytics::push::redact_url_credentials(&e)
+                );
             }
             other => tracing::debug!("検索の行動の記録の push: {other:?}"),
         }

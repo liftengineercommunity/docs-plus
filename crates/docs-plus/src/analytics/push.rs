@@ -83,6 +83,27 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
     Ok(())
 }
 
+/// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除く。ほかは変えない
+/// （改行や制御文字の整形はしない。ログに出す前と、保存・表示用の整形の最初に使う）。
+/// 認証部分は `://` の後ろから次の `@` までで、途中に区切り（/ ? # 空白）が無いものだけ。
+pub fn redact_url_credentials(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => rest = &tail[at + 1..],
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// last_error に保存する最大の文字数。
 const ERROR_MAX_CHARS: usize = 300;
 
@@ -261,7 +282,11 @@ impl DocsPlus {
             Err(e) => PushOutcome::Failed(e.to_string()),
         };
         if let PushOutcome::Failed(msg) = &outcome {
-            tracing::warn!("検索の行動の記録を main に push できませんでした: {msg}");
+            // push・fetch の失敗の文言には、URL の資格情報が入りうる（git やリモートのフックの出力）
+            tracing::warn!(
+                "検索の行動の記録を main に push できませんでした: {}",
+                redact_url_credentials(msg)
+            );
         }
         if let Ok(dir) = self.cfg.state_dir() {
             let prev = load_push_state(&dir);
@@ -277,11 +302,21 @@ impl DocsPlus {
     fn push_analytics_inner(&self, lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
         let git = &self.cfg.git;
         let user = &self.cfg.user;
-        // D18: 名前が決まらない人（エスケープで空・unknown）は共有のファイルに書かない。
-        if crate::write::escape_ref_part(user).is_empty() || user == "unknown" {
-            return Ok(PushOutcome::Failed(format!(
-                "利用者名（{user:?}）が既定値のため、main には push しません（複数人の記録が混ざるため）。\
+        // D18: 名前が決まらない人（unknown・エスケープで空）は共有のファイルに書かない。
+        // 理由は分けて出す（日本語だけの名前は既定値ではない）。文頭は固定の文言にし、利用者名は後ろに置く
+        // （#33 の分類が文頭で見分けられるように。名前に何が入っていても分類がずれないように）
+        if user == "unknown" {
+            return Ok(PushOutcome::Failed(
+                "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
                  config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
+                    .to_string(),
+            ));
+        }
+        if crate::write::escape_ref_part(user).is_empty() {
+            return Ok(PushOutcome::Failed(format!(
+                "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません\
+                 （こうした名前の人どうしで記録が混ざるため）。利用者名: {user:?}。\
+                 config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
             )));
         }
         let slug = crate::write::user_slug(user);
@@ -419,6 +454,35 @@ mod tests {
             last_error: Some("remote: 権限がありません".into()),
             last_commit: Some("abc123".into()),
         }
+    }
+
+    #[test]
+    fn redacts_url_credentials() {
+        let e = redact_url_credentials(
+            "fatal: unable to access 'https://user:ghp_SECRET@github.com/o/r.git/': denied",
+        );
+        assert_eq!(
+            e,
+            "fatal: unable to access 'https://github.com/o/r.git/': denied"
+        );
+        // トークンだけのとき、複数あるとき、@ を含むパスワード
+        assert_eq!(
+            redact_url_credentials("a https://TOKEN@h.com/x b http://u:p@h2.com/y"),
+            "a https://h.com/x b http://h2.com/y"
+        );
+        assert_eq!(
+            redact_url_credentials("https://u:p@ss@h.com"),
+            "https://h.com"
+        );
+        // 認証の無い URL・@ がパスにあるものは変えない。改行などはそのまま（整形はしない）
+        assert_eq!(
+            redact_url_credentials("https://h.com/a@b"),
+            "https://h.com/a@b"
+        );
+        assert_eq!(
+            redact_url_credentials("x\nremote: https://u:p@h/r\n"),
+            "x\nremote: https://h/r\n"
+        );
     }
 
     #[test]
@@ -868,24 +932,87 @@ mod push_tests {
         assert!(origin_show(&repo, FILE).contains("ops/oncall.md"));
     }
 
+    /// `name` で push を試み、push されずに Failed が保存されたことを確かめて理由を返す。
+    fn skipped_push_reason(name: &str) -> String {
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", name]);
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let head = origin_head(&repo);
+        let l = lock(&dp);
+        let PushOutcome::Failed(reason) = dp.push_analytics(&l, NOW) else {
+            panic!("{name}: Failed ではない");
+        };
+        assert_eq!(origin_head(&repo), head, "{name}");
+        let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+        assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
+        reason
+    }
+
     #[test]
     fn skips_push_for_default_user_name() {
-        for name in ["寺", "unknown"] {
-            let repo = repo();
-            git(&repo.clone, &["config", "user.name", name]);
-            let dp = open(&repo);
-            record(&dp, vec![open_event("ops/release.md")], NOW);
-            let head = origin_head(&repo);
-            let l = lock(&dp);
-            let out = dp.push_analytics(&l, NOW);
-            assert!(
-                matches!(out, PushOutcome::Failed(ref m) if m.contains("既定値")),
-                "{name}: {out:?}"
-            );
-            assert_eq!(origin_head(&repo), head);
-            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
-            assert_eq!(saved.last_outcome.as_deref(), Some("failed"));
+        let m = skipped_push_reason("unknown");
+        assert!(m.starts_with("利用者名が既定値"), "{m}");
+        assert!(m.contains("\"unknown\""), "{m}");
+    }
+
+    #[test]
+    fn skips_push_for_name_without_file_name_chars() {
+        // 日本語だけ・記号だけの名前は既定値ではない。ファイル名が作れないことを理由にする（D18）
+        for name in ["山田太郎", "寺", "...", "！？"] {
+            let m = skipped_push_reason(name);
+            assert!(m.starts_with("利用者名からファイル名を作れない"), "{m}");
+            assert!(!m.contains("既定値"), "{m}");
+            assert!(m.contains(&format!("{name:?}")), "{m}");
         }
+    }
+
+    /// warn 以上のログを集める（このスレッドで `f` を動かしている間だけ）。
+    fn capture_warnings(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // tracing-core は Dispatch が 1 つしか無いと、ほかのスレッド（並列のテスト）が初めて通した
+        // ログの呼び出し元を、そのスレッドの既定（購読者なし）だけで判定して「出さない」と覚えてしまい、
+        // ここでも拾えなくなる。2 つ目の Dispatch を生かしておき、登録済みの全部で判定させる
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+    }
+
+    #[test]
+    fn push_failure_logs_hide_url_credentials() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        // リモートのフックの出力は、そのまま push の失敗の文言に入る
+        repo.reject_pushes("see https://bot:ghp_SECRET@example.com/r.git");
+        let l = lock(&dp);
+        let logs = capture_warnings(|| {
+            dp.fetch_origin_with(&l, NOW, true).unwrap();
+        });
+        // push.rs と write.rs の両方の warn
+        assert!(logs.contains("main に push できませんでした"), "{logs}");
+        assert!(logs.contains("記録を送れませんでした"), "{logs}");
+        assert!(logs.contains("https://example.com/r.git"), "{logs}");
+        assert!(!logs.contains("ghp_SECRET"), "{logs}");
+        assert!(!logs.contains("bot:"), "{logs}");
     }
 
     #[test]
