@@ -1,7 +1,7 @@
 # #32 検索の記録: 全員分の記録を読み込んで合算する
 
 - 親issue：#32
-- ブランチ：`feat/32-analytics-team-merge`（`feat/30-analytics-rank-boost` の上に #31 を merge してある）
+- ブランチ：`feat/32-analytics-team-merge`（`feat/33-analytics-push-status` を merge してある。#30・#31・#33 を含む）
 - 設計: DESIGN-analytics.md の §2.4（#32）・§2.5（ranking_signals）・§2.7・§2.9・§4（#32）・§7。設計書は documents/SEARCH_ANALYTICS.md（5・6 章）
 
 | ID | 内容 | 触るファイル | 依存 | 並列 | 状態 |

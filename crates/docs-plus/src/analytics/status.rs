@@ -108,7 +108,8 @@ impl DocsPlus {
         let mut st = from_push_state(self.cfg.analytics, &state);
         if self.cfg.analytics {
             st.unpushed = self.count_unpushed(now_ms);
-            // 全員分を読み直して、読めなかった人の警告を得る（キャッシュが当たれば git は 2 回程度）。
+            // 全員分を読み直して、読めなかった人の警告を得る（キャッシュが当たれば git は 3 回まで。
+            // ツリー ID に 2 回・ローカルの先頭に 1 回）。
             let _ = self.ranking_signals(now_ms);
             st.warnings = self
                 .analytics_warnings()
@@ -471,6 +472,8 @@ mod tests {
         assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
         assert!(s.warnings[0].contains("bob.json"), "{:?}", s.warnings);
         assert!(s.warnings.iter().all(|w| !w.contains('\n')));
+        // alice の記録は使われる
+        assert_eq!(dp.ranking_signals(NOW).reads_30d("ops/release.md"), 1.0);
         // 検索は壊れた記録があっても結果を返す
         let r = dp
             .search(&crate::search::SearchParams {

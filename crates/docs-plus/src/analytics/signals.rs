@@ -241,7 +241,8 @@ impl DocsPlus {
         signals
     }
 
-    /// 全員分の記録で読めなかった人についての警告（1 人 1 行）。
+    /// 順位の表を作るときに読めなかったものについての警告（1 件 1 行）。全員分の記録で読めなかった人
+    /// （1 人 1 行）と、読めなかった理由（git の失敗・ローカルの記録が壊れている）。
     /// 直近の `ranking_signals` で読んだ結果。まだ読んでいない・opt-out のときは空。
     pub fn analytics_warnings(&self) -> Vec<String> {
         if !self.cfg.analytics {
