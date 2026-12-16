@@ -1988,16 +1988,27 @@ mod tests {
         assert!(dp.add_doc(add("../x.md", "外")).is_err());
     }
 
-    /// 文書のパスに Windows の予約名があれば、どの OS でも書く前に断る（#68。
-    /// Windows では git の `Invalid path` になり、ほかの OS では書けて main を Windows で取り出せなくしていた）
+    /// 文書のパスが Windows で使えない名前（予約名・使えない文字・`.` か空白で終わる区切り）なら、
+    /// どの OS でも書く前に断る（#68。Windows では git の `Invalid path` になり、ほかの OS では書けて
+    /// main を Windows で取り出せなくしていた）
     #[test]
-    fn add_and_update_reject_windows_reserved_paths() {
+    fn add_and_update_reject_paths_invalid_on_windows() {
         let repo = base_repo();
         let dp = open(&repo);
-        for path in ["aux.v2.md", "con/a.md", "ops/nul.md", "Ops/COM1.md"] {
-            let e = dp.add_doc(add(path, "予約名")).unwrap_err();
+        for (path, why) in [
+            ("aux.v2.md", "Windows の予約名"),
+            ("con/a.md", "Windows の予約名"),
+            ("ops/nul.md", "Windows の予約名"),
+            ("Ops/COM1.md", "Windows の予約名"),
+            ("ops/CONIN$.md", "Windows の予約名"),
+            ("ops/a:b.md", "Windows で使えない文字"),
+            ("ops/a?b.md", "Windows で使えない文字"),
+            ("ops./a.md", "で終わる名前は Windows"),
+            ("ops /a.md", "で終わる名前は Windows"),
+        ] {
+            let e = dp.add_doc(add(path, "Windows で使えない名前")).unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
-            assert!(e.message.contains("Windows の予約名"), "{path}: {e}");
+            assert!(e.message.contains(why), "{path}: {e}");
             let e = dp
                 .update_doc(UpdateArgs {
                     path: path.into(),
@@ -2007,7 +2018,7 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
-            assert!(e.message.contains("Windows の予約名"), "{path}: {e}");
+            assert!(e.message.contains(why), "{path}: {e}");
         }
         // ブランチも作らない
         for dir in [&repo.clone, &repo.origin] {
@@ -2019,7 +2030,7 @@ mod tests {
                 ""
             );
         }
-        // 予約名に当たらない近い名前は書ける
+        // 当たらない近い名前は書ける
         dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
     }
 

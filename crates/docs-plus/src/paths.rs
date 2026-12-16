@@ -34,34 +34,55 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// 書き込む（add・update）文書パスの検証: [`validate_doc_path`] に加え、どの区切りも Windows の
-/// 予約名でないこと。git for Windows はこうしたパスを index に入れられず（`Invalid path`）、
-/// ほかの OS で書いて main にマージされると、Windows のメンバーが main を取り出せなくなる（#68）。
-/// 読み取りと delete には掛けない（既にある予約名の文書を読めない・消せない状態にしないため）。
+/// 書き込む（add・update）文書パスの検証: [`validate_doc_path`] に加え、Windows で使えない名前で
+/// ないこと（区切りが予約名でない・`< > : " | ? *` を含まない・区切りが `.` か空白で終わらない）。
+/// git for Windows はこうしたパスを index に入れられず（`Invalid path`）、ほかの OS で書いて main に
+/// マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
+/// `git update-index` が拒むものに合わせた（`\` と制御文字は [`validate_doc_path`] が既に断る）。
+/// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
 pub fn validate_writable_doc_path(path: &str) -> Result<()> {
+    let bad = |why: String| {
+        Err(Error::invalid(format!(
+            "文書パスが不正です（{why}）: {path}"
+        )))
+    };
+    // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
+    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる
+    if let Some(c) = path.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
+        return bad(format!(
+            "`{c}` は Windows で使えない文字なので、フォルダ名・ファイル名に使えません。\
+             < > : \" | ? * を含まない名前にしてください"
+        ));
+    }
     validate_doc_path(path)?;
-    // Windows は名前の後ろの空白を無視するので、`con .md` も `CON` に当たる
-    if let Some(seg) = path.split('/').find(|seg| {
-        is_windows_reserved_part(
-            seg.split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches(' '),
-        )
-    }) {
-        return Err(Error::invalid(format!(
-            "文書パスが不正です（`{seg}` は Windows の予約名なので、フォルダ名・ファイル名に使えません。\
-             CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9 は、大文字小文字や `.` より後ろに関係なく使えないので、\
-             名前を変えてください）: {path}"
-        )));
+    for seg in path.split('/') {
+        // Windows は名前の後ろの空白を無視するので、`con .md` も `CON` に当たる
+        let base = seg.split('.').next().unwrap_or_default();
+        if is_windows_reserved_part(base.trim_end_matches(' ')) {
+            return bad(format!(
+                "`{seg}` は Windows の予約名なので、フォルダ名・ファイル名に使えません。\
+                 CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・CONIN$・CONOUT$ は、\
+                 大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください"
+            ));
+        }
+        if seg.ends_with(['.', ' ']) {
+            return bad(format!(
+                "`{seg}` のように `.` か空白で終わる名前は Windows で使えないので、\
+                 フォルダ名・ファイル名の最後の `.` と空白を取ってください"
+            ));
+        }
     }
     Ok(())
 }
 
+/// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
+const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+
 /// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
-/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9` のどれか。大文字小文字は問わない）。
-/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、`LPT0` は拒まれる）。
-/// ref 名の区切りに使う #66 の判定と同じにしてある。
+/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
+/// 大文字小文字は問わない）。範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、
+/// `LPT0` は拒まれる）。ref 名の区切りに使う #66 の判定に、`CONIN$`・`CONOUT$` を足したもの
+/// （ref 名の区切りは `escape_ref_part` が `$` を落とすので、ref 名では #66 の判定と結果は変わらない）。
 pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or_default();
     matches!(
@@ -70,6 +91,8 @@ pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
             | b"PRN"
             | b"AUX"
             | b"NUL"
+            | b"CONIN$"
+            | b"CONOUT$"
             | [b'C', b'O', b'M', b'1'..=b'9']
             | [b'L', b'P', b'T', b'0'..=b'9']
     )
@@ -189,6 +212,12 @@ mod tests {
             "nul.md.md",
             "con .md",
             "con  /a.md",
+            "CONIN$.md",
+            "conin$.md",
+            "CONOUT$.md",
+            "conout$/a.md",
+            "a/CONIN$.v2.md",
+            "CONIN$ .md",
         ] {
             let e = validate_writable_doc_path(bad).unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
@@ -212,12 +241,85 @@ mod tests {
             " con.md",
             "com\u{b9}.md",
             "決済/con決済.md",
+            "conin.md",
+            "conin$x.md",
+            "con$.md",
+            "x.conin$.md",
+            "con x.md",
         ] {
             assert!(validate_writable_doc_path(ok).is_ok(), "{ok}");
         }
         // 予約名でなくても、ほかの不正は今までどおり断る
         assert!(validate_writable_doc_path("../x.md").is_err());
         assert!(validate_writable_doc_path("x.txt").is_err());
+    }
+
+    #[test]
+    fn writable_paths_reject_characters_and_trailing_dots_invalid_on_windows() {
+        // Windows で使えない文字（`\` と制御文字は validate_doc_path が既に断る）
+        for bad in [
+            "a:b.md",
+            "x/a:b.md",
+            "C:x.md",
+            "con:x.md",
+            "a/b:c/d.md",
+            "a\"b.md",
+            "a<b.md",
+            "a>b.md",
+            "a|b.md",
+            "a?b.md",
+            "a*b.md",
+        ] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
+            assert!(e.message.contains("Windows で使えない文字"), "{bad}: {e}");
+            // `a:b.md`・`C:x.md` は、Windows では validate_doc_path もドライブ名付きとして断る
+            if !matches!(bad, "a:b.md" | "C:x.md") {
+                assert!(validate_doc_path(bad).is_ok(), "{bad}");
+            }
+        }
+        // `.` か空白で終わる区切り（最後の区切りは `.md` で終わるので、フォルダ名だけが当たる）
+        for bad in [
+            "a./b.md",
+            "a /b.md",
+            "a../b.md",
+            "a.. /b.md",
+            "a.b. /c.md",
+            "a.md./b.md",
+            "a/ /b.md",
+            "決済./a.md",
+            "決済 /a.md",
+            "a /b c.md",
+        ] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
+            assert!(e.message.contains("で終わる名前は Windows"), "{bad}: {e}");
+            assert!(validate_doc_path(bad).is_ok(), "{bad}");
+        }
+        // git for Windows が受け付けるもの
+        for ok in [
+            "a .x/b.md",
+            "a.b/c.md",
+            "a/ b.md",
+            "a b/c.md",
+            "a\u{3000}/b.md",
+            "a\u{a0}/b.md",
+            "\u{ff41}\u{ff1a}\u{ff42}.md",
+            "a\u{ff0a}b.md",
+            "a#b.md",
+            "a%b.md",
+            "a,b.md",
+            "a;b.md",
+            "a[b].md",
+            "a{b}.md",
+            "a'b.md",
+            "a!b.md",
+            "a&b.md",
+            "a~b.md",
+            "a$b.md",
+        ] {
+            assert!(validate_writable_doc_path(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]
@@ -235,6 +337,10 @@ mod tests {
             "aux.team",
             "Aux.Team",
             "nul.v2-abc123",
+            "CONIN$",
+            "conin$",
+            "CONOUT$",
+            "Conout$.v2",
         ] {
             assert!(is_windows_reserved_part(s), "{s}");
         }
@@ -253,6 +359,10 @@ mod tests {
             "aux_.team",
             "user",
             ".con",
+            "conin",
+            "conin$x",
+            "conout",
+            "con$",
         ] {
             assert!(!is_windows_reserved_part(s), "{s}");
         }
