@@ -160,16 +160,17 @@ impl DocsPlus {
         }
         let today = day_index(now_ms);
         let tip = self.cfg.git.resolve_commit(LOCAL_REF);
-        let key = (tip, today);
         let Ok(mut cache) = self.analytics().ranking.lock() else {
             tracing::warn!("順位の表のロックが壊れています");
             return Arc::new(Signals::default());
         };
-        if cache.key.as_ref() == Some(&key) {
+        if cache.key.as_ref() == Some(&(tip, today)) {
             return Arc::clone(&cache.signals);
         }
         match read_local(&self.cfg.git, &self.cfg.user) {
             Ok(local) => {
+                // 鍵には読んだ中身の先頭を使う（上で取った先頭との間に記録が書かれても食い違わない）。
+                let key = (local.tip, today);
                 let user = crate::write::user_slug(&self.cfg.user);
                 let signals = Arc::new(Signals::build(&[(user, local.log)], today));
                 cache.key = Some(key);
