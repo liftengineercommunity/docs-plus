@@ -771,6 +771,16 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                     "GitHub のリポジトリにすでにコミットがあるとき（README を足して作ったなど）は、この手順の代わりに {add_origin}git fetch {REMOTE} のあとで、もう一度 docs-plus init を実行してください"
                 ),
             );
+            // fetch のあとの sync は、まだ追跡していない同じ名前のファイルを上書きしないので止まる
+            if p.add_files.iter().any(|f| f == GITIGNORE_FILE) {
+                step(
+                    &mut l,
+                    0,
+                    format!(
+                        "GitHub 側にも {GITIGNORE_FILE} があると、そのあとの docs-plus sync はここにある {GITIGNORE_FILE} で止まります。{GITIGNORE_FILE} を退避してから sync し、もう一度 docs-plus init を実行してください"
+                    ),
+                );
+            }
             // ローカルで初期コミットを作ってから push を断られることが多い。ただの git pull は
             // 関係のない履歴として止まるので、--rebase でローカルのコミットを載せ直す
             step(
@@ -1971,6 +1981,19 @@ mod tests {
             t.contains("この手順の代わりに git fetch origin のあとで、もう一度 docs-plus init"),
             "{t}"
         );
+        // ここに .gitignore があると、GitHub 側の .gitignore と重なって sync が止まることも案内する
+        assert!(
+            t.contains(".gitignore を退避してから sync し、もう一度 docs-plus init"),
+            "{t}"
+        );
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            add_files: vec![".docs-plus/config.toml".into()],
+            ..ok_prereqs()
+        });
+        assert!(!t.contains("退避"), "{t}");
         // origin も無い: origin を足して fetch する
         let t = lines_of(&Prereqs {
             commits: Commits::No,

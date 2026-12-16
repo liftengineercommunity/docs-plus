@@ -761,4 +761,54 @@ mod checks_prereqs_and_guides {
             msg(&again)
         );
     }
+
+    #[test]
+    fn fetch_hint_with_gitignore_on_origin_needs_moving_it_aside() {
+        // 前提: origin に README と .gitignore があり、ローカルは `git init` と `git remote add origin` をしただけ
+        let seed = Sandbox::repo("main");
+        seed.write("README.md", "# r\n");
+        seed.write(".gitignore", "target/\n");
+        seed.commit("init");
+        seed.add_origin("main");
+        let origin = seed.work.parent().unwrap().join("origin.git");
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+
+        // もし: init して、案内のとおり fetch・init・sync する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert!(
+            r.stdout
+                .contains(".gitignore を退避してから sync し、もう一度 docs-plus init"),
+            "{m}"
+        );
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.docs_plus(&["init"]);
+        let s = sb.docs_plus(&["sync"]);
+
+        // ならば: init が作った .gitignore で sync が止まる（案内のとおり）
+        assert_ne!(s.code, Some(0), "{}", msg(&s));
+        assert!(s.stderr.contains(".gitignore"), "{}", msg(&s));
+
+        // もし: .gitignore を退避して sync し、もう一度 init する
+        std::fs::rename(sb.work.join(".gitignore"), sb.work.join("gitignore.bak")).unwrap();
+        let s = sb.docs_plus(&["sync"]);
+        assert_eq!(s.code, Some(0), "{}", msg(&s));
+        let again = sb.docs_plus(&["init"]);
+
+        // ならば: GitHub 側の .gitignore に config.local.toml の行が足され、前提が済んでいる
+        let m = msg(&again);
+        assert!(
+            again
+                .stdout
+                .contains("足しました: .gitignore に .docs-plus/config.local.toml"),
+            "{m}"
+        );
+        assert!(again.stdout.contains("前提は済んでいます"), "{m}");
+        assert_eq!(
+            sb.read(".gitignore").as_deref(),
+            Some("target/\n.docs-plus/config.local.toml\n"),
+            "{m}"
+        );
+    }
 }
