@@ -56,10 +56,15 @@ impl Signals {
     /// 記録（（利用者名, 記録）の並び）から表を作る。`today` は UTC の日番号。
     /// 今日を含む直近 `WINDOW_DAYS` 日だけを数える（今日−29 日は数え、今日−30 日は数えない）。
     pub fn build(logs: &[(String, UserLog)], today: i64) -> Self {
+        Self::build_from(logs.iter().map(|(_, l)| l), today)
+    }
+
+    /// `build` と同じ。記録を 1 人 1 つずつ渡す（同じ人を 2 回渡すと別の人として数える）。
+    fn build_from<'a>(logs: impl IntoIterator<Item = &'a UserLog>, today: i64) -> Self {
         let oldest = today - (WINDOW_DAYS - 1);
         let mut s = Signals::default();
         let mut next_person_day = 0usize;
-        for (_user, log) in logs {
+        for log in logs {
             for (key, day) in &log.days {
                 let Some(d) = parse_day_key(key) else {
                     continue;
@@ -151,14 +156,18 @@ pub struct Cache {
     pub key: Option<CacheKey>,
     pub signals: Arc<Signals>,
     pub warnings: Vec<String>,
+    /// 全員分の記録と、それを読んだ origin の analytics のツリー ID。ツリーが同じなら読み直さない
+    /// （自分のローカルの記録や日付だけが変わったときは、これと自分の分から表を作り直す）。
+    pub team: Option<(Option<String>, Arc<TeamLogs>)>,
 }
 
 impl DocsPlus {
     /// 順位に使う表を返す。origin の公開ブランチにある全員分の記録と、自分のローカルの記録
     /// （まだ push していない分を含む）から作る。
     ///
-    /// 鍵（origin の analytics のツリー ID, ローカル記録の先頭, 今日）が変わったときだけ読み直す。
-    /// 自分のファイル名の分は main の分とローカルの和集合にする（同じ記録を二重に数えない）。
+    /// 鍵（origin の analytics のツリー ID, ローカル記録の先頭, 今日）が変わったときだけ作り直す。
+    /// 全員分はツリー ID が変わったときだけ読み直す（ローカルの記録や日付だけが変われば、覚えている
+    /// 全員分を使う）。自分のファイル名の分は main の分とローカルの和集合にする（同じ記録を二重に数えない）。
     /// 壊れた人・未知の schema の人はその人だけ使わず、警告に残す（`analytics_warnings`）。
     /// 読めない（git の失敗・ローカルの記録が壊れている）ときは warn を出し、読めた分だけで表を作る。
     /// その結果は覚えず、次も試す。`[user] analytics = false` なら空の表。
@@ -191,15 +200,33 @@ impl DocsPlus {
         {
             return Arc::clone(&cache.signals);
         }
-        // 全員分（origin の公開ブランチが無い・analytics が無ければ空）
-        let mut team = if tree.is_some() {
-            read_team(git, &origin_ref).unwrap_or_else(|e| {
-                tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
-                failures.push(format!("全員分の記録を読めません（{}）", e.message));
-                TeamLogs::default()
-            })
-        } else {
-            TeamLogs::default()
+        // 全員分（origin の公開ブランチが無い・analytics が無ければ空）。ツリーが覚えているものと
+        // 同じなら読み直さない。
+        let cached_team = cache
+            .team
+            .as_ref()
+            .filter(|(t, _)| !tree_failed && *t == tree)
+            .map(|(_, logs)| Arc::clone(logs));
+        let team = match cached_team {
+            Some(team) => team,
+            None => {
+                let mut team_failed = tree_failed;
+                let team = if tree.is_some() {
+                    read_team(git, &origin_ref).unwrap_or_else(|e| {
+                        tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
+                        failures.push(format!("全員分の記録を読めません（{}）", e.message));
+                        team_failed = true;
+                        TeamLogs::default()
+                    })
+                } else {
+                    TeamLogs::default()
+                };
+                let team = Arc::new(team);
+                // 鍵に取ったツリーと読んだツリーが違えば（その間に fetch された等）覚えない。
+                cache.team =
+                    (!team_failed && team.tree == tree).then(|| (tree.clone(), Arc::clone(&team)));
+                team
+            }
         };
         // 自分の分: main の分とローカルの和集合
         let slug = crate::write::user_slug(&self.cfg.user);
@@ -219,17 +246,22 @@ impl DocsPlus {
         // 読んだツリーが違えば（その間に fetch された等）覚えない。鍵と中身が食い違ったまま当たらないように。
         let ok = failures.is_empty() && team.tree == tree;
         let key = (tree, local_tip, today);
-        if let Some(local) = local {
-            // ファイル名の完全一致（`<slug>.json`）。大文字小文字だけ違う別人とは混ぜない。
-            match team.logs.iter_mut().find(|(u, _)| *u == slug) {
-                Some((_, mine)) => {
-                    mine.union_with(&local);
-                }
-                None => team.logs.push((slug, local)),
+        // ファイル名の完全一致（`<slug>.json`）。大文字小文字だけ違う別人とは混ぜない。
+        let mine = local.map(|local| match team.logs.iter().find(|(u, _)| *u == slug) {
+            Some((_, on_main)) => {
+                let mut merged = on_main.clone();
+                merged.union_with(&local);
+                merged
             }
-        }
-        let signals = Arc::new(Signals::build(&team.logs, today));
-        let mut warnings = team.warnings;
+            None => local,
+        });
+        let others = team
+            .logs
+            .iter()
+            .filter(|(u, _)| mine.is_none() || *u != slug)
+            .map(|(_, l)| l);
+        let signals = Arc::new(Signals::build_from(others.chain(mine.as_ref()), today));
+        let mut warnings = team.warnings.clone();
         warnings.extend(failures);
         if ok {
             cache.key = Some(key);
@@ -255,6 +287,7 @@ impl DocsPlus {
             .unwrap_or_default()
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +631,66 @@ mod tests {
             let s3 = dp.ranking_signals(now);
             assert!(!Arc::ptr_eq(&s2, &s3));
             assert_eq!(s3.reads_30d("ops/a-other.md"), 1.0);
+        }
+
+        #[test]
+        fn local_record_does_not_reread_team_when_origin_tree_is_same() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            assert_eq!(dp.ranking_signals(now).reads_30d("ops/release.md"), 1.0);
+            // alice の記録の中身（blob）を消す。全員分を読み直すと読めなくなる。
+            let blob = git(
+                &repo.clone,
+                &["rev-parse", "origin/main:.docs-plus/analytics/alice.json"],
+            );
+            crate::git::testutil::delete_loose_object(&repo.clone, &blob);
+            // 自分の記録だけが増える（origin の analytics のツリーは同じ）→ 全員分は読み直さない
+            let ev = vec![Event::Open {
+                path: "ops/a-other.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 1.0);
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            assert!(
+                dp.analytics_warnings().is_empty(),
+                "{:?}",
+                dp.analytics_warnings()
+            );
+        }
+
+        #[test]
+        fn broken_own_file_on_main_still_uses_local_and_warns_about_main_only() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let me = crate::write::user_slug(&dp.cfg.user);
+            repo.commit_files(
+                &[(&format!(".docs-plus/analytics/{me}.json"), "{ broken")],
+                "me",
+            );
+            let now = crate::state::now_ms();
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            // ローカルの分は使う
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            // 警告は「main にある分は使わない」（ローカルの分まで使わないとは言わない）
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(
+                w[0].contains(&format!("main にある {me} の記録は使いません")),
+                "{w:?}"
+            );
         }
 
         #[test]

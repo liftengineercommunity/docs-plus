@@ -108,8 +108,8 @@ impl DocsPlus {
         let mut st = from_push_state(self.cfg.analytics, &state);
         if self.cfg.analytics {
             st.unpushed = self.count_unpushed(now_ms);
-            // 全員分を読み直して、読めなかった人の警告を得る（キャッシュが当たれば git は 3 回まで。
-            // ツリー ID に 2 回・ローカルの先頭に 1 回）。
+            // 順位の表を作って、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
+            // 読み直す。キャッシュが当たれば git は 3 回まで。ツリー ID に 2 回・ローカルの先頭に 1 回）。
             let _ = self.ranking_signals(now_ms);
             st.warnings = self
                 .analytics_warnings()

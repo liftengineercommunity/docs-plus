@@ -50,14 +50,14 @@ pub fn read_team(git: &Git, commit: &str) -> Result<TeamLogs> {
     for (user, oid) in files {
         let Some(bytes) = blobs.get(&oid) else {
             out.warnings.push(format!(
-                "{user}.json の中身（{oid}）を読めないため、{user} の記録は使いません"
+                "{user}.json の中身（{oid}）を読めないため、main にある {user} の記録は使いません"
             ));
             continue;
         };
         match UserLog::parse(bytes) {
             Ok(log) => out.logs.push((user, log)),
             Err(e) => out.warnings.push(format!(
-                "{user}.json を読めないため、{user} の記録は使いません（{e}）"
+                "{user}.json を読めないため、main にある {user} の記録は使いません（{e}）"
             )),
         }
     }

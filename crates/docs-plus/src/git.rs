@@ -572,7 +572,12 @@ pub(crate) mod testutil {
     /// そのコミットを読むと git が失敗する状態にする。
     pub fn delete_root_tree_object(dir: &Path, rev: &str) {
         let tree = git(dir, &["rev-parse", &format!("{rev}^{{tree}}")]);
-        let p = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        delete_loose_object(dir, &tree);
+    }
+
+    /// ゆるいオブジェクト（`oid`）のファイルを消して、そのオブジェクトを読むと git が失敗する状態にする。
+    pub fn delete_loose_object(dir: &Path, oid: &str) {
+        let p = dir.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
         let mut perm = std::fs::metadata(&p)
             .expect("ゆるいオブジェクト")
             .permissions();
