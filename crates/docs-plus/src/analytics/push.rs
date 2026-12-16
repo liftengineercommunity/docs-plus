@@ -161,7 +161,6 @@ pub fn classify_push_error(error: &str) -> &'static str {
 
 /// 結果を PushState に反映する（Pushed・NothingToPush・Failed のときだけ呼ぶ）。
 /// NothingToPush は「main に全部ある」ので、成功と同じ扱い（last_commit は変えない）。
-#[allow(dead_code)] // T-31-5 で fetch_origin から使う
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
     s.last_attempt_at_ms = Some(now_ms);
@@ -186,7 +185,6 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
     Some(s)
 }
 
-#[allow(dead_code)] // T-31-5 で fetch_origin から使う
 impl DocsPlus {
     /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を見て push する。
     /// 呼び出し元がロックを持っていること（ここでは取り直さない）。
@@ -210,8 +208,10 @@ impl DocsPlus {
             return PushOutcome::Skipped;
         };
         let state = load_push_state(&dir);
+        // 時計が戻って前回が未来になったときは、たったものとする（lazy_fetch::is_due と同じ。
+        // 戻った分だけ push が止まらないように）
         if let Some(last) = state.last_attempt_at_ms
-            && now_ms.saturating_sub(last) < PUSH_INTERVAL_MS
+            && (0..PUSH_INTERVAL_MS).contains(&now_ms.saturating_sub(last))
         {
             return PushOutcome::NotDue;
         }
@@ -957,6 +957,29 @@ mod after_fetch_tests {
     }
 
     #[test]
+    fn clock_moved_back_does_not_stop_push() {
+        // 前回の試みが未来の時刻（時計が進んでいた後に直された）でも、1 時間待たずに送る
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        save_push_state(
+            &dir,
+            &PushState {
+                last_attempt_at_ms: Some(NOW + 24 * HOUR),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        assert_eq!(load_push_state(&dir).last_attempt_at_ms, Some(NOW));
+    }
+
+    #[test]
     fn fetch_failure_is_skipped_and_keeps_state() {
         let repo = repo();
         let dp = open(&repo);
@@ -1204,5 +1227,12 @@ mod fetch_origin_tests {
             ..Default::default()
         };
         assert_eq!(dp.get(&p).unwrap().0.docs.len(), 1);
+        let (r, _) = dp
+            .search(&crate::search::SearchParams {
+                query: "当番".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.hits[0].doc.path, "ops/oncall.md");
     }
 }
