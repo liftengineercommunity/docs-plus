@@ -195,11 +195,21 @@ pub fn build_mapping(meta: &Meta, original: Option<&Mapping>) -> Mapping {
     m
 }
 
+/// 改行を LF にそろえる。`\r\n` を先に `\n` にしてから、残った単独の `\r` を `\n` にする。
+fn normalize_line_endings(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// frontmatter と本文から文書の内容を作る。
+///
+/// 本文の改行は LF にそろえる（#64）。docs+ は blob を `hash-object --stdin` で作るので
+/// `.gitattributes` の `eol=lf` が効かず、受け取った CRLF の本文がそのまま commit・push されるため。
+/// frontmatter は serde_saphyr が `\r` をエスケープして書くので、生の `\r` が入るのは本文だけ。
 pub fn compose(mapping: &Mapping, body: &str) -> Result<String, String> {
     let yaml =
         serde_saphyr::to_string(mapping).map_err(|e| format!("frontmatter を書けません: {e}"))?;
-    let body = body.trim_start_matches(['\n', '\r']);
+    let body = normalize_line_endings(body);
+    let body = body.trim_start_matches('\n');
     let mut out = format!("---\n{}", yaml);
     if !out.ends_with('\n') {
         out.push('\n');
@@ -292,5 +302,37 @@ mod tests {
         assert_eq!(twice, out);
         let keys: Vec<&str> = again.raw.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["title", "tags", "summary", "owner", "reviewed"]);
+    }
+
+    #[test]
+    fn compose_normalizes_crlf_and_lone_cr_in_body() {
+        let meta = Meta {
+            title: "T".into(),
+            tags: vec!["a".into()],
+            summary: "S".into(),
+            ..Default::default()
+        };
+        let mapping = build_mapping(&meta, None);
+        let out = compose(&mapping, "\r\n一行目\r\n二行目\r三行目\r\n").unwrap();
+        // CRLF と単独の CR は LF になる。先頭の改行は今までどおり除く
+        assert!(!out.contains('\r'), "{out:?}");
+        assert!(out.ends_with("---\n\n一行目\n二行目\n三行目\n"), "{out:?}");
+        assert_eq!(out, compose(&mapping, "一行目\n二行目\n三行目\n").unwrap());
+    }
+
+    #[test]
+    fn compose_of_crlf_document_is_lf_and_idempotent() {
+        // 全体が CRLF の文書。frontmatter の値にはエスケープした \r も入れる
+        let src = "---\r\ntitle: T\r\ntags: [a]\r\nsummary: S\r\nmemo: \"x\\r\\ny\"\r\n---\r\n本文\r\n続き\r\n";
+        let p = parse(src, "s");
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let out = compose(&build_mapping(&p.meta, Some(&p.raw)), &p.body).unwrap();
+        assert!(!out.contains('\r'), "{out:?}");
+        assert!(out.ends_with("---\n\n本文\n続き\n"), "{out:?}");
+        let again = parse(&out, "s");
+        // 値の \r はエスケープのまま残る（生の \r にはならない）
+        assert_eq!(again.raw["memo"], Value::String("x\r\ny".into()));
+        let twice = compose(&build_mapping(&again.meta, Some(&again.raw)), &again.body).unwrap();
+        assert_eq!(twice, out);
     }
 }

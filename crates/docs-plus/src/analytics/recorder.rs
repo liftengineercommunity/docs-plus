@@ -110,18 +110,37 @@ impl DocsPlus {
             return RecordOutcome::Disabled;
         }
         // docs は本文を返したものだけ（unchanged・not_fetched・missing は別の一覧）。
-        let events: Vec<Event> = match self.index() {
+        let paths: Vec<&str> = match self.index() {
             Ok(idx) => r
                 .docs
                 .iter()
                 .map(|d| d.summary.path.as_str())
                 .filter(|path| idx.get(path).is_some())
-                .map(|path| Event::Open {
-                    path: path.to_string(),
-                })
                 .collect(),
             Err(e) => return fail(e.to_string()),
         };
+        let mut events: Vec<Event> = paths
+            .iter()
+            .map(|path| Event::Open {
+                path: path.to_string(),
+            })
+            .collect();
+        // AI が直前の検索の結果から開いたものは、検索語とも結びつける（人間の get は結びつけない）。
+        if actor == Actor::Ai {
+            match self.analytics().last_search.lock() {
+                Ok(slot) => {
+                    if let Some(last) = slot.as_ref() {
+                        events.extend(paths.iter().filter_map(|path| {
+                            last.link(path, now_ms).map(|q| Event::SearchOpen {
+                                query: q.to_string(),
+                                path: path.to_string(),
+                            })
+                        }));
+                    }
+                }
+                Err(_) => tracing::warn!("直前の検索のロックが壊れています"),
+            }
+        }
         if events.is_empty() {
             return RecordOutcome::Unchanged;
         }
@@ -623,5 +642,290 @@ mod tests {
         let after = mcp_get(&dp, args);
         assert_eq!(after["result"], clean["result"]);
         assert_eq!(tip(&repo), Some(commit));
+    }
+
+    fn spec_repo() -> TestRepo {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[
+                (
+                    "documents/spec/payment-errors.md",
+                    "---\ntitle: 決済エラー\ntags: [ops]\nsummary: 要約\n---\n決済 エラー の対処\n",
+                ),
+                ("documents/ops/oncall.md", &doc("当番")),
+            ],
+            "docs",
+        );
+        repo
+    }
+
+    fn search(dp: &DocsPlus, q: &str, now_ms: i64) -> crate::search::SearchResult {
+        search_with(
+            dp,
+            crate::search::SearchParams {
+                query: q.into(),
+                ..Default::default()
+            },
+            now_ms,
+        )
+    }
+
+    fn search_with(
+        dp: &DocsPlus,
+        p: crate::search::SearchParams,
+        now_ms: i64,
+    ) -> crate::search::SearchResult {
+        let (r, _) = dp.search(&p).unwrap();
+        dp.remember_search(&p, &r, now_ms);
+        r
+    }
+
+    fn day_json(repo: &TestRepo, actor: &str) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(&log_json(repo)).unwrap();
+        let day = day_key(day_index(NOW));
+        v["days"][day.as_str()][actor].clone()
+    }
+
+    #[test]
+    fn ai_get_within_window_records_search_open_and_open() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let r = search(&dp, "決済 エラー", NOW);
+        assert_eq!(r.hits[0].doc.path, "spec/payment-errors.md");
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        assert!(matches!(
+            dp.record_get(Actor::Ai, &p, &g, NOW + 3 * 60_000),
+            RecordOutcome::Written(_)
+        ));
+        let ai = day_json(&repo, "ai");
+        assert_eq!(
+            ai["search_open"]["エラー 決済"],
+            serde_json::json!(["spec/payment-errors.md"])
+        );
+        assert_eq!(ai["open"], serde_json::json!(["spec/payment-errors.md"]));
+    }
+
+    #[test]
+    fn late_or_outside_results_are_only_open() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        // 11 分後。
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 11 * 60_000);
+        // 結果に無い文書。
+        let (p2, g2) = get(&dp, &["ops/oncall.md"], None);
+        dp.record_get(Actor::Ai, &p2, &g2, NOW + 60_000);
+        let ai = day_json(&repo, "ai");
+        assert_eq!(ai["search_open"], serde_json::json!({}));
+        assert_eq!(
+            ai["open"],
+            serde_json::json!(["ops/oncall.md", "spec/payment-errors.md"])
+        );
+    }
+
+    #[test]
+    fn token_query_leaves_no_trace() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let q = format!("決済 エラー {token}");
+        search(&dp, &q, NOW);
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 60_000);
+        let json = log_json(&repo);
+        assert_eq!(
+            day_json(&repo, "ai")["open"],
+            serde_json::json!(["spec/payment-errors.md"])
+        );
+        assert!(
+            !json.contains(&token) && !json.contains(&token.to_lowercase()),
+            "{json}"
+        );
+        assert!(!json.contains("エラー 決済"), "{json}");
+        assert_eq!(day_json(&repo, "ai")["search_open"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn human_get_is_not_linked() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Human, &p, &g, NOW + 60_000);
+        let human = day_json(&repo, "human");
+        assert_eq!(human["search_open"], serde_json::json!({}));
+        assert_eq!(human["open"], serde_json::json!(["spec/payment-errors.md"]));
+    }
+
+    #[test]
+    fn each_search_replaces_the_last_and_opt_out_remembers_nothing() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        search(&dp, "当番", NOW + 1000);
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
+        assert_eq!(day_json(&repo, "ai")["search_open"], serde_json::json!({}));
+        let (p2, g2) = get(&dp, &["ops/oncall.md"], None);
+        dp.record_get(Actor::Ai, &p2, &g2, NOW + 3000);
+        assert_eq!(
+            day_json(&repo, "ai")["search_open"],
+            serde_json::json!({ "当番": ["ops/oncall.md"] })
+        );
+
+        let repo = spec_repo();
+        std::fs::create_dir_all(repo.clone.join(".docs-plus")).unwrap();
+        std::fs::write(
+            repo.clone.join(crate::config::LOCAL_CONFIG_FILE),
+            "[user]\nanalytics = false\n",
+        )
+        .unwrap();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        assert!(dp.analytics().last_search.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn mcp_search_then_get_links() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let args = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let s = crate::mcp::call(
+            &dp,
+            "search",
+            &args(serde_json::json!({ "query": "決済 エラー" })),
+        )
+        .unwrap();
+        // search の応答に記録の痕跡は出ない。
+        assert!(!s.to_string().contains("search_open"));
+        mcp_get(
+            &dp,
+            serde_json::json!({ "paths": ["spec/payment-errors.md"] }),
+        );
+        // 実時刻で動くので、どの日のキーでも探す。
+        let v: serde_json::Value = serde_json::from_str(&log_json(&repo)).unwrap();
+        let found = v["days"].as_object().unwrap().values().any(|d| {
+            d["ai"]["search_open"]["エラー 決済"] == serde_json::json!(["spec/payment-errors.md"])
+                && d["ai"]["open"] == serde_json::json!(["spec/payment-errors.md"])
+        });
+        assert!(found, "{v}");
+    }
+
+    #[test]
+    fn paging_keeps_earlier_pages() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let page = |offset: Option<usize>| crate::search::SearchParams {
+            query: "要約".into(),
+            filters: crate::search::Filters {
+                limit: Some(1),
+                offset,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = search_with(&dp, page(None), NOW);
+        let second = search_with(&dp, page(Some(1)), NOW + 1000);
+        assert_eq!(first.hits.len(), 1);
+        assert_eq!(second.hits.len(), 1);
+        let p1 = first.hits[0].doc.path.clone();
+        let p2 = second.hits[0].doc.path.clone();
+        assert_ne!(p1, p2);
+        // 1 ページ目にあった文書も、2 ページ目の文書も結びつく
+        let (p, g) = get(&dp, &[p1.as_str(), p2.as_str()], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
+        let mut want = vec![p1, p2];
+        want.sort();
+        assert_eq!(
+            day_json(&repo, "ai")["search_open"],
+            serde_json::json!({ "要約": want })
+        );
+    }
+
+    #[test]
+    fn paging_does_not_extend_earlier_pages() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let page = |offset: Option<usize>| crate::search::SearchParams {
+            query: "要約".into(),
+            filters: crate::search::Filters {
+                limit: Some(1),
+                offset,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let min = 60_000;
+        let first = search_with(&dp, page(None), NOW);
+        let second = search_with(&dp, page(Some(1)), NOW + 25 * min);
+        let p1 = first.hits[0].doc.path.clone();
+        let p2 = second.hits[0].doc.path.clone();
+        // 30 分前の 1 ページ目の文書は結びつかず、5 分前の 2 ページ目の文書だけ結びつく
+        let (p, g) = get(&dp, &[p1.as_str(), p2.as_str()], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 30 * min);
+        assert_eq!(
+            day_json(&repo, "ai")["search_open"],
+            serde_json::json!({ "要約": [p2] })
+        );
+    }
+
+    #[test]
+    fn offset_with_other_conditions_replaces() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        search(&dp, "決済 エラー", NOW);
+        // 別の検索語で offset つき: ページ送りの続きではないので置き換える
+        search_with(
+            &dp,
+            crate::search::SearchParams {
+                query: "当番".into(),
+                filters: crate::search::Filters {
+                    offset: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            NOW + 1000,
+        );
+        let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
+        dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
+        assert_eq!(day_json(&repo, "ai")["search_open"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn failed_mcp_search_forgets_the_last_search() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let args = |v: serde_json::Value| v.as_object().unwrap().clone();
+        crate::mcp::call(
+            &dp,
+            "search",
+            &args(serde_json::json!({ "query": "決済 エラー" })),
+        )
+        .unwrap();
+        assert!(dp.analytics().last_search.lock().unwrap().is_some());
+        // 引数が読めない search は失敗し、直前の検索を消す
+        // （索引を読めずに失敗したときも同じ経路で消す。テストでは起こしにくいので引数で確かめる）
+        assert!(
+            crate::mcp::call(
+                &dp,
+                "search",
+                &args(serde_json::json!({ "query": "当番", "rank": "unknown" })),
+            )
+            .is_err()
+        );
+        assert!(dp.analytics().last_search.lock().unwrap().is_none());
+        mcp_get(
+            &dp,
+            serde_json::json!({ "paths": ["spec/payment-errors.md"] }),
+        );
+        let v: serde_json::Value = serde_json::from_str(&log_json(&repo)).unwrap();
+        let linked = v["days"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|d| d["ai"]["search_open"] != serde_json::json!({}));
+        assert!(!linked, "{v}");
     }
 }

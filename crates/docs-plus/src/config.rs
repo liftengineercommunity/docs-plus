@@ -167,7 +167,20 @@ fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        // UTF-8 でない（UTF-16 で保存したなど）のは、TOML の構文エラーと同じく利用者が直せる誤り。
+        // 権限が無いなど、中身と関係ない失敗だけを Internal にする。
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(Error::invalid(format!(
+                "{} を読めません（UTF-8 で保存してください）: {e}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(Error::internal(format!(
+                "{} を読めません: {e}",
+                path.display()
+            )));
+        }
     };
     toml::from_str(&text)
         .map(Some)
@@ -390,5 +403,63 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn non_utf8_config_is_invalid_argument_with_file_name() {
+        let repo = TestRepo::new();
+        // BOM（FF FE）付きの UTF-16LE（UTF-8 としては不正なバイト）
+        let mut bytes: Vec<u8> = vec![0xff, 0xfe];
+        bytes.extend("[docs]\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let shared = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::write(&shared, &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
+
+        // config.local.toml も、どちらのファイルかが出る
+        let repo = TestRepo::new();
+        let local = repo.clone.join(LOCAL_CONFIG_FILE);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.local.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn config_io_error_unrelated_to_content_is_internal() {
+        // config.toml の場所にフォルダがあると、中身を読む前に入出力が失敗する
+        // （Windows では権限エラー、Unix ではフォルダのエラー。どちらも UTF-8 の誤りではない）
+        let repo = TestRepo::new();
+        std::fs::create_dir_all(repo.clone.join(CONFIG_FILE)).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::Internal);
     }
 }

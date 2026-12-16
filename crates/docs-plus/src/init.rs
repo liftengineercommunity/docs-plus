@@ -1,7 +1,7 @@
-//! `docs+ init`（SPEC 5.9）。導入の最初の一歩: `.docs-plus/config.toml` を作り、
+//! `docs+ init`。導入の最初の一歩: `.docs-plus/config.toml` を作り、
 //! `.docs-plus/config.local.toml` を `.gitignore` に足す。
 //!
-//! - 設定ファイルを作るところは `Config::load` に頼らない（設定ファイルが壊れていても、コミットが無くても動く）。
+//! - 成否は `Config::load` に頼らない（注意を出すためにだけ呼び、エラーでも止めない。設定ファイルが壊れていても、コミットが無くても動く）。
 //!   自動判定は `Config::load` と同じ関数を使う（`config::detect_docs_dir`・`config::origin_head_branch`）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
 //! - 前提（コミット・公開ブランチ・origin・設定ファイル）を確かめ、足りなければ手順を案内する。前提が欠けていてもエラーにしない。
@@ -82,7 +82,8 @@ pub struct InitReport {
     pub gitignore: GitignoreOutcome,
     /// `--docs-dir` が指定されたが、設定ファイルがすでにあるので使わなかった
     pub docs_dir_arg_unused: bool,
-    /// すでにある `config.toml` を読めなかったときのエラー（init は止めず、表示で知らせる）
+    /// 設定（`config.toml`・`config.local.toml`）を `Config::load` で読めなかったときのエラー。
+    /// init は止めず、表示で知らせる（status や search などは同じエラーで止まる）
     pub config_warning: Option<String>,
     /// `.gitignore` の確認で見つけた問題（`config.toml` が無視される・`config.local.toml` が無視されない）
     pub ignore_warnings: Vec<String>,
@@ -187,21 +188,28 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
     let prereqs = check_prereqs(&git, o);
-    // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）
-    let (public_branch, config_warning) = match &config {
-        ConfigOutcome::Created(d) => (d.public_branch.clone(), None),
-        ConfigOutcome::AlreadyExists => match config::shared_public_branch(&git) {
-            Ok(b) => (config::resolve_public_branch(&git, b.as_deref()), None),
-            // 壊れていても init は止めない（自動判定の値を使い、表示で知らせる）
-            Err(e) => (
-                config::resolve_public_branch(&git, None),
-                Some(format!(
-                    "{}\n直さないと、status や search などがこのエラーで止まります",
-                    e.message.trim_end()
-                )),
-            ),
-        },
+    // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）。
+    // 読めなければ自動判定の値を使う（読めないことは config_warning で知らせる）
+    let public_branch = match &config {
+        ConfigOutcome::Created(d) => d.public_branch.clone(),
+        ConfigOutcome::AlreadyExists => {
+            let shared = config::shared_public_branch(&git).ok().flatten();
+            config::resolve_public_branch(&git, shared.as_deref())
+        }
     };
+    // 警告は、ほかのコマンドと同じく Config::load で確かめる（TOML の構文・dirs の値・config.local.toml）。
+    // --docs-dir は渡さない（設定の dirs が不正でも、引数の値で隠れないように）
+    let config_warning = config::Config::load(&Overrides {
+        repo: Some(root.clone()),
+        docs_dir: None,
+    })
+    .err()
+    .map(|e| {
+        format!(
+            "{}\n直さないと、status や search などがこのエラーで止まります",
+            e.message.trim_end()
+        )
+    });
     Ok(InitReport {
         root,
         config,
@@ -461,12 +469,12 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
     })
 }
 
-/// `git check-ignore -q` の結果。無視される = Some(true)、されない = Some(false)、分からない = None。
-fn is_ignored(root: &Path, rel: &str) -> Option<bool> {
+/// `git -C <root> <args>` の終了コードを、0 = Some(true)、1 = Some(false)、それ以外 = None にする。
+fn git_yes_no(root: &Path, args: &[&str]) -> Option<bool> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["check-ignore", "-q", "--", rel])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -479,6 +487,22 @@ fn is_ignored(root: &Path, rel: &str) -> Option<bool> {
     }
 }
 
+/// `git check-ignore -q` の結果。無視される = Some(true)、されない = Some(false)、分からない = None。
+/// コミット済みのファイルは、.gitignore の行に当たっても「無視されない」になる。
+fn is_ignored(root: &Path, rel: &str) -> Option<bool> {
+    git_yes_no(root, &["check-ignore", "-q", "--", rel])
+}
+
+/// .gitignore などの行だけで判定した結果（コミット済みかどうかは見ない）。
+fn is_ignored_by_rules(root: &Path, rel: &str) -> Option<bool> {
+    git_yes_no(root, &["check-ignore", "-q", "--no-index", "--", rel])
+}
+
+/// コミット済み（インデックスにある）か。
+fn is_tracked(root: &Path, rel: &str) -> Option<bool> {
+    git_yes_no(root, &["ls-files", "--error-unmatch", "--", rel])
+}
+
 /// `.gitignore`（と他の除外設定）の結果、`config.toml` がコミットでき、`config.local.toml` がコミットされないかを確かめる。
 /// おかしければ警告の文を返す（ファイルは書き換えない）。
 fn check_ignore(root: &Path) -> Vec<String> {
@@ -489,7 +513,15 @@ fn check_ignore(root: &Path) -> Vec<String> {
             ".docs-plus/"
         ));
     }
-    if is_ignored(root, LOCAL_CONFIG_FILE) == Some(false) {
+    // すでにコミットされていると、.gitignore を直しても無視されない。先に確かめて、案内を分ける
+    if is_tracked(root, LOCAL_CONFIG_FILE) == Some(true) {
+        // :/ はリポジトリのルートからのパス（サブフォルダで打っても通る）。cmd.exe では単引用符が引用にならないので囲まない
+        w.push(format!(
+            "{LOCAL_CONFIG_FILE} がすでにコミットされています。.gitignore の行はコミット済みのファイルには効きません。\n\
+             git rm --cached :/{LOCAL_CONFIG_FILE} でコミットから外してください（自分の手元のファイルは残ります。コミットすると、ほかの人の手元からは pull で消えます。手で変えている人は pull が止まるので、ファイルを退避して pull し、あとで戻してもらってください）"
+        ));
+    }
+    if is_ignored_by_rules(root, LOCAL_CONFIG_FILE) == Some(false) {
         w.push(format!(
             "{LOCAL_CONFIG_FILE} が git に無視されません（後ろの行の否定などが原因かもしれません）。人ごとの設定を誤ってコミットしないよう、.gitignore を確かめてください"
         ));
@@ -602,6 +634,10 @@ fn files_lines(r: &InitReport) -> Vec<String> {
                 lines.push(note(w));
             }
         }
+    }
+    // 作ったときも、config.local.toml が壊れていれば知らせる
+    if let (ConfigOutcome::Created(_), Some(w)) = (&r.config, &r.config_warning) {
+        lines.push(note(w));
     }
     match r.gitignore {
         GitignoreOutcome::Created => {
@@ -816,7 +852,7 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                 &mut l,
                 0,
                 format!(
-                    "設定ファイルを直すか、消してから docs-plus init をやり直してください。ほかの前提は、上の公開ブランチ {b} で確かめました"
+                    "直さないと、status や search などがこのエラーで止まります。設定ファイルを直すか、消してから docs-plus init をやり直してください。ほかの前提は、上の公開ブランチ {b} で確かめました"
                 ),
             );
         }
@@ -1110,6 +1146,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run(&ov(&repo.clone)).unwrap().public_branch, "trunk");
+    }
+
+    #[test]
+    fn warns_about_broken_local_config_even_when_created() {
+        let repo = TestRepo::new();
+        let p = repo.clone.join(LOCAL_CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs\n").unwrap();
+        let r = run(&ov(&repo.clone)).unwrap();
+        assert!(matches!(r.config, ConfigOutcome::Created(_)));
+        let w = r.config_warning.as_deref().unwrap();
+        assert!(w.contains("config.local.toml"), "{w}");
+        let out = render(&r);
+        assert!(out.contains("  注意: "), "{out}");
+    }
+
+    #[test]
+    fn warns_about_invalid_dirs_but_not_hidden_by_docs_dir_arg() {
+        let repo = TestRepo::new();
+        let p = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "[docs]\ndirs = [\"../x\"]\npublic_branch = \"trunk\"\n").unwrap();
+        let o = Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("documents".into()),
+        };
+        let r = run(&o).unwrap();
+        assert!(r.config_warning.is_some());
+        // 公開ブランチは config.toml から取る（警告とは別）
+        assert_eq!(r.public_branch, "trunk");
     }
 
     #[test]

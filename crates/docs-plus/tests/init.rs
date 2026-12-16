@@ -151,8 +151,8 @@ fn init_prints_audit_workflow_example() {
     }
 }
 
-/// #16 init: 設定ファイルを作る
-mod 設定ファイルを作る {
+/// init: 設定ファイルを作る
+mod creates_config {
     use crate::common::{Sandbox, count_lines};
 
     #[test]
@@ -314,6 +314,113 @@ mod 設定ファイルを作る {
                 .contains("config.local.toml が git に無視されません"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn suggests_git_rm_cached_when_config_local_toml_is_committed() {
+        // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[user]\nname = \"someone\"\n",
+        );
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 0 で、コミットから外す方法（ルートを指す git rm --cached :/...）を案内し、
+        // コミットすると、ほかの人の手元からは pull で消えること、手で変えている人は pull が止まることも伝える。
+        // .gitignore の行は足すので、.gitignore を確かめる警告は出ない
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("config.local.toml がすでにコミットされています"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout
+                .contains("git rm --cached :/.docs-plus/config.local.toml"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout
+                .contains("コミットすると、ほかの人の手元からは pull で消えます"),
+            "{msg}"
+        );
+        assert!(
+            r.stdout.contains("手で変えている人は pull が止まる"),
+            "{msg}"
+        );
+        assert!(
+            !r.stdout
+                .contains("config.local.toml が git に無視されません"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn git_rm_cached_hint_works_from_subfolder() {
+        // 前提: 導入前に誰かが `.docs-plus/config.local.toml` をコミットしている。`documents/` フォルダがある
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[user]\nname = \"someone\"\n",
+        );
+        sb.commit("init");
+
+        // もし: サブフォルダ `documents` を指して `docs-plus init` を実行する
+        let r = sb.docs_plus(&["--repo", "documents", "init"]);
+
+        // ならば: 終了コード 0 で、git rm --cached :/.docs-plus/config.local.toml を案内する。
+        // 案内どおりに `documents` で打っても通り、コミットから外れる（手元のファイルは残る）
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("git rm --cached :/.docs-plus/config.local.toml"),
+            "{msg}"
+        );
+        sb.git(&[
+            "-C",
+            "documents",
+            "rm",
+            "--cached",
+            "-q",
+            ":/.docs-plus/config.local.toml",
+        ]);
+        let tracked = sb.git(&["ls-files"]);
+        assert!(
+            !tracked.contains(".docs-plus/config.local.toml"),
+            "{tracked}"
+        );
+        assert!(sb.read(".docs-plus/config.local.toml").is_some(), "{msg}");
+    }
+
+    #[test]
+    fn invalid_dirs_warns_without_stopping_init() {
+        // 前提: `.docs-plus/config.toml` の `dirs` にリポジトリの外を指す値が書いてある（構文は正しい）
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(".docs-plus/config.toml", "[docs]\ndirs = [\"../x\"]\n");
+        sb.commit("init");
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 終了コード 0 で、status などが止まることを注意として表示する
+        let msg = format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(0), "{msg}");
+        assert!(
+            r.stdout
+                .contains("直さないと、status や search などがこのエラーで止まります"),
+            "{msg}"
+        );
+        let status = sb.docs_plus(&["status"]);
+        assert_ne!(status.code, Some(0), "{msg}");
     }
 }
 
