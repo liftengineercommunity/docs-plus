@@ -111,6 +111,11 @@ pub struct Config {
 /// git for Windows はこうしたパスを取り出せず、書き込みも全部 `invalid path` で失敗する（#70）。
 /// 設定はチームで共有するので、どの OS でも断る。Windows で使えない名前の範囲は、文書のパスの
 /// 書き込みの検証（#69 の `paths::validate_writable_doc_path`）と同じ。
+///
+/// git がどの OS でも index に入れない名前（空の区切り・`.git` とその別名）と、`.` で始まる区切りも
+/// 断る（#76）。前者は書き込みが全部 `invalid path` で失敗する。後者は、文書のパスに `.` で始まる
+/// フォルダ（`.git`・`.docs-plus` など）を含めない SPEC 5.8 の規則に、文書フォルダもそろえたもの。
+/// 範囲は #73 の文書のパスの検証（`paths::validate_writable_doc_path`）と同じ。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
     // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
@@ -138,7 +143,26 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
             "文書フォルダに制御文字は使えません: {dir}"
         )));
     }
+    // 空（リポジトリ全体）は区切りを持たないので、空の区切りとはみなさない
+    if !d.is_empty() && d.split('/').any(str::is_empty) {
+        return Err(Error::invalid(format!(
+            "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {dir}"
+        )));
+    }
     for seg in d.split('/') {
+        // `.git`・`.GIT`・`.git.` などの `.git` の別名も、ここで断る
+        if seg.starts_with('.') {
+            return Err(Error::invalid(format!(
+                "文書フォルダに `.` で始まるフォルダ名は使えません（`{seg}`。`.git`・`.docs-plus` のような \
+                 `.` で始まるフォルダは文書の置き場所にしないので、名前を変えてください）: {dir}"
+            )));
+        }
+        if is_dot_git_alias(seg) {
+            return Err(Error::invalid(format!(
+                "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
+                 名前を変えてください）: {dir}"
+            )));
+        }
         // Windows は名前の後ろの空白を無視するので、`con /docs` の `con ` も `CON` に当たる
         let base = seg.split('.').next().unwrap_or_default();
         if is_windows_reserved_part(base.trim_end_matches(' ')) {
@@ -160,6 +184,34 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
 /// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
 /// 制御文字を除いたもの。#69 の `paths::WINDOWS_INVALID_CHARS` と同じ。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+
+/// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
+/// （`.GIT`・`.git.` など）は `clean_dir` が `.` で始まる区切りとして断るので、それ以外の次の 2 つ。
+/// - `git~1`（NTFS の短縮名。大文字小文字は問わず、後ろに `.` と空白だけが続いてもよい）。
+///   `core.protectNTFS` は git 2.24.1 から全 OS で既定オン
+/// - HFS+ が無視する文字（[`HFS_IGNORABLE_CHARS`]）を除くと `.git` になる名前（`\u{200C}.git` など。
+///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オン
+///
+/// 文書のパスに使う判定（#73 が `paths.rs` に足す `is_dot_git_alias`）と同じ中身。#73 はまだ
+/// マージされていない別ブランチなので、`paths.rs` に触らずここに置いた。両方がマージされたら 1 つにまとめる。
+fn is_dot_git_alias(seg: &str) -> bool {
+    let ntfs_short = seg
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("git~1"))
+        && seg[5..].chars().all(|c| c == '.' || c == ' ');
+    let hfs: String = seg
+        .chars()
+        .filter(|c| !HFS_IGNORABLE_CHARS.contains(c))
+        .collect();
+    ntfs_short || hfs.eq_ignore_ascii_case(".git")
+}
+
+/// HFS+ がファイル名の比較で無視する文字（git の `next_hfs_char` と同じもの）。
+/// #73 の `paths::HFS_IGNORABLE_CHARS` と同じ。
+const HFS_IGNORABLE_CHARS: [char; 16] = [
+    '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+    '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
+];
 
 /// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
 /// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
@@ -574,6 +626,88 @@ mod tests {
             "a#b",
         ] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, dir);
+        }
+    }
+
+    /// 文書フォルダが git の拒む名前（空の区切り・`.git` とその別名）か `.` で始まるフォルダなら、
+    /// 設定の読み込みで断る（#76。git の拒む名前では書き込みが全部 `invalid path` で失敗する）。
+    /// 弾くもの・通すものは、Windows 11・git 2.55.0.windows.5 の `git update-index` が
+    /// 拒むか受け付けるかを確かめたもの（HFS+ の別名は `core.protectHFS=true` のとき拒む）
+    #[test]
+    fn rejects_docs_dir_git_rejects_or_hidden() {
+        const EMPTY: &str = "空のフォルダ名";
+        const DOT: &str = "`.` で始まるフォルダ名";
+        const ALIAS: &str = "`.git` の別名";
+        let bad = [
+            ("a//b", EMPTY),
+            ("docs///x", EMPTY),
+            ("a//b/", EMPTY),
+            (".git", DOT),
+            ("docs/.GIT", DOT),
+            (".git.", DOT),
+            (".git /x", DOT),
+            (".docs-plus", DOT),
+            (".docs", DOT),
+            ("docs/.hidden", DOT),
+            ("git~1", ALIAS),
+            ("GIT~1", ALIAS),
+            ("docs/git~1", ALIAS),
+            ("git~1./x", ALIAS),
+            ("git~1 /x", ALIAS),
+            ("\u{200c}.git", ALIAS),
+            ("docs/\u{feff}.GIT\u{200d}", ALIAS),
+        ];
+        for (dir, why) in bad {
+            // config.toml の dirs（先頭でなくても断る）
+            let repo = TestRepo::new();
+            let shared = repo.clone.join(CONFIG_FILE);
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(
+                &shared,
+                format!(
+                    "[docs]\ndirs = [\"documents\", {}]\n",
+                    toml::Value::from(dir)
+                ),
+            )
+            .unwrap();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: None,
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {dir}")), "{dir:?}: {e}");
+
+            // --docs-dir
+            let repo = TestRepo::new();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+        }
+        // 近いが git が受け付ける名前は使える。空（前後の `/` だけ）はリポジトリ全体のまま
+        let repo = TestRepo::new();
+        for dir in [
+            "git~2",
+            "agit~1",
+            "git~1x",
+            "git~1.x",
+            "gitmod~1",
+            "x.git",
+            "docs/ .git",
+            "docs.d/x",
+            "\u{200c}.gitx",
+            "\u{200b}git",
+            "\u{200c}git~1",
+        ] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, dir, "{dir:?}");
+        }
+        for dir in ["", "/", "//"] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, "", "{dir:?}");
         }
     }
 
