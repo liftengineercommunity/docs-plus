@@ -173,27 +173,25 @@ pub fn classify_push_error(error: &str) -> &'static str {
     }
 }
 
-/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`NUL`・`COM1`・`aux.team` など。
-/// 最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが main に入ると、
-/// Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
+/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・
+/// `LPT0`〜`LPT9`。最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが
+/// main に入ると、Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
+/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず取り出せる。`LPT0` は拒まれる。
+/// #66（PR #67）で `user_slug` が避ける名前とも同じ）。
 fn is_windows_reserved_name(stem: &str) -> bool {
-    let base = stem
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    match base.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        _ => {
-            let b = base.as_bytes();
-            b.len() == 4
-                && (base.starts_with("COM") || base.starts_with("LPT"))
-                && b[3].is_ascii_digit()
-        }
-    }
+    let base = stem.split('.').next().unwrap_or_default();
+    matches!(
+        base.to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
+    )
 }
 
-/// 結果を PushState に反映する（Pushed・NothingToPush・Failed のときだけ呼ぶ）。
+/// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
 /// NothingToPush は「main に全部ある」ので、成功と同じ扱い（last_commit は変えない）。
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
@@ -892,16 +890,31 @@ mod push_tests {
             let saved = load_push_state(&dp.cfg.state_dir().unwrap());
             assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
         }
+        // `com0` は git for Windows も通すので push する
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", "com0"]);
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(matches!(out, PushOutcome::Pushed { .. }), "{out:?}");
+        git(
+            &repo.origin,
+            &["cat-file", "-e", "main:.docs-plus/analytics/com0.json"],
+        );
     }
 
     #[test]
     fn windows_reserved_names_are_detected() {
         for s in [
-            "con", "CON", "Prn", "aux", "nul", "COM1", "lpt9", "com0", "Aux.Team",
+            "con", "CON", "Prn", "aux", "nul", "COM1", "com9", "lpt0", "lpt9", "Aux.Team",
         ] {
             assert!(is_windows_reserved_name(s), "{s}");
         }
+        // git for Windows は COM0 を拒まない（Windows 11 でも取り出せる）。LPT0 は拒む
         for s in [
+            "com0",
+            "COM0.team",
             "Conan",
             "console",
             "auxiliary",
