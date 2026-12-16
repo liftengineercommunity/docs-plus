@@ -425,7 +425,7 @@ mod creates_config {
 }
 
 /// #19 init: 前提を確かめて案内する
-mod 前提を確かめて案内する {
+mod checks_prereqs_and_guides {
     use crate::common::Sandbox;
 
     fn msg(r: &crate::common::Run) -> String {
@@ -678,7 +678,7 @@ mod 前提を確かめて案内する {
         // ならば: `git add` に .gitignore と config.toml が並び、`git branch -M` は出ない
         assert!(
             r.stdout
-                .contains("git add .gitignore .docs-plus/config.toml"),
+                .contains("git add :/.gitignore :/.docs-plus/config.toml"),
             "{m}"
         );
         assert!(!r.stdout.contains("git branch -M"), "{m}");
@@ -688,5 +688,34 @@ mod 前提を確かめて案内する {
         let r = other.docs_plus(&["init"]);
         // ならば: 公開ブランチ（main）に直す `git branch -M main` が出る
         assert!(r.stdout.contains("git branch -M main"), "{}", msg(&r));
+    }
+
+    #[test]
+    fn initial_commit_steps_work_from_subfolder() {
+        // 前提: コミットが無いリポジトリに、サブフォルダ `sub` がある
+        let sb = Sandbox::repo("main");
+        sb.write("sub/a.md", "# a\n");
+
+        // もし: `sub` を指して `docs-plus init` を実行し、案内された `git add` を `sub` で打つ
+        let r = sb.docs_plus(&["--repo", "sub", "init"]);
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        let add = r
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("git add "))
+            .unwrap_or_else(|| panic!("git add の手順が無い\n{m}"));
+        let mut args = vec!["-C", "sub"];
+        args.extend(add.strip_prefix("git ").unwrap().split(' '));
+        sb.git(&args);
+
+        // ならば: .gitignore と config.toml がステージされる
+        let staged = sb.git(&["diff", "--cached", "--name-only"]);
+        assert!(staged.lines().any(|l| l == ".gitignore"), "{staged}\n{m}");
+        assert!(
+            staged.lines().any(|l| l == ".docs-plus/config.toml"),
+            "{staged}\n{m}"
+        );
     }
 }

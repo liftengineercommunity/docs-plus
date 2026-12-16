@@ -5,7 +5,7 @@
 //!   自動判定は `Config::load` と同じ関数を使う（`config::detect_docs_dir`・`config::origin_head_branch`）。
 //! - すでにあるものは書き換えない（`config.toml` は作るだけ、`.gitignore` は1行足すだけ）。
 //! - 前提（コミット・公開ブランチ・origin・設定ファイル）を確かめ、足りなければ手順を案内する。前提が欠けていてもエラーにしない。
-//!   `Config::load` は設定ファイルを作った後の `check_prereqs` の中だけで呼び、失敗しても止めない。
+//!   `Config::load` は設定ファイルを作った後に呼び（注意と前提の確認）、失敗しても止めない。
 //! - ネットワークに出ない（fetch・push をしない）。状態 DB（`.git/docs-plus/`）も作らない。
 
 use std::path::{Path, PathBuf};
@@ -136,7 +136,7 @@ pub struct Prereqs {
     pub config_error: Option<String>,
     /// 今のブランチ（`git symbolic-ref --short HEAD`。コミットが無くても分かる）。分からなければ None
     pub current_branch: Option<String>,
-    /// 初期コミットの `git add` に並べるファイル（作業ツリーにあり、無視されないもの）
+    /// 初期コミットの `git add` に並べるファイル（作業ツリーにあり、無視されないもの。リポジトリのルートからのパス）
     pub add_files: Vec<String>,
 }
 
@@ -625,18 +625,15 @@ fn files_lines(r: &InitReport) -> Vec<String> {
                     "  --docs-dir は使いませんでした（設定ファイルがすでにあるため）".to_string(),
                 );
             }
-            // 前提の確認（設定ファイル）で同じエラーを出すときは、ここでは重ねない
-            if let Some(w) = r
-                .config_warning
-                .as_ref()
-                .filter(|_| r.prereqs.config_error.is_none())
-            {
-                lines.push(note(w));
-            }
         }
     }
-    // 作ったときも、config.local.toml が壊れていれば知らせる
-    if let (ConfigOutcome::Created(_), Some(w)) = (&r.config, &r.config_warning) {
+    // 作ったときも、config.local.toml が壊れていれば知らせる。
+    // ただし前提の確認（設定ファイル）で同じエラーを出すときは、ここでは重ねない
+    if let Some(w) = r
+        .config_warning
+        .as_ref()
+        .filter(|_| r.prereqs.config_error.is_none())
+    {
         lines.push(note(w));
     }
     match r.gitignore {
@@ -749,7 +746,9 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                     "git commit --allow-empty -m \"docs+ を導入する\"".into(),
                 );
             } else {
-                step(&mut l, 1, format!("git add {}", p.add_files.join(" ")));
+                // :/ はリポジトリのルートからのパス（サブフォルダで打っても通る）
+                let files: Vec<String> = p.add_files.iter().map(|f| format!(":/{f}")).collect();
+                step(&mut l, 1, format!("git add {}", files.join(" ")));
                 step(&mut l, 1, "git commit -m \"docs+ を導入する\"".into());
             }
             if p.current_branch.as_deref() != Some(b.as_str()) {
@@ -1158,7 +1157,16 @@ mod tests {
         assert!(matches!(r.config, ConfigOutcome::Created(_)));
         let w = r.config_warning.as_deref().unwrap();
         assert!(w.contains("config.local.toml"), "{w}");
+        // 同じエラーは前提の確認（設定ファイル）で出すので、設定ファイルの節では重ねない
         let out = render(&r);
+        assert_eq!(out.matches("TOML parse error").count(), 1, "{out}");
+        assert!(!out.contains("注意: "), "{out}");
+        assert!(out.contains("[未] 設定の読み込みに失敗しました"), "{out}");
+        // 前提の確認でエラーが出ないとき（念のため）は、作ったときも注意として出す
+        let mut r = r;
+        r.prereqs.config_error = None;
+        let out = render(&r);
+        assert_eq!(out.matches("TOML parse error").count(), 1, "{out}");
         assert!(out.contains("  注意: "), "{out}");
     }
 
@@ -1879,7 +1887,7 @@ mod tests {
         });
         assert!(!t.contains("git branch -M"), "{t}");
         assert!(
-            t.contains("git add .gitignore .docs-plus/config.toml"),
+            t.contains("git add :/.gitignore :/.docs-plus/config.toml"),
             "{t}"
         );
         // 別の名前（master）にいる: -M を出す。.gitignore が無いときは config.toml だけ
@@ -1892,7 +1900,7 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(t.contains("git branch -M main"), "{t}");
-        assert!(t.contains("git add .docs-plus/config.toml"), "{t}");
+        assert!(t.contains("git add :/.docs-plus/config.toml"), "{t}");
         assert!(!t.contains(".gitignore"), "{t}");
         // 並べるファイルが無ければ空コミット
         let t = lines_of(&Prereqs {
