@@ -757,11 +757,27 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
             if p.has_origin {
                 step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
             }
+            // init は fetch しないので、GitHub 側にだけコミットがある（README を足して作ったなど）ことは分からない。
+            // そのまま初期コミットを push すると断られるので、先に fetch して確かめ直す道を示す
+            let add_origin = if p.has_origin {
+                String::new()
+            } else {
+                format!("git remote add {REMOTE} <GitHub のリポジトリの URL> と ")
+            };
             step(
                 &mut l,
                 0,
                 format!(
-                    "初期コミットは「変更は PR を通す」の例外です（SPEC 5.9）。ブランチ保護などで直接 push できないときは、GitHub の画面で README を作って最初のコミットにし、git pull {REMOTE} {b} で取り込んでください"
+                    "GitHub のリポジトリにすでにコミットがあるとき（README を足して作ったなど）は、この手順の代わりに {add_origin}git fetch {REMOTE} のあとで、もう一度 docs-plus init を実行してください"
+                ),
+            );
+            // ローカルで初期コミットを作ってから push を断られることが多い。ただの git pull は
+            // 関係のない履歴として止まるので、--rebase でローカルのコミットを載せ直す
+            step(
+                &mut l,
+                0,
+                format!(
+                    "初期コミットは「変更は PR を通す」の例外です（SPEC 5.9）。ブランチ保護などで直接 push できないときは、GitHub の画面で README を作って最初のコミットにし、git pull --rebase {REMOTE} {b} で取り込んでください（ローカルで作ったコミットは、その上に載せ直されます。それは PR で入れます）"
                 ),
             );
         }
@@ -809,11 +825,17 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
         if p.has_origin {
             step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
         }
+        // config.local.toml の値は config.toml より優先されるので、決めたファイルの方を書き換えてもらう
+        let file = if p.branch_from == PrereqBranchFrom::LocalConfig {
+            LOCAL_CONFIG_FILE
+        } else {
+            CONFIG_FILE
+        };
         step(
             &mut l,
             0,
             format!(
-                "別のブランチを公開ブランチにするときは、{CONFIG_FILE} の public_branch を書き換えてください"
+                "別のブランチを公開ブランチにするときは、{file} の public_branch を書き換えてください"
             ),
         );
     }
@@ -1920,6 +1942,81 @@ mod tests {
         let pr = prereqs_of(tmp.path());
         assert_eq!(pr.add_files, vec![".gitignore".to_string()]);
         assert_eq!(pr.current_branch.as_deref(), Some("trunk"));
+    }
+
+    #[test]
+    fn protected_branch_hint_pulls_with_rebase() {
+        // 手順どおりローカルで初期コミットを作ってから push を断られた場合、
+        // ただの git pull は「関係のない履歴」として止まるので、--rebase で取り込む案内にする
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        assert!(t.contains("git pull --rebase origin main"), "{t}");
+        assert!(!t.contains("git pull origin main"), "{t}");
+    }
+
+    #[test]
+    fn empty_repo_suggests_fetch_when_origin_may_have_commits() {
+        // origin があるがローカルにコミットが無い: GitHub 側にコミットがあると push が断られるので、先に fetch を案内する
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains("この手順の代わりに git fetch origin のあとで、もう一度 docs-plus init"),
+            "{t}"
+        );
+        // origin も無い: origin を足して fetch する
+        let t = lines_of(&Prereqs {
+            commits: Commits::No,
+            local_public: false,
+            origin_public: false,
+            has_origin: false,
+            ..ok_prereqs()
+        });
+        assert!(
+            t.contains(
+                "この手順の代わりに git remote add origin <GitHub のリポジトリの URL> と git fetch origin のあとで、もう一度 docs-plus init"
+            ),
+            "{t}"
+        );
+        // コミットがあれば出さない
+        let t = lines_of(&ok_prereqs());
+        assert!(!t.contains("git fetch origin のあとで、もう一度"), "{t}");
+    }
+
+    #[test]
+    fn missing_public_branch_names_the_file_it_came_from() {
+        // config.local.toml の値が優先されるので、config.toml を書き換えても変わらない
+        let missing = |from| {
+            lines_of(&Prereqs {
+                branch_from: from,
+                local_public: false,
+                origin_public: false,
+                ..ok_prereqs()
+            })
+        };
+        let t = missing(PrereqBranchFrom::LocalConfig);
+        assert!(
+            t.contains(".docs-plus/config.local.toml の public_branch を書き換えて"),
+            "{t}"
+        );
+        for from in [
+            PrereqBranchFrom::SharedConfig,
+            PrereqBranchFrom::OriginHead,
+            PrereqBranchFrom::Default,
+        ] {
+            let t = missing(from);
+            assert!(
+                t.contains(".docs-plus/config.toml の public_branch を書き換えて"),
+                "{t}"
+            );
+        }
     }
 
     #[test]

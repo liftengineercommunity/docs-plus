@@ -718,4 +718,47 @@ mod checks_prereqs_and_guides {
             "{staged}\n{m}"
         );
     }
+
+    #[test]
+    fn fetch_hint_leads_to_done_when_origin_already_has_commits() {
+        // 前提: GitHub 側（origin）にはすでにコミットがある（README を足して作ったなど）が、
+        // ローカルは `git init` と `git remote add origin` をしただけで、まだ fetch していない
+        let seed = Sandbox::repo("main");
+        seed.write("README.md", "# r\n");
+        seed.commit("init");
+        seed.add_origin("main");
+        let origin = seed.work.parent().unwrap().join("origin.git");
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+
+        // もし: `docs-plus init` を実行する
+        let r = sb.docs_plus(&["init"]);
+
+        // ならば: 初期コミットの手順と一緒に、そのまま push すると断られる場合の道（fetch してやり直す）が表示される
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+        assert!(r.stdout.contains("コミットがありません"), "{m}");
+        assert!(
+            r.stdout
+                .contains("この手順の代わりに git fetch origin のあとで、もう一度 docs-plus init"),
+            "{m}"
+        );
+
+        // もし: 案内のとおり fetch して init し直し、案内された `docs-plus sync` を実行する
+        sb.git(&["fetch", "-q", "origin"]);
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert!(r.stdout.contains("[済] コミットがあります"), "{m}");
+        assert!(r.stdout.contains("docs-plus sync"), "{m}");
+        let s = sb.docs_plus(&["sync"]);
+        assert_eq!(s.code, Some(0), "{}", msg(&s));
+
+        // ならば: もう一度 init すると前提が済んでいる
+        let again = sb.docs_plus(&["init"]);
+        assert!(
+            again.stdout.contains("前提は済んでいます"),
+            "{}",
+            msg(&again)
+        );
+    }
 }
