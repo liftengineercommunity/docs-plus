@@ -1432,6 +1432,30 @@ impl DocsPlus {
         ))
     }
 
+    /// `from...to`（共通の祖先から `to`）で、文書フォルダの中の `filter`（`A` 追加・`D` 削除など）に当たるファイル。
+    fn diff_names(&self, from: &str, to: &str, filter: &str) -> Result<Vec<String>> {
+        let mut args = vec![
+            "diff".to_string(),
+            "--name-only".into(),
+            "-z".into(),
+            "--no-renames".into(),
+            format!("--diff-filter={filter}"),
+            format!("{from}...{to}"),
+        ];
+        if !self.cfg.docs_dir.is_empty() {
+            args.extend(["--".to_string(), self.cfg.docs_dir.clone()]);
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(self
+            .cfg
+            .git
+            .run(&refs)?
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect())
+    }
+
     /// add の前に、大文字小文字（と Unicode の正規化）だけが違う名前が無いか確かめる（#77）。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、そうした文書は
@@ -1453,11 +1477,28 @@ impl DocsPlus {
             .filter_map(|e| doc_path(&e.path))
             .map(|p| (p, NameSource::Base))
             .collect();
+        // 同じ文書が既に自分のブランチにある（オフラインの add の再実行で、push だけが残っている）なら比べない。
+        // ここで止めると、コミット済みの文書を push できなくなるため
+        if existing
+            .iter()
+            .any(|(p, s)| p == path && *s == NameSource::Base)
+        {
+            return Ok(());
+        }
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
         if let Some(o) = origin_public.as_deref().filter(|o| *o != prep.public) {
+            // このブランチで消したファイルは除く（group の中で消してから綴りを変えて add する改名のため）
+            let deleted: std::collections::HashSet<String> = if prep.base == prep.public {
+                Default::default()
+            } else {
+                self.diff_names(&prep.public, &prep.base, "D")?
+                    .into_iter()
+                    .collect()
+            };
             existing.extend(
                 git.ls_tree(o, docs_dir)?
                     .iter()
+                    .filter(|e| !deleted.contains(&e.path))
                     .filter_map(|e| doc_path(&e.path))
                     .map(|p| (p, NameSource::OriginPublic)),
             );
@@ -1469,25 +1510,13 @@ impl DocsPlus {
             // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）。
             // 比べられないブランチ（公開ブランチの履歴が書き換わって共通の祖先が無いなど）は飛ばす。
             // ここで止めると、関係のない文書の add まで書けなくなるため
-            let mut args = vec![
-                "diff".to_string(),
-                "--name-only".into(),
-                "-z".into(),
-                "--no-renames".into(),
-                "--diff-filter=A".into(),
-                format!("{}...{tip}", prep.public),
-            ];
-            if !docs_dir.is_empty() {
-                args.extend(["--".to_string(), docs_dir.clone()]);
-            }
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let Ok(out) = git.run(&refs) else {
+            let Ok(added) = self.diff_names(&prep.public, &tip, "A") else {
                 continue;
             };
             existing.extend(
-                out.split(|b| *b == 0)
-                    .filter(|r| !r.is_empty())
-                    .filter_map(|r| doc_path(&String::from_utf8_lossy(r)))
+                added
+                    .iter()
+                    .filter_map(|p| doc_path(p))
                     .map(|p| (p, NameSource::OwnBranch(name.clone()))),
             );
         }
@@ -1779,31 +1808,31 @@ enum NameSource {
 }
 
 /// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
-/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りのものがあれば重ならないとみなす。
+/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りがどこかにあっても、違う綴りが
+/// 別の場所（origin の公開ブランチでの改名など）にあれば重なるとみなす。
 fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseCollision> {
-    use std::collections::{HashMap, HashSet};
-    // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
-    let mut exact: HashSet<&str> = HashSet::new();
-    let mut folded: HashMap<String, (&str, bool, &NameSource)> = HashMap::new();
+    use std::collections::HashMap;
+    // 既にある名前（ファイルとフォルダ）を、畳んだ形ごとに綴りの違うものだけ集める
+    let mut folded: HashMap<String, Vec<(&str, bool, &NameSource)>> = HashMap::new();
     for (p, source) in existing {
         let names = p
             .match_indices('/')
             .map(|(i, _)| (&p[..i], true))
             .chain(std::iter::once((p.as_str(), false)));
         for (name, folder) in names {
-            exact.insert(name);
-            folded
-                .entry(fs_fold(name))
-                .or_insert((name, folder, source));
+            let found = folded.entry(fs_fold(name)).or_default();
+            if found.iter().all(|(n, _, _)| *n != name) {
+                found.push((name, folder, source));
+            }
         }
     }
     let file = std::iter::once(path);
     let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
     file.chain(folders).find_map(|name| {
-        if exact.contains(name) {
-            return None;
-        }
-        let (found, folder, source) = folded.get(&fs_fold(name))?;
+        let (found, folder, source) = folded
+            .get(&fs_fold(name))?
+            .iter()
+            .find(|(n, _, _)| *n != name)?;
         Some(CaseCollision {
             requested: name.to_string(),
             existing: found.to_string(),
@@ -2037,6 +2066,16 @@ mod tests {
             (hit.requested.as_str(), hit.existing.as_str()),
             ("I", "\u{131}")
         );
+        // 同じ綴りがあっても、別の場所に違う綴り（origin での改名など）があれば重なる
+        let existing = vec![
+            ("ops/a.md".to_string(), NameSource::Base),
+            ("Ops/a.md".to_string(), NameSource::OriginPublic),
+        ];
+        let hit = case_collision("ops/new.md", &existing).unwrap();
+        assert_eq!(
+            (hit.existing.as_str(), hit.folder, hit.source),
+            ("Ops", true, NameSource::OriginPublic)
+        );
         // 見つけた場所を返す
         let own = NameSource::OwnBranch("docs+/u/spec-new-1".into());
         let existing = vec![("spec/new.md".to_string(), own.clone())];
@@ -2155,6 +2194,91 @@ mod tests {
         a.tags = vec!["api".into()];
         a.summary = "支払い".into();
         assert_eq!(dp.add_doc(a).unwrap().status, "written");
+    }
+
+    /// origin の公開ブランチを、ローカルの main を動かさずに進める（別のメンバーのマージ）。
+    fn advance_origin_main(repo: &TestRepo, path: &str, content: &str) {
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        git(
+            &repo.clone,
+            &["switch", "-q", "-c", "tmp-origin", "origin/main"],
+        );
+        let p = repo.clone.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-qm", "other"]);
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "tmp-origin"]);
+    }
+
+    /// オフラインで書いた add の再実行（push だけが残っている）は、その間に origin に
+    /// 大文字小文字だけ違う文書が入っても止めない（コミット済みの文書を push できなくなるため。#77）
+    #[test]
+    fn offline_add_rerun_is_not_blocked_by_case_collision() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let origin = repo.origin.to_str().unwrap().to_string();
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+        let mut a = add("spec/offline.md", "回線なしで書く");
+        a.tags = vec!["net".into()];
+        a.summary = "オフライン".into();
+        let r = dp.add_doc(a.clone()).unwrap();
+        assert!(!r.state.unwrap().pushed);
+        git(&repo.clone, &["remote", "set-url", "origin", &origin]);
+        advance_origin_main(
+            &repo,
+            "documents/spec/Offline.md",
+            &doc("別の文書", "net", "別", "本文"),
+        );
+
+        let r2 = dp.add_doc(a).unwrap();
+        assert!(r2.state.unwrap().pushed, "{:?}", r2.warnings);
+    }
+
+    /// group の中で消してから綴りを変えて add する改名は、ローカルの main が origin より遅れていても通す（#77）
+    #[test]
+    fn group_case_rename_passes_while_local_main_is_behind() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        advance_origin_main(
+            &repo,
+            "documents/spec/other.md",
+            &doc("別の文書", "net", "別", "本文"),
+        );
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let del = DeleteArgs {
+            path: "ops/oncall.md".into(),
+            base: blob,
+            group: Some("rename".into()),
+            ..Default::default()
+        };
+        let mut r = dp.delete_doc(del.clone()).unwrap();
+        if r.status == "needs_review" {
+            r = dp
+                .delete_doc(DeleteArgs {
+                    check_token: r.check_token.clone(),
+                    review: ok_all(&r),
+                    ..del
+                })
+                .unwrap();
+        }
+        assert_eq!(r.status, "written", "{r:#?}");
+
+        let mut a = add("ops/Oncall.md", "当番の手順");
+        a.group = Some("rename".into());
+        let r = dp.add_doc(a);
+        assert!(r.is_ok(), "{r:?}");
     }
 
     /// 同じ group（同じブランチ）の中の文書とも比べる（#77）
