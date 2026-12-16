@@ -81,3 +81,20 @@ fn missing_repo_path_says_folder_not_found() {
     assert_eq!(r.code, Some(2), "{msg}");
     assert!(r.stderr.contains("フォルダが見つかりません"), "{msg}");
 }
+
+#[test]
+fn file_as_repo_path_says_not_a_folder() {
+    // 前提: --repo に、フォルダではなくファイルを指定する
+    let sb = Sandbox::plain_dir();
+    sb.write("note.txt", "x\n");
+    let file = sb.work.join("note.txt");
+
+    // もし: docs-plus status --repo <ファイル> を実行する
+    let r = sb.docs_plus(&["status", "--repo", file.to_str().unwrap()]);
+
+    // ならば: 「見つかりません」ではなく、フォルダではないことを伝える
+    let msg = describe(&r);
+    assert_eq!(r.code, Some(2), "{msg}");
+    assert!(r.stderr.contains("フォルダではありません"), "{msg}");
+    assert!(!r.stderr.contains("見つかりません"), "{msg}");
+}

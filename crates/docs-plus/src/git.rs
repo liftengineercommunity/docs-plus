@@ -141,11 +141,21 @@ impl Git {
     /// `start` を含むリポジトリを開く（`git rev-parse --show-toplevel`）。
     /// 開けなければ、理由ごとに直し方が分かるエラーにする（`discover_error`）。
     pub fn discover(start: &Path) -> Result<Self> {
-        if !start.is_dir() {
-            return Err(Error::invalid(format!(
-                "フォルダが見つかりません: {}（--repo でリポジトリの中のフォルダを指定してください）",
-                start.display()
-            )));
+        // 無い・ファイルのときは、git を呼ぶ前に言い分ける。それ以外の読めない理由（権限など）は git に任せる
+        match std::fs::metadata(start) {
+            Ok(m) if !m.is_dir() => {
+                return Err(Error::invalid(format!(
+                    "フォルダではありません: {}（--repo でリポジトリの中のフォルダを指定してください）",
+                    start.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::invalid(format!(
+                    "フォルダが見つかりません: {}（--repo でリポジトリの中のフォルダを指定してください）",
+                    start.display()
+                )));
+            }
+            _ => {}
         }
         let out = Command::new("git")
             .arg("-C")
