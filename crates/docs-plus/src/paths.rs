@@ -9,6 +9,9 @@ use crate::error::{Error, Result};
 
 /// 文書パスの検証: 文書フォルダからの相対パスで、`.md` で終わり、外に出ないこと。
 /// `.` で始まるフォルダ・ファイル（`.git`・`.docs-plus` など）は文書にしない。
+///
+/// 読み取り・delete と、frontmatter の related（既にある文書の update でも見直す）に掛かるので、
+/// 既にある文書を読めない・更新できない状態にしないよう、断るものを増やさない。
 pub fn validate_doc_path(path: &str) -> Result<()> {
     let bad = |why: &str| {
         Err(Error::invalid(format!(
@@ -19,7 +22,9 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
     if path.is_empty() || p.is_absolute() || path.contains('\\') || path.starts_with('/') {
         return bad("文書フォルダからの相対パスにしてください");
     }
-    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+    // `Path::components` ではなく区切りを文字列で見る。Windows の `Path` は `a:b.md` を
+    // ドライブ名付き（`a:` + `b.md`）と読むので、「`..` や `.`」という的外れな理由で断ることになる（#73）
+    if path.split('/').any(|seg| seg == ".." || seg == ".") {
         return bad("`..` や `.` は使えません");
     }
     if !path.to_lowercase().ends_with(".md") {
@@ -34,11 +39,14 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// 書き込む（add・update）文書パスの検証: [`validate_doc_path`] に加え、Windows で使えない名前で
-/// ないこと（区切りが予約名でない・`< > : " | ? *` を含まない・区切りが `.` か空白で終わらない）。
-/// git for Windows はこうしたパスを index に入れられず（`Invalid path`）、ほかの OS で書いて main に
-/// マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
-/// `git update-index` が拒むものに合わせた（`\` と制御文字は [`validate_doc_path`] が既に断る）。
+/// 書き込む（add・update）文書パスの検証: [`validate_doc_path`] に加え、次のどれでもないこと。
+/// - Windows で使えない名前（区切りが予約名・`< > : " | ? *` を含む・区切りが `.` か空白で終わる）。
+///   git for Windows はこうしたパスを index に入れられず（`Invalid path`）、ほかの OS で書いて main に
+///   マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
+///   `git update-index` が拒むものに合わせた（`\` と制御文字は [`validate_doc_path`] が既に断る）
+/// - git がどの OS でも index に入れない名前（空の区切り・[`is_dot_git_alias`]）。add・update が
+///   git の生の `Invalid path` になる（#73）
+///
 /// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
 pub fn validate_writable_doc_path(path: &str) -> Result<()> {
     let bad = |why: String| {
@@ -46,16 +54,23 @@ pub fn validate_writable_doc_path(path: &str) -> Result<()> {
             "文書パスが不正です（{why}）: {path}"
         )))
     };
-    // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
-    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる
+    validate_doc_path(path)?;
+    if path.split('/').any(str::is_empty) {
+        return bad("`//` のような空のフォルダ名は使えません".to_string());
+    }
     if let Some(c) = path.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
         return bad(format!(
             "`{c}` は Windows で使えない文字なので、フォルダ名・ファイル名に使えません。\
              < > : \" | ? * を含まない名前にしてください"
         ));
     }
-    validate_doc_path(path)?;
     for seg in path.split('/') {
+        if is_dot_git_alias(seg) {
+            return bad(format!(
+                "`{seg}` は git が `.git` の別名とみなす名前なので、フォルダ名・ファイル名に\
+                 使えません。名前を変えてください"
+            ));
+        }
         // Windows は名前の後ろの空白を無視するので、`con .md` も `CON` に当たる
         let base = seg.split('.').next().unwrap_or_default();
         if is_windows_reserved_part(base.trim_end_matches(' ')) {
@@ -77,6 +92,32 @@ pub fn validate_writable_doc_path(path: &str) -> Result<()> {
 
 /// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+
+/// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
+/// （`.GIT`・`.git.` など）は [`validate_doc_path`] が既に断るので、それ以外の次の 2 つ。
+/// 範囲は git の `verify_path`（`is_ntfs_dotgit`・`is_hfs_dotgit`）に合わせ、git 2.55.0.windows.5 と
+/// 2.43.0（Linux）で 1 つずつ確かめた。
+/// - `git~1`（NTFS の短縮名。大文字小文字は問わず、後ろに `.` と空白だけが続いてもよい）。
+///   `core.protectNTFS` は git 2.24.1 から全 OS で既定オン
+/// - HFS+ が無視する文字（[`HFS_IGNORABLE_CHARS`]）を除くと `.git` になる名前（`\u{200C}.git` など。
+///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オン
+fn is_dot_git_alias(seg: &str) -> bool {
+    let ntfs_short = seg
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("git~1"))
+        && seg[5..].chars().all(|c| c == '.' || c == ' ');
+    let hfs: String = seg
+        .chars()
+        .filter(|c| !HFS_IGNORABLE_CHARS.contains(c))
+        .collect();
+    ntfs_short || hfs.eq_ignore_ascii_case(".git")
+}
+
+/// HFS+ がファイル名の比較で無視する文字（git の `next_hfs_char` と同じもの）。
+const HFS_IGNORABLE_CHARS: [char; 16] = [
+    '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+    '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
+];
 
 /// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
 /// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
@@ -273,10 +314,9 @@ mod tests {
             let e = validate_writable_doc_path(bad).unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
             assert!(e.message.contains("Windows で使えない文字"), "{bad}: {e}");
-            // `a:b.md`・`C:x.md` は、Windows では validate_doc_path もドライブ名付きとして断る
-            if !matches!(bad, "a:b.md" | "C:x.md") {
-                assert!(validate_doc_path(bad).is_ok(), "{bad}");
-            }
+            // 読み取り・delete の検証では、どの OS でも通す（Windows でも `a:b.md`・`C:x.md` を
+            // ドライブ名付きと読まない）
+            assert!(validate_doc_path(bad).is_ok(), "{bad}");
         }
         // `.` か空白で終わる区切り（最後の区切りは `.md` で終わるので、フォルダ名だけが当たる）
         for bad in [
@@ -319,6 +359,112 @@ mod tests {
             "a$b.md",
         ] {
             assert!(validate_writable_doc_path(ok).is_ok(), "{ok}");
+        }
+    }
+
+    /// 弾く例・通す例は、Windows 11・git 2.55.0.windows.5 と Ubuntu・git 2.43.0 の
+    /// `git update-index --add --cacheinfo` で確かめた（git はどの OS でも空の区切りを拒む）
+    #[test]
+    fn writable_paths_reject_empty_segments() {
+        for bad in ["a//b.md", "a///b.md", "ops//a/b.md"] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
+            assert!(e.message.contains("空のフォルダ名"), "{bad}: {e}");
+            // 読み取り・delete・related の検証では今までどおり通す
+            assert!(validate_doc_path(bad).is_ok(), "{bad}");
+        }
+    }
+
+    /// Windows でも `a:b.md` をドライブ名付きと読まず、正しい理由で断る（#73）
+    #[test]
+    fn drive_like_names_get_the_right_reason_on_every_os() {
+        for name in ["a:b.md", "C:x.md", "ab:c.md", "x/C:/a.md", "ops/a:b.md"] {
+            assert!(validate_doc_path(name).is_ok(), "{name}");
+            let e = validate_writable_doc_path(name).unwrap_err();
+            assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
+        }
+        // `C:/x.md` は、Windows では絶対パスなので相対パスにするよう断る（ほかの OS では
+        // `C:` というフォルダとして読み、書き込みでは `:` を断る。どちらも今までどおり）
+        for name in ["C:/x.md", "c:/a/b.md"] {
+            if cfg!(windows) {
+                let e = validate_doc_path(name).unwrap_err();
+                assert!(e.message.contains("相対パスにしてください"), "{name}: {e}");
+            } else {
+                assert!(validate_doc_path(name).is_ok(), "{name}");
+                let e = validate_writable_doc_path(name).unwrap_err();
+                assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
+            }
+        }
+        for (bad, why) in [
+            ("../x.md", "`..` や `.`"),
+            ("a/../x.md", "`..` や `.`"),
+            ("./x.md", "`..` や `.`"),
+            ("a/./x.md", "`..` や `.`"),
+            ("a/..", "`..` や `.`"),
+        ] {
+            let e = validate_doc_path(bad).unwrap_err();
+            assert!(e.message.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn writable_paths_reject_names_git_treats_as_dot_git() {
+        // `.git` の NTFS 短縮名（core.protectNTFS。git 2.24.1 から全 OS で既定オン）
+        for bad in [
+            "git~1/x.md",
+            "GIT~1/x.md",
+            "Git~1/x.md",
+            "a/git~1/x.md",
+            "git~1./x.md",
+            "git~1 /x.md",
+            "git~1. ./x.md",
+        ] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
+            assert!(e.message.contains("`.git` の別名"), "{bad}: {e}");
+            assert!(validate_doc_path(bad).is_ok(), "{bad}");
+        }
+        // HFS+ が無視する文字を除くと `.git` になる名前（core.protectHFS。macOS で既定オン）
+        for c in [
+            '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
+            '\u{202d}', '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}',
+            '\u{206f}', '\u{feff}',
+        ] {
+            for bad in [
+                format!("{c}.git/x.md"),
+                format!("{c}.GiT/x.md"),
+                format!("a/{c}.git/x.md"),
+                format!("{c}.git{c}/x.md"),
+                format!("{c}{c}.g{c}i{c}t/x.md"),
+            ] {
+                let e = validate_writable_doc_path(&bad).unwrap_err();
+                assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad:?}");
+                assert!(e.message.contains("`.git` の別名"), "{bad:?}: {e}");
+                assert!(validate_doc_path(&bad).is_ok(), "{bad:?}");
+            }
+        }
+        // git が受け付ける近い名前は書ける
+        for ok in [
+            "git~1.md",
+            "git~2/x.md",
+            "git~10/x.md",
+            "agit~1/x.md",
+            "git~1x/a.md",
+            "git~1.x/a.md",
+            "gitmod~1/x.md",
+            "gi7eba~1/x.md",
+            "\u{200b}.git/x.md",
+            "\u{2029}.git/x.md",
+            "\u{202f}.git/x.md",
+            "\u{2069}.git/x.md",
+            "\u{fffe}.git/x.md",
+            "\u{ad}.git/x.md",
+            "\u{200c}.gitx/x.md",
+            "\u{200c}.gitmodules/x.md",
+            "\u{200c}.foo/x.md",
+            "\u{200c}git~1/x.md",
+        ] {
+            assert!(validate_writable_doc_path(ok).is_ok(), "{ok:?}");
         }
     }
 
