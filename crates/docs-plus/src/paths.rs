@@ -44,8 +44,8 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
 ///   git for Windows はこうしたパスを index に入れられず（`Invalid path`）、ほかの OS で書いて main に
 ///   マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
 ///   `git update-index` が拒むものに合わせた（`\` と制御文字は [`validate_doc_path`] が既に断る）
-/// - git がどの OS でも index に入れない名前（空の区切り・[`is_dot_git_alias`]）。add・update が
-///   git の生の `Invalid path` になる（#73）
+/// - git が index に入れない名前（どの OS でも拒む空の区切りと `git~1`、macOS で拒む HFS+ の
+///   `.git` の別名。[`is_dot_git_alias`]）。add・update が git の生の `Invalid path` になる（#73）
 ///
 /// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
 pub fn validate_writable_doc_path(path: &str) -> Result<()> {
@@ -364,7 +364,7 @@ mod tests {
         }
     }
 
-    /// 弾く例・通す例は、Windows 11・git 2.55.0.windows.5 と Ubuntu・git 2.43.0 の
+    /// 弾く例は、Windows 11・git 2.55.0.windows.5 と Ubuntu・git 2.43.0 の
     /// `git update-index --add --cacheinfo` で確かめた（git はどの OS でも空の区切りを拒む）
     #[test]
     fn writable_paths_reject_empty_segments() {
