@@ -132,10 +132,13 @@ pub fn sanitize_push_error(raw: &str) -> String {
 pub fn classify_push_error(error: &str) -> &'static str {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    if has(&["利用者名"]) {
-        "利用者名が既定値のままです"
+    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける
+    if has(&["予約名"]) {
+        "利用者名から作るファイル名が Windows の予約名です"
     } else if has(&["大文字小文字"]) {
         "main のファイル名と大文字小文字が衝突しています"
+    } else if has(&["既定値"]) {
+        "利用者名が既定値のままです"
     } else if has(&["fetch first", "non-fast-forward"]) {
         // 送り直しのあいだも origin が進み続けた（ほかの人の push と重なった）。権限の問題ではない
         "ほかの人の push と重なりました"
@@ -167,6 +170,26 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "ネットワークまたはタイムアウトの問題です"
     } else {
         "原因は status の last_push_error を見てください"
+    }
+}
+
+/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`NUL`・`COM1`・`aux.team` など。
+/// 最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが main に入ると、
+/// Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let b = base.as_bytes();
+            b.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && b[3].is_ascii_digit()
+        }
     }
 }
 
@@ -260,6 +283,16 @@ impl DocsPlus {
                  config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
             )));
         }
+        let slug = crate::write::user_slug(user);
+        let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
+        // Windows の予約名のファイルは、Windows の clone で main を取り出せなくするので書かない
+        // （Windows の git はツリーを作る時点で断るが、ほかの OS の git は通してしまう）
+        if is_windows_reserved_name(&slug) {
+            return Ok(PushOutcome::Failed(format!(
+                "利用者名（{user:?}）から作るファイル名（{file}）が Windows の予約名のため、main には push しません\
+                 （Windows で main を取り出せなくなるため）。config.local.toml の [user] name を別の名前にしてください。記録はローカルに残っています"
+            )));
+        }
         if let Err(e) = self.write_pending_locked(lock, now_ms) {
             return Ok(PushOutcome::Failed(e.to_string()));
         }
@@ -267,8 +300,6 @@ impl DocsPlus {
             Ok(l) => l.log,
             Err(e) => return Ok(PushOutcome::Failed(e.to_string())),
         };
-        let slug = crate::write::user_slug(user);
-        let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
         let public = &self.cfg.public_branch;
         let origin_ref = self.cfg.origin_public_ref();
         let state_dir = self.cfg.state_dir()?;
@@ -843,6 +874,48 @@ mod push_tests {
     }
 
     #[test]
+    fn skips_push_for_windows_reserved_file_name() {
+        // `con.json` などが main に入ると、Windows の clone で main を取り出せなくなる
+        for name in ["con", "Aux.Team", "com1", "NUL"] {
+            let repo = repo();
+            git(&repo.clone, &["config", "user.name", name]);
+            let dp = open(&repo);
+            record(&dp, vec![open_event("ops/release.md")], NOW);
+            let head = origin_head(&repo);
+            let l = lock(&dp);
+            let out = dp.push_analytics(&l, NOW);
+            assert!(
+                matches!(out, PushOutcome::Failed(ref m) if m.contains("予約名")),
+                "{name}: {out:?}"
+            );
+            assert_eq!(origin_head(&repo), head, "{name}");
+            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+            assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_names_are_detected() {
+        for s in [
+            "con", "CON", "Prn", "aux", "nul", "COM1", "lpt9", "com0", "Aux.Team",
+        ] {
+            assert!(is_windows_reserved_name(s), "{s}");
+        }
+        for s in [
+            "Conan",
+            "console",
+            "auxiliary",
+            "com",
+            "COM10",
+            "lpt",
+            "nul-team",
+            "user",
+        ] {
+            assert!(!is_windows_reserved_name(s), "{s}");
+        }
+    }
+
+    #[test]
     fn permission_denied_fails_and_keeps_local_log() {
         let repo = repo();
         let dp = open(&repo);
@@ -887,6 +960,52 @@ mod push_tests {
         assert_eq!(s.last_success_at_ms, Some(NOW + 5));
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
         assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
+    }
+
+    /// push が実際に保存する失敗の理由（切り詰めた例文ではなく）を分類する。
+    fn saved_failure_class(name: &str, setup: impl Fn(&TestRepo)) -> &'static str {
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", name]);
+        setup(&repo);
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(matches!(out, PushOutcome::Failed(_)), "{name}: {out:?}");
+        let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+        classify_push_error(saved.last_error.as_deref().unwrap_or(""))
+    }
+
+    #[test]
+    fn real_failure_reasons_are_classified_by_their_cause() {
+        let none = |_: &TestRepo| {};
+        assert_eq!(
+            saved_failure_class("unknown", none),
+            "利用者名が既定値のままです"
+        );
+        assert_eq!(
+            saved_failure_class("con", none),
+            "利用者名から作るファイル名が Windows の予約名です"
+        );
+        let case_collision = |repo: &TestRepo| {
+            repo.push_from_other(
+                &[(
+                    ".docs-plus/analytics/test-user.json",
+                    "{\"schema\":1,\"user\":\"test-user\",\"days\":{}}\n",
+                )],
+                "小文字",
+            );
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+        };
+        assert_eq!(
+            saved_failure_class("Test User", case_collision),
+            "main のファイル名と大文字小文字が衝突しています"
+        );
+        let denied = |repo: &TestRepo| repo.reject_pushes("push は許可されていません");
+        assert_eq!(
+            saved_failure_class("Test User", denied),
+            "権限またはブランチ保護で拒否されています"
+        );
     }
 }
 
