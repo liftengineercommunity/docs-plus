@@ -708,8 +708,9 @@ impl DocsPlus {
 
     /// 自分のブランチ（ローカルと origin。別のマシンで push した分も入れる）のうち、先頭が `public` の
     /// 祖先でないもの（merge コミット・fast-forward でマージ済みのものは 1 回の for-each-ref で除く）。
-    /// 返り値は（ブランチ名, 先頭）。先頭は `prepare` と同じく、ローカルが無い・遅れているならリモートの先頭にする。
-    fn own_branch_tips(&self, public: &str) -> Result<Vec<(String, String)>> {
+    /// 返り値は（ブランチ名, 先頭, ローカルにもあるか）。先頭は `prepare` と同じく、ローカルが無い・
+    /// 遅れているならリモートの先頭にする。
+    fn own_branch_tips(&self, public: &str) -> Result<Vec<(String, String, bool)>> {
         let git = &self.cfg.git;
         let ns = user_namespace(&self.cfg.user);
         let local_prefix = format!("refs/heads/{ns}/");
@@ -734,12 +735,13 @@ impl DocsPlus {
         Ok(tips
             .into_iter()
             .filter_map(|(name, (local, remote))| {
+                let has_local = local.is_some();
                 let tip = match (local, remote) {
                     (Some(l), Some(r)) if l != r && self.is_ancestor(&l, &r) => r,
                     (Some(l), _) => l,
                     (None, r) => r?,
                 };
-                Some((name, tip))
+                Some((name, tip, has_local))
             })
             .collect())
     }
@@ -1498,14 +1500,15 @@ impl DocsPlus {
                     .map(|p| (p, NameSource::Base)),
             ),
             Some(o) => {
-                let (added, deleted) = if prep.base == prep.public {
+                // このブランチでの変更は、origin の公開ブランチとの共通の祖先から見る（別のマシンで新しい
+                // origin の main から作ったブランチでも、その間に他のメンバーが変えた分を混ぜないため）。
+                // 消したファイルは除き、追加・変更したファイル（origin で消されても、マージで残りうる）は足す
+                let (kept, deleted) = if prep.base == prep.public {
                     (Vec::new(), HashSet::new())
                 } else {
                     (
-                        self.diff_names(&prep.public, &prep.base, "A")?,
-                        self.diff_names(&prep.public, &prep.base, "D")?
-                            .into_iter()
-                            .collect(),
+                        self.diff_names(o, &prep.base, "d")?,
+                        self.diff_names(o, &prep.base, "D")?.into_iter().collect(),
                     )
                 };
                 let base: HashSet<String> = base.into_iter().collect();
@@ -1523,8 +1526,7 @@ impl DocsPlus {
                         }),
                 );
                 existing.extend(
-                    added
-                        .iter()
+                    kept.iter()
                         .filter_map(|p| doc_path(p))
                         .map(|p| (p, NameSource::Base)),
                 );
@@ -1532,7 +1534,7 @@ impl DocsPlus {
         }
         // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
         let public_now = newer.unwrap_or(&prep.public);
-        for (name, tip) in self.own_branch_tips(&prep.public)? {
+        for (name, tip, local) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
             }
@@ -1549,12 +1551,15 @@ impl DocsPlus {
             let Ok(added) = self.diff_names(public_now, &tip, "A") else {
                 continue;
             };
-            existing.extend(
-                added
-                    .iter()
-                    .filter_map(|p| doc_path(p))
-                    .map(|p| (p, NameSource::OwnBranch(name.clone()))),
-            );
+            existing.extend(added.iter().filter_map(|p| doc_path(p)).map(|p| {
+                (
+                    p,
+                    NameSource::OwnBranch {
+                        name: name.clone(),
+                        local,
+                    },
+                )
+            }));
         }
         let Some(hit) = case_collision(path, &existing) else {
             return Ok(());
@@ -1568,12 +1573,17 @@ impl DocsPlus {
                 ),
                 String::new(),
             ),
-            // 自分のブランチは消さない限り残るので、もう要らないブランチの消し方も添える
-            NameSource::OwnBranch(b) => (
-                format!("自分の未マージのブランチ {b} に"),
-                format!(
-                    "。そのブランチがもう要らないなら、git branch -D {b} と git push origin --delete {b} で消せます"
-                ),
+            // ローカルのブランチは消さない限り残るので、マージ済みで要らないときの消し方も添える。
+            // origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、消し方は添えない
+            NameSource::OwnBranch { name, local } => (
+                format!("自分の未マージのブランチ {name} に"),
+                if *local {
+                    format!(
+                        "。マージ済みで要らないローカルのブランチなら、git branch -D {name} で消せます"
+                    )
+                } else {
+                    String::new()
+                },
             ),
         };
         let message = if hit.folder {
@@ -1839,36 +1849,37 @@ enum NameSource {
     Base,
     /// origin の公開ブランチ（まだ sync していない分）
     OriginPublic,
-    /// 自分のほかの未マージのブランチ（名前）
-    OwnBranch(String),
+    /// 自分のほかの未マージのブランチ（名前と、ローカルにもあるか）
+    OwnBranch { name: String, local: bool },
 }
 
 /// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
-/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りがどこかにあっても、違う綴りが
-/// 別の場所（origin の公開ブランチでの改名など）にあれば重なるとみなす。
+/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りが既にあれば重ならないとみなす
+/// （公開ブランチに既に両方の綴りがあるとき、どちらの綴りでも書けずに行き詰まらないため）。
 fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseCollision> {
-    use std::collections::HashMap;
-    // 既にある名前（ファイルとフォルダ）を、畳んだ形ごとに綴りの違うものだけ集める
-    let mut folded: HashMap<String, Vec<(&str, bool, &NameSource)>> = HashMap::new();
+    use std::collections::{HashMap, HashSet};
+    // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
+    let mut exact: HashSet<&str> = HashSet::new();
+    let mut folded: HashMap<String, (&str, bool, &NameSource)> = HashMap::new();
     for (p, source) in existing {
         let names = p
             .match_indices('/')
             .map(|(i, _)| (&p[..i], true))
             .chain(std::iter::once((p.as_str(), false)));
         for (name, folder) in names {
-            let found = folded.entry(fs_fold(name)).or_default();
-            if found.iter().all(|(n, _, _)| *n != name) {
-                found.push((name, folder, source));
-            }
+            exact.insert(name);
+            folded
+                .entry(fs_fold(name))
+                .or_insert((name, folder, source));
         }
     }
     let file = std::iter::once(path);
     let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
     file.chain(folders).find_map(|name| {
-        let (found, folder, source) = folded
-            .get(&fs_fold(name))?
-            .iter()
-            .find(|(n, _, _)| *n != name)?;
+        if exact.contains(name) {
+            return None;
+        }
+        let (found, folder, source) = folded.get(&fs_fold(name))?;
         Some(CaseCollision {
             requested: name.to_string(),
             existing: found.to_string(),
@@ -2102,18 +2113,16 @@ mod tests {
             (hit.requested.as_str(), hit.existing.as_str()),
             ("I", "\u{131}")
         );
-        // 同じ綴りがあっても、別の場所に違う綴り（origin での改名など）があれば重なる
-        let existing = vec![
-            ("ops/a.md".to_string(), NameSource::Base),
-            ("Ops/a.md".to_string(), NameSource::OriginPublic),
-        ];
-        let hit = case_collision("ops/new.md", &existing).unwrap();
-        assert_eq!(
-            (hit.existing.as_str(), hit.folder, hit.source),
-            ("Ops", true, NameSource::OriginPublic)
-        );
+        // 既に両方の綴りがある（公開ブランチが既に重なっている）なら、どちらの綴りでも書ける
+        let existing = ex(&["Ops/a.md", "ops/b.md"]);
+        assert_eq!(case_collision("ops/c.md", &existing), None);
+        assert_eq!(case_collision("Ops/c.md", &existing), None);
+        assert!(case_collision("OPS/c.md", &existing).is_some());
         // 見つけた場所を返す
-        let own = NameSource::OwnBranch("docs+/u/spec-new-1".into());
+        let own = NameSource::OwnBranch {
+            name: "docs+/u/spec-new-1".into(),
+            local: true,
+        };
         let existing = vec![("spec/new.md".to_string(), own.clone())];
         let hit = case_collision("spec/NEW.md", &existing).unwrap();
         assert_eq!(hit.source, own);
@@ -2362,6 +2371,92 @@ mod tests {
         a.summary = "支払い".into();
         let r = dp.add_doc(a);
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// 書く先のブランチ（group）を別のマシンで新しい origin の main から作っていても、その間に他のメンバーが
+    /// 追加して後で消された文書を、このブランチの文書と数えない（#77）
+    #[test]
+    fn current_branch_from_newer_origin_main_counts_only_its_own_changes() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        advance_origin_main(&repo, "documents/spec/a.md", &doc("A", "api", "a", "本文"));
+        let group = branch_name("Test User", "", Some("g"));
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        git(
+            &repo.clone,
+            &["switch", "-q", "-c", "tmp-own", "origin/main"],
+        );
+        std::fs::write(
+            repo.clone.join("documents/spec/x.md"),
+            doc("X", "api", "x", "本文"),
+        )
+        .unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-qm", "own"]);
+        git(
+            &repo.clone,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{group}")],
+        );
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "tmp-own"]);
+        on_origin_main(
+            &repo,
+            &[
+                &["rm", "-q", "documents/spec/a.md"],
+                &["commit", "-qm", "rm"],
+            ],
+        );
+
+        let mut a = add("spec/A.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a.group = Some("g".into());
+        let r = dp.add_doc(a);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// このブランチで変えた文書は、origin で消されていても（マージで残りうるので）比べる（#77）
+    #[test]
+    fn add_rejects_case_variant_of_doc_modified_on_branch_but_deleted_on_origin() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let up = UpdateArgs {
+            path: "ops/oncall.md".into(),
+            base: blob,
+            body: Some("新しい手順".into()),
+            group: Some("g".into()),
+            ..Default::default()
+        };
+        let mut r = dp.update_doc(up.clone()).unwrap();
+        if r.status == "needs_review" {
+            r = dp
+                .update_doc(UpdateArgs {
+                    check_token: r.check_token.clone(),
+                    review: ok_all(&r),
+                    ..up
+                })
+                .unwrap();
+        }
+        assert_eq!(r.status, "written", "{r:#?}");
+        on_origin_main(
+            &repo,
+            &[
+                &["rm", "-q", "documents/ops/oncall.md"],
+                &["commit", "-qm", "rm"],
+            ],
+        );
+
+        let mut a = add("ops/ONCALL.md", "別の文書");
+        a.group = Some("g".into());
+        let e = dp.add_doc(a).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
     }
 
     /// group の中で消してから綴りを変えて add する改名は、ローカルの main が origin より遅れていても通す（#77）
