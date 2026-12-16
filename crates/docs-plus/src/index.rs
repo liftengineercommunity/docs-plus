@@ -7,7 +7,6 @@
 //!   足りない文書は、補ったうえで索引に入れ、`issues` に記録する（audit で直す）。
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
@@ -16,7 +15,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::frontmatter::{self, Meta};
 use crate::git::Git;
-use crate::text;
+use crate::{paths, text};
 
 /// 読ませない文書を書くファイル（文書フォルダの直下）。
 pub const IGNORE_FILE: &str = ".docsplusignore";
@@ -186,11 +185,7 @@ impl Index {
                 });
                 continue;
             };
-            let stem = Path::new(&id)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&id)
-                .to_string();
+            let stem = paths::doc_stem(&id).to_string();
             let parsed = frontmatter::parse(content, &stem);
             if let Some(e) = parsed
                 .issues
@@ -311,6 +306,22 @@ mod tests {
         assert_eq!(idx.get("spec/pay.md").unwrap().meta.tags, vec!["api"]);
         assert_eq!(idx.backlinks("ops/oncall.md")[0].path, "spec/pay.md");
         assert_eq!(idx.tags(), vec!["api", "ops"]);
+    }
+
+    /// title も見出しも無い文書の代わりの名前は、Windows でも `a:b.md` を `a:b` にする
+    /// （`Path` のようにドライブ名付きと読まない）。`:` を含む文書は新しくは書けないが、
+    /// ほかの OS で書かれて main に残りうる（#75）
+    #[test]
+    fn stem_of_drive_like_name_is_the_same_on_every_os() {
+        let repo = TestRepo::new();
+        let commit = crate::git::testutil::commit_docs_without_worktree(
+            &repo.clone,
+            &[("a:b.md", "本文だけ\n"), ("C:x.v2.md", "本文だけ\n")],
+        );
+        let git = crate::git::Git::discover(&repo.clone).unwrap();
+        let idx = Index::build_at(&git, "documents", &commit).unwrap();
+        assert_eq!(idx.get("a:b.md").unwrap().meta.title, "a:b");
+        assert_eq!(idx.get("C:x.v2.md").unwrap().meta.title, "C:x.v2");
     }
 
     #[test]

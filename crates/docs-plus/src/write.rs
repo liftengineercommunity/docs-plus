@@ -1485,11 +1485,7 @@ impl DocsPlus {
             .remove(&current_blob)
             .ok_or_else(|| Error::internal(format!("文書を読めません: {path}")))?;
         let current = String::from_utf8_lossy(&current).into_owned();
-        let stem = Path::new(&path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&path)
-            .to_string();
+        let stem = paths::doc_stem(&path).to_string();
         let parsed = frontmatter::parse(&current, &stem);
         let m = parsed.meta;
         let meta = Meta {

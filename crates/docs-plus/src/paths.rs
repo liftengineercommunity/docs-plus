@@ -3,7 +3,7 @@
 //! 文書の ID は「文書フォルダからの相対パス」（例: `ops/oncall.md`）。パスは AI の入力なので、
 //! 検証はプロンプトインジェクション対策も兼ねる（SPEC 5.8）。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{Error, Result};
 
@@ -182,28 +182,39 @@ pub fn extract_section(body: &str, name: &str) -> Option<String> {
 }
 
 /// 文書 `from` の中のリンク先 `target` を、文書フォルダからの相対パスにする。外に出るなら None。
-/// `/` で始まるリンクは文書フォルダの直下から数える。
+/// `/` で始まるリンクは文書フォルダの直下から数える（`//` で始まるものは None）。
+///
+/// 文書のパスは git のパス（区切りは `/`）なので、`Path` ではなく文字列を `/` で分けて扱う。
+/// Windows の `Path` は `a:b.md` をドライブ名付きと読み、`\` も区切りにするので、OS で結果が
+/// 変わる（#75）。空の区切りと `.` は飛ばし、`..` は 1 つ上に戻る。
 pub fn resolve_link(from: &str, target: &str) -> Option<String> {
-    let base: PathBuf = if let Some(abs) = target.strip_prefix('/') {
-        PathBuf::from(abs)
-    } else {
-        Path::new(from)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .join(target)
+    let (dir, rest) = match target.strip_prefix('/') {
+        Some(abs) if abs.starts_with('/') => return None,
+        Some(abs) => ("", abs),
+        None => (from.rsplit_once('/').map_or("", |(dir, _)| dir), target),
     };
-    let mut parts: Vec<String> = Vec::new();
-    for c in base.components() {
-        match c {
-            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
-            Component::ParentDir => {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in dir.split('/').chain(rest.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
                 parts.pop()?;
             }
-            Component::CurDir => {}
-            _ => return None,
+            _ => parts.push(seg),
         }
     }
     Some(parts.join("/"))
+}
+
+/// 文書のパスの、最後の区切りから最後の `.` より前（`ops/a.v2.md` なら `a.v2`）。title が無いときの
+/// 代わりの名前に使う。`Path::file_stem` と同じ規則（`.` で始まり、ほかに `.` が無ければ全体）を、
+/// 文字列を `/` で分けて当てる。Windows の `Path` は `a:b.md` をドライブ名付きと読み、`b` を返すので（#75）。
+pub fn doc_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        None | Some(0) => name,
+        Some(i) => &name[..i],
+    }
 }
 
 /// パスが `folder` 以下にあるか（`folder` は前後の `/` を無視する。空なら常に true）。
@@ -547,6 +558,50 @@ mod tests {
             Some("spec/c.md")
         );
         assert_eq!(resolve_link("a.md", "../../x.md"), None);
+    }
+
+    /// Windows でもリンク先 `a:b.md` をドライブ名付きと読まず、ほかの OS と同じに解決する（#75）
+    #[test]
+    fn resolves_drive_like_links_on_every_os() {
+        assert_eq!(
+            resolve_link("ops/a.md", "a:b.md").as_deref(),
+            Some("ops/a:b.md")
+        );
+        assert_eq!(resolve_link("a.md", "C:x.md").as_deref(), Some("C:x.md"));
+        assert_eq!(resolve_link("a.md", "/a:b.md").as_deref(), Some("a:b.md"));
+        assert_eq!(resolve_link("a.md", "C:/x.md").as_deref(), Some("C:/x.md"));
+        assert_eq!(
+            resolve_link("ops/a.md", "../C:/x.md").as_deref(),
+            Some("C:/x.md")
+        );
+        // `\` は区切りにしない（git のパスと同じ。Windows でも `..\x.md` を `../x.md` と読まない）
+        assert_eq!(
+            resolve_link("ops/a.md", "..\\x.md").as_deref(),
+            Some("ops/..\\x.md")
+        );
+        // 空の区切りと `.` は飛ばす。`//` で始まるものは今までどおり None
+        assert_eq!(
+            resolve_link("ops/a.md", "./b//c.md/").as_deref(),
+            Some("ops/b/c.md")
+        );
+        assert_eq!(resolve_link("ops/a.md", "//x.md"), None);
+    }
+
+    #[test]
+    fn doc_stem_matches_file_stem_rules() {
+        for (path, stem) in [
+            ("a.md", "a"),
+            ("ops/a.md", "a"),
+            ("ops/a.v2.md", "a.v2"),
+            ("a:b.md", "a:b"),
+            ("C:x.md", "C:x"),
+            ("ops/a:b.md", "a:b"),
+            ("決済/エラー.md", "エラー"),
+            (".md", ".md"),
+            ("a", "a"),
+        ] {
+            assert_eq!(doc_stem(path), stem, "{path}");
+        }
     }
 
     #[test]
