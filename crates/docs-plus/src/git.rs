@@ -13,10 +13,34 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Code, Error, Result};
 
-/// `push` の上限時間。
+/// `push` の上限時間。push はロックを持ったまま行うので、そのあいだ書き込みを待たせてよい上限として決めた。
+/// ふつうの push は数秒で終わり、重めの pre-push フックや遅いネットワークにも足りる一方、ログイン画面の
+/// 入力待ちなどで止まったときにロックを持ち続けない長さ（D57）。
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 子プロセスを止める。Windows では孫（フックなど）も含めて止める。
+/// push が終わったかを確かめる間隔。push は数秒かかるので、終わってから気づくまでの遅れ（最大でこの値）は
+/// 気にならず、確かめる回数も少なくて済む長さ。
+const PUSH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// git が失敗で終わったあと、stderr を読み終えるのを待つ上限。git とその子が終われば stderr はすぐ閉じるので
+/// ふつうは待たない。フックが起こしたプロセスが stderr を持ち続けるときに、失敗の報告を長く止めないための上限。
+const PUSH_STDERR_WAIT: Duration = Duration::from_secs(2);
+
+/// 子プロセスを、孫（フックや remote helper）ごと止められるように起動する設定をする。
+/// Unix では子をプロセスグループの長にする（`kill_tree` でグループごと止める）。Windows では何もしない
+/// （`taskkill /T` が子孫をたどる）。
+fn spawn_in_own_group(c: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = c;
+}
+
+/// 子プロセスを、孫（フックや remote helper など）も含めて止める。
+/// Unix では `spawn_in_own_group` で起動した子のプロセスグループごと SIGKILL を送る。
 fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -26,8 +50,58 @@ fn kill_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(unix)]
+    {
+        // 子はグループの長なので、グループ ID は子の PID と同じ。シェルの組み込みの kill で送る
+        // （依存も unsafe も増やさない。sh は git のフックを動かすのにも要るので、必ずある）
+        let _ = Command::new("sh")
+            .args([
+                "-c",
+                "kill -s KILL -- \"-$1\"",
+                "sh",
+                &child.id().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// `child` が終わるのを `timeout` まで待つ。`poll` は `Child::try_wait`（テストで失敗を差し込める）。
+/// 時間切れのときと、`poll` が Err を返したときは、子を孫ごと止めてから Err を返す。
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    mut poll: impl FnMut(&mut Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<std::process::ExitStatus> {
+    let start = Instant::now();
+    loop {
+        match poll(child) {
+            Ok(Some(s)) => return Ok(s),
+            Ok(None) => {}
+            Err(e) => {
+                kill_tree(child);
+                return Err(Error::new(
+                    Code::Git,
+                    format!("git push の終了を確かめられなかったため止めました: {e}"),
+                ));
+            }
+        }
+        if start.elapsed() >= timeout {
+            kill_tree(child);
+            return Err(Error::new(
+                Code::Git,
+                format!(
+                    "git push が {} 秒以内に終わらなかったため止めました（認証の入力待ち・pre-push フック・ネットワークの可能性があります）",
+                    timeout.as_secs_f32()
+                ),
+            ));
+        }
+        std::thread::sleep(PUSH_POLL_INTERVAL);
+    }
 }
 
 /// `ls-tree` の1行。
@@ -418,10 +492,12 @@ impl Git {
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        spawn_in_own_group(&mut c);
         let mut child = c
             .spawn()
             .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
-        // パイプが詰まらないよう、出力は別スレッドで読む
+        // パイプが詰まらないよう、出力は別スレッドで読む。孫プロセスがパイプを持っている間は終わらないが、
+        // タイムアウトのときは孫ごと止めるので、パイプが閉じて終わる
         let mut err_pipe = child.stderr.take().expect("stderr を piped にした");
         let mut out_pipe = child.stdout.take().expect("stdout を piped にした");
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -434,26 +510,16 @@ impl Git {
             let mut sink = Vec::new();
             let _ = out_pipe.read_to_end(&mut sink);
         });
-        let start = Instant::now();
-        let status = loop {
-            if let Some(s) = child.try_wait()? {
-                break s;
-            }
-            if start.elapsed() >= timeout {
-                kill_tree(&mut child);
-                // 読み取りスレッドは、孫プロセスがパイプを持っていると終わらないので待たない
+        let status = wait_with_timeout(&mut child, timeout, Child::try_wait)?;
+        if !status.success() {
+            let Ok(stderr) = rx.recv_timeout(PUSH_STDERR_WAIT) else {
                 return Err(Error::new(
                     Code::Git,
                     format!(
-                        "git push が {} 秒以内に終わらなかったため止めました（認証の入力待ち・pre-push フック・ネットワークの可能性があります）",
-                        timeout.as_secs_f32()
+                        "git push に失敗しました（{status}）。理由を受け取れませんでした（フックが起こしたプロセスが出力を持ったままの可能性があります）"
                     ),
                 ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if !status.success() {
-            let stderr = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+            };
             return Err(git_error(&args, &stderr));
         }
         Ok(())
@@ -703,6 +769,116 @@ mod tests {
             .status()
             .unwrap();
         assert!(heads.success());
+    }
+
+    /// pre-push フックを `body` で置く。
+    fn put_pre_push_hook(repo: &TestRepo, body: &str) {
+        let hook = repo.clone.join(".git").join("hooks").join("pre-push");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn push_failure_says_when_stderr_was_not_received() {
+        // フックが起こしたプロセスが stderr を持ったまま残ると、git が失敗で終わっても stderr を読み終えられない
+        let repo = TestRepo::new();
+        put_pre_push_hook(&repo, "#!/bin/sh\nsleep 8 >&2 &\nexit 1\n");
+        let git = Git::discover(&repo.clone).unwrap();
+        let start = Instant::now();
+        let e = git
+            .push_with_timeout("origin", "HEAD:refs/heads/x", Duration::from_secs(30))
+            .unwrap_err();
+        assert!(
+            e.message.contains("理由を受け取れませんでした"),
+            "{}",
+            e.message
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_failure_still_stops_the_child() {
+        // try_wait が Err を返しても、子プロセスを残さない
+        let repo = TestRepo::new();
+        put_pre_push_hook(&repo, "#!/bin/sh\nsleep 20\n");
+        let git = Git::discover(&repo.clone).unwrap();
+        let mut c = git.command();
+        c.args(["push", "--quiet", "origin", "HEAD:refs/heads/y"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        spawn_in_own_group(&mut c);
+        let mut child = c.spawn().unwrap();
+        let start = Instant::now();
+        let e = wait_with_timeout(&mut child, Duration::from_secs(30), |_| {
+            Err(std::io::Error::other("try_wait が失敗した"))
+        })
+        .unwrap_err();
+        assert!(e.message.contains("try_wait が失敗した"), "{}", e.message);
+        // 止めてあるので、すぐに終了の状態が取れる（20 秒のフックを待たない）
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// `pid` のプロセスがもう動いていないか（終わったか、ゾンビになって回収を待つだけか）。
+    #[cfg(unix)]
+    fn process_gone(pid: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        stat.is_empty() || stat.starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_timeout_stops_hook_processes_on_unix() {
+        // Unix では git push をプロセスグループの長にして、タイムアウトのときにグループごと止める。
+        // フックのシェル（git の子）と、その子の sleep（孫）の両方が終わっていること
+        let repo = TestRepo::new();
+        let pids = repo.clone.join("hook-pids");
+        put_pre_push_hook(
+            &repo,
+            &format!(
+                "#!/bin/sh\nsleep 20 &\necho \"$$ $!\" > '{}'\nwait\n",
+                pids.display()
+            ),
+        );
+        let git = Git::discover(&repo.clone).unwrap();
+        let e = git
+            .push_with_timeout(
+                "origin",
+                "HEAD:refs/heads/slow",
+                Duration::from_millis(1500),
+            )
+            .unwrap_err();
+        assert!(e.message.contains("終わらなかった"), "{}", e.message);
+        let text = std::fs::read_to_string(&pids).unwrap();
+        let ids: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(ids.len(), 2, "{text}");
+        // SIGKILL は非同期に届くので、少しだけ待つ
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ids.iter().all(|p| process_gone(p)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for p in &ids {
+            assert!(process_gone(p), "pid {p} が残っている");
+        }
     }
 
     /// mktree → commit-tree → update-ref を通しで行い、HEAD・ブランチ・作業ツリーが動かないことを確かめる。
