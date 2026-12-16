@@ -113,13 +113,19 @@ pub struct Config {
 /// 書き込みの検証（#69 の `paths::validate_writable_doc_path`）と同じ。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
-    // Path に頼る前に見る。Windows では `a:b` を Path がドライブ名付きと読み、`is_absolute` も偽になる
-    if let Some(c) = d.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
+    // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
+    // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）
+    let drive_absolute =
+        matches!(d.as_bytes(), [l, b':', b'/' | b'\\', ..] if l.is_ascii_alphabetic());
+    // `:` は Path に頼らず文字で見る。Windows では `a:b` を Path がドライブ名付きと読み、
+    // `is_absolute` も偽になるので、下の相対パスの検証を通ってしまう
+    if !drive_absolute && let Some(c) = d.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
         return Err(Error::invalid(format!(
             "文書フォルダに Windows で使えない文字は使えません（`{c}`。< > : \" | ? * を含まない名前にしてください）: {dir}"
         )));
     }
-    if d.split('/').any(|seg| seg == ".." || seg == ".")
+    if drive_absolute
+        || d.split('/').any(|seg| seg == ".." || seg == ".")
         || Path::new(&d).is_absolute()
         || d.contains('\\')
     {
@@ -486,7 +492,7 @@ mod tests {
             ("CONOUT$", RESERVED),
             ("docs/Conin$.x", RESERVED),
             ("a:b", CHARS),
-            ("C:/docs", CHARS),
+            ("docs/C:/x", CHARS),
             ("docs/a<b", CHARS),
             ("a>b", CHARS),
             ("a\"b", CHARS),
@@ -531,6 +537,22 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
+        }
+        // ドライブ名付きの絶対パス（Windows で絶対パスを渡したとき）は、`:` を消せではなく
+        // 相対パスにするよう伝える。どの OS でも同じ理由で断る
+        for dir in [
+            "C:/docs",
+            "c:/Users/me/repo/documents",
+            "C:\\Users\\me\\repo\\documents",
+        ] {
+            let repo = TestRepo::new();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains("相対パスにしてください"), "{dir:?}: {e}");
         }
         // 近いが git for Windows が受け付ける名前は使える
         let repo = TestRepo::new();
