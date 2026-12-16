@@ -128,10 +128,18 @@ pub struct Git {
 
 fn git_error(args: &[&str], stderr: &[u8]) -> Error {
     let msg = String::from_utf8_lossy(stderr).trim().to_string();
-    Error::new(
-        Code::Git,
-        format!("git {} に失敗しました: {msg}", args.first().unwrap_or(&"")),
-    )
+    // 先頭の `-c <設定>` は飛ばして、サブコマンドの名前を出す
+    let mut rest = args.iter();
+    let mut name = "";
+    while let Some(a) = rest.next() {
+        if *a == "-c" {
+            rest.next();
+        } else {
+            name = a;
+            break;
+        }
+    }
+    Error::new(Code::Git, format!("git {name} に失敗しました: {msg}"))
 }
 
 impl Git {
@@ -457,11 +465,24 @@ impl Git {
         tmp_index: &Path,
     ) -> Result<String> {
         let env = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
+        // 一時 index はツリーを作るためだけに使い、取り出さない。Windows の git は、main のどこかに Windows で
+        // 使えない名前（Linux で入れた `aux.md` など）があると read-tree で `invalid path` にして止まるので、
+        // その確認（core.protectNTFS・core.protectHFS）を外す。外さないと、記録の push が毎回失敗する
+        let run = |args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "core.protectNTFS=false",
+                "-c",
+                "core.protectHFS=false",
+            ];
+            full.extend_from_slice(args);
+            self.run_with(&full, None, &env)
+        };
         let result = (|| -> Result<String> {
-            self.run_with(&["read-tree", base], None, &env)?;
+            run(&["read-tree", base])?;
             let info = format!("100644,{blob},{path}");
-            self.run_with(&["update-index", "--add", "--cacheinfo", &info], None, &env)?;
-            let out = self.run_with(&["write-tree"], None, &env)?;
+            run(&["update-index", "--add", "--cacheinfo", &info])?;
+            let out = run(&["write-tree"])?;
             Ok(String::from_utf8_lossy(&out).trim().to_string())
         })();
         let _ = std::fs::remove_file(tmp_index);
@@ -1017,6 +1038,32 @@ mod tests {
         assert!(
             git.tree_with_file("no-such-rev", "a.json", &blob, &tmp)
                 .is_err()
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn tree_with_file_keeps_names_invalid_on_windows() {
+        // Linux や macOS の人は `aux.md` のような名前を main に入れられる。Windows でもツリーを作れること
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let blob = git.hash_object(b"x", true).unwrap();
+        let docs = git.mktree_blobs(&[("aux.md", &blob)]).unwrap();
+        let root_input = format!("040000 tree {docs}\tdocuments\n");
+        let root = git
+            .run_with(&["mktree"], Some(root_input.as_bytes()), &[])
+            .unwrap();
+        let root = String::from_utf8_lossy(&root).trim().to_string();
+        let base = git.commit_tree(&root, &[], "aux", true).unwrap();
+        let tmp = repo.clone.join(".git").join("tmp-index-aux");
+        let tree = git
+            .tree_with_file(&base, ".docs-plus/analytics/me.json", &blob, &tmp)
+            .unwrap();
+        let names = git.text(&["ls-tree", "-r", "--name-only", &tree]).unwrap();
+        let names: Vec<&str> = names.lines().collect();
+        assert_eq!(
+            names,
+            vec![".docs-plus/analytics/me.json", "documents/aux.md"]
         );
         assert!(!tmp.exists());
     }

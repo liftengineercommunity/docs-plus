@@ -640,8 +640,10 @@ pub fn serve(overrides: Overrides) -> Result<()> {
             .waiting()
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーが止まりました: {e}")))?;
-        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。
+        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。読み取りの fetch のあとに
+        // 別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ（保留を書けずに終わらないように）。
         let _ = tokio::task::spawn_blocking(move || {
+            dp_end.wait_background_push();
             dp_end.flush_pending(std::time::Duration::from_secs(10), crate::state::now_ms())
         })
         .await;

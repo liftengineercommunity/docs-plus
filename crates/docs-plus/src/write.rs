@@ -563,6 +563,9 @@ impl DocsPlus {
     }
 
     fn prepare(&self, path: &str, group: Option<&str>) -> Result<Prep> {
+        // 読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ
+        // （ロックの待ち時間 LOCK_WAIT より push が長いと、書き込みが失敗するため）
+        self.wait_background_push();
         let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         let git = &self.cfg.git;
 

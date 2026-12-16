@@ -1510,6 +1510,22 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn write_paths_wait_for_background_push() {
+        // 別スレッドの push がロックを持っていても、書き込み系（ここでは sync）は push が終わるのを待ってから
+        // ロックを取る（ロックの待ち時間 10 秒より push が長くても失敗しないように）
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        make_lazy_fetch_due(&dp);
+        slow_down_push(&repo, 2);
+        dp.lazy_fetch().unwrap();
+        dp.sync(true).unwrap();
+        // sync が待って回収したので、もう待つものは無い
+        assert_eq!(dp.wait_background_push(), None);
+        assert!(own_log_on_main(&repo));
+    }
+
+    #[test]
     fn write_fetch_records_origin_head_after_push() {
         // 書き込み系の fetch で記録を push した後、fetch の状態の origin の先頭は push の後の先頭
         let repo = repo();

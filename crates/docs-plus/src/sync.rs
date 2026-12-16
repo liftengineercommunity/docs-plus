@@ -63,6 +63,8 @@ impl DocsPlus {
     /// origin を確認し、結果を鮮度情報として記録する。
     /// 通信に失敗しても、呼び出し側は引き続き手元を読み、AsOf から理由を取得できる。
     pub fn fetch(&self) -> Result<()> {
+        // 別スレッドの push がロックを持っていれば、先に終わるのを待つ（write.rs の prepare と同じ）
+        self.wait_background_push();
         let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         // 検索の記録の push も行う（SEARCH_ANALYTICS 4.6）。読み取りのための fetch なので、lazy fetch と同じく
         // push は別スレッドで行い、ここでは待たない（D78・D81）
@@ -205,6 +207,8 @@ impl DocsPlus {
     /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら origin の main もローカルの
     /// 公開ブランチも変えない（fetch はする。保留分の検索の行動の記録はローカルの記録に書く）。
     pub fn sync(&self, dry_run: bool) -> Result<SyncResult> {
+        // 別スレッドの push がロックを持っていれば、先に終わるのを待つ（write.rs の prepare と同じ）
+        self.wait_background_push();
         let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         let git = &self.cfg.git;
         let public = &self.cfg.public_branch;

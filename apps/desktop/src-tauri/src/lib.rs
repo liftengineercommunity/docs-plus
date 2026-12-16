@@ -111,8 +111,17 @@ pub fn run() {
             get_document,
             review_documents
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // 終わるときは DocsPlus が落とされないので、起動時の fetch のあとに別スレッドで始めた
+            // 検索の記録の push を、ここで待つ（途中で切られると、書き込みのロックのファイルが残るため）
+            if let tauri::RunEvent::Exit = event
+                && let Ok(core) = &app.state::<DesktopCore>().0
+            {
+                core.wait_background_push();
+            }
+        });
 }
 
 #[cfg(test)]
