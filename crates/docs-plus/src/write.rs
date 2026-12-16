@@ -568,7 +568,7 @@ impl DocsPlus {
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
         let (fetch_error, origin_public) = self.fetch_origin()?;
-        self.check_namespace_case(fetch_error.as_deref())?;
+        self.check_namespace_case()?;
         let Some((_, public)) = self.cfg.read_ref() else {
             let hint = if origin_public.is_some() {
                 "origin にはあるので、sync でローカルに作ってください"
@@ -667,6 +667,8 @@ impl DocsPlus {
     pub(crate) fn fetch_origin(&self) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
+        // 確認のための記録なので、覚えられなくても fetch の結果は変えない
+        let _ = self.remember_origin_namespaces();
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
         self.with_conn(|c| match (&fetch_error, &origin_public) {
             (None, Some(head)) => state::record_fetch(c, Ok(head)),
@@ -682,63 +684,90 @@ impl DocsPlus {
         Ok((fetch_error, origin_public))
     }
 
-    /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
-    /// origin（かローカル）にあれば、書く前に止める（#78）。
+    /// fetch が origin に届いたら、origin の書き込みブランチの名前空間（`docs+/` の直下の名前）を
+    /// 状態のフォルダに覚えておく（#78）。
+    ///
+    /// 名前は FETCH_HEAD から取る。git は fetch のたびに FETCH_HEAD を書き直し、origin の ref の名前を
+    /// そのままの綴りで書く（ref をローカルに書けずに失敗したときも書き、届かなかったときは空にする）。
+    /// ローカルの ref の一覧と違って、先にできたフォルダの綴りに引きずられない。lazy fetch・sync の
+    /// fetch でも覚えるので、後でオフラインで書くときにも使える。
+    fn remember_origin_namespaces(&self) -> Result<()> {
+        let path = self
+            .cfg
+            .git
+            .text(&["rev-parse", "--git-path", "FETCH_HEAD"])?;
+        let path = self.cfg.git.root().join(path);
+        let Ok(fetch_head) = std::fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        if fetch_head.trim().is_empty() {
+            return Ok(());
+        }
+        let names = fetch_head_namespaces(&fetch_head);
+        std::fs::create_dir_all(self.cfg.state_dir()?)?;
+        std::fs::write(
+            self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE),
+            names.join("\n"),
+        )?;
+        Ok(())
+    }
+
+    /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）があれば、
+    /// 書く前に止める（#78）。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、git の loose ref の
     /// フォルダが同じになる。そのため相手のブランチを自分のブランチとして読んで積み増したり
-    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。
-    ///
-    /// ローカルの ref の一覧は、先にできたフォルダの綴りに引きずられて名前が変わるので、それだけでは
-    /// 見落とす。origin に届くときは origin に直接聞く（`ls-remote`）。fetch が回線の理由で失敗した
-    /// ときは聞かず（待ち時間を 2 回にしない）、ローカルの一覧だけで確かめる。
-    fn check_namespace_case(&self, fetch_error: Option<&str>) -> Result<()> {
+    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。origin の名前空間は、fetch で
+    /// 覚えたもの（`remember_origin_namespaces`）と、前に fetch した ref の一覧の両方で確かめる。
+    /// ローカルのブランチは、大文字小文字を区別しないファイルシステム（`core.ignorecase`）でだけ確かめる。
+    fn check_namespace_case(&self) -> Result<()> {
         let git = &self.cfg.git;
         let slug = user_slug(&self.cfg.user);
-        let mut names: Vec<String> = Vec::new();
-        // ローカルのブランチと、前に fetch した origin のブランチ
-        if let Ok(local) = git.text(&[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads/docs+/",
-            &format!("refs/remotes/{REMOTE}/docs+/"),
-        ]) {
-            names.extend(local.lines().filter_map(|r| {
-                r.strip_prefix("refs/heads/docs+/")
-                    .or_else(|| r.strip_prefix(&format!("refs/remotes/{REMOTE}/docs+/")))
-                    .map(str::to_string)
-            }));
+        let remote_prefix = format!("refs/remotes/{REMOTE}/docs+/");
+        let mut remote: Vec<String> = git
+            .text(&["for-each-ref", "--format=%(refname)", &remote_prefix])?
+            .lines()
+            .filter_map(|r| r.strip_prefix(&remote_prefix).map(str::to_string))
+            .collect();
+        if let Ok(saved) =
+            std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE))
+        {
+            remote.extend(saved.lines().map(str::to_string));
         }
-        // fetch が成功した、または origin には届いたが ref を書けずに失敗した（大文字小文字だけ違う ref など）
-        let reachable = fetch_error.is_none_or(|e| {
-            e.contains("cannot lock ref") || e.contains("unable to update local ref")
-        });
-        if reachable && let Ok(remote) = git.text(&["ls-remote", REMOTE, "refs/heads/docs+/*"]) {
-            names.extend(remote.lines().filter_map(|l| {
-                l.split('\t')
-                    .nth(1)?
-                    .strip_prefix("refs/heads/docs+/")
-                    .map(str::to_string)
-            }));
+        let found = case_variant_namespaces(&slug, remote.iter().map(String::as_str));
+        let reason = "Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします";
+        if !found.is_empty() {
+            return Err(Error::new(
+                Code::Git,
+                format!(
+                    "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。{reason}。\
+                     別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
+                     以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
+                    namespace_list(&found)
+                ),
+            ));
         }
-        let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
-        if found.is_empty() {
+        if git.config("core.ignorecase").as_deref() != Some("true") {
             return Ok(());
         }
-        let list = found
-            .iter()
-            .map(|n| format!("docs+/{n}/"))
-            .collect::<Vec<_>>()
-            .join("、");
-        Err(Error::new(
-            Code::Git,
-            format!(
-                "自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {list} があるので、書き込みを止めました。\
-                 Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
-                 別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
-                 以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください"
-            ),
-        ))
+        let local: Vec<String> = git
+            .text(&["for-each-ref", "--format=%(refname)", "refs/heads/docs+/"])?
+            .lines()
+            .filter_map(|r| r.strip_prefix("refs/heads/docs+/").map(str::to_string))
+            .collect();
+        let found = case_variant_namespaces(&slug, local.iter().map(String::as_str));
+        if !found.is_empty() {
+            return Err(Error::new(
+                Code::Git,
+                format!(
+                    "ローカルに、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} のブランチがあるので、書き込みを止めました。{reason}。\
+                     レビューのために checkout したものなど要らないブランチなら、git branch -D で消してください。\
+                     以前に自分が別の綴りで書いたものなら、.docs-plus/config.local.toml の [user] name をその綴りに戻してください",
+                    namespace_list(&found)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// ブランチの変更が、ローカルの公開ブランチか origin の公開ブランチのどちらかにすべて入っているか。
@@ -1656,6 +1685,35 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
         .collect()
 }
 
+/// fetch で覚えた origin の名前空間を置くファイル（状態のフォルダの中。#78）
+const ORIGIN_NAMESPACES_FILE: &str = "origin-namespaces";
+
+/// FETCH_HEAD（`<oid>\t<not-for-merge>\tbranch '<名前>' of <URL>`）から、書き込みブランチの
+/// 名前空間（`docs+/` の直下の名前）を取り出す（#78）。
+fn fetch_head_namespaces(fetch_head: &str) -> Vec<String> {
+    let mut names: Vec<String> = fetch_head
+        .lines()
+        .filter_map(|l| l.splitn(3, '\t').nth(2))
+        .filter_map(|d| d.strip_prefix("branch '"))
+        .filter_map(|d| d.rsplit_once("' of ").map(|(name, _)| name))
+        .filter_map(|name| name.strip_prefix("docs+/"))
+        .filter_map(|rest| rest.split('/').next())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 名前空間の一覧をエラーに書く形にする（`docs+/moto/、docs+/MOTO/`）。
+fn namespace_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("docs+/{n}/"))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 /// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
 /// 大文字小文字だけが違うものを返す（#78）。利用者名の slug は `escape_ref_part` で ASCII だけに
 /// なるので、ASCII の大文字小文字で比べる。
@@ -1858,6 +1916,92 @@ mod tests {
             case_variant_namespaces("Moto", std::iter::empty()),
             Vec::<String>::new()
         );
+    }
+
+    /// origin（テストでは Windows の上の bare リポジトリ）に、大文字小文字をそのまま保って ref を作る。
+    /// loose ref だと先にあるフォルダの綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
+    fn put_packed_ref(origin: &Path, name: &str, oid: &str) {
+        git(origin, &["pack-refs", "--all"]);
+        let path = origin.join("packed-refs");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap().to_string();
+        let mut refs: Vec<String> = lines.map(str::to_string).collect();
+        refs.push(format!("{oid} {name}"));
+        refs.sort_by(|a, b| a.split(' ').nth(1).cmp(&b.split(' ').nth(1)));
+        std::fs::write(&path, format!("{header}\n{}\n", refs.join("\n"))).unwrap();
+        assert!(git(origin, &["for-each-ref", "--format=%(refname)"]).contains(name));
+    }
+
+    #[test]
+    fn fetch_head_namespaces_reads_exact_remote_names() {
+        let fetch_head = "a\t\tbranch 'main' of https://example.com/r\n\
+                          b\tnot-for-merge\tbranch 'docs+/Moto/a' of https://example.com/r\n\
+                          c\tnot-for-merge\tbranch 'docs+/moto/b' of https://example.com/r\n\
+                          d\tnot-for-merge\tbranch 'docs+/moto/c' of https://example.com/r\n\
+                          e\tnot-for-merge\ttag 'docs+/x/v1' of https://example.com/r\n\
+                          f\tnot-for-merge\tbranch 'feat/docs+/y' of https://example.com/r\n";
+        assert_eq!(fetch_head_namespaces(fetch_head), ["Moto", "moto"]);
+        assert_eq!(fetch_head_namespaces(""), Vec::<String>::new());
+    }
+
+    /// 自分のフォルダが先にあって、相手の ref がその綴りで見えても、fetch で覚えた origin の名前で
+    /// 気づく（後でオフラインで書くときも。#78）
+    #[test]
+    fn write_refuses_offline_using_names_remembered_at_fetch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        // 自分のブランチを push して、自分の綴りのフォルダを先に作る
+        let mut a = add("spec/one.md", "一つ目");
+        a.tags = vec!["api".into()];
+        a.summary = "一".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+        // 相手（test-user）が同じ文書のブランチを push した
+        let theirs = branch_name("Test User", "spec/new.md", None).replacen(
+            "docs+/Test-User/",
+            "docs+/test-user/",
+            1,
+        );
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        put_packed_ref(&repo.origin, &format!("refs/heads/{theirs}"), &main);
+        // lazy fetch などで fetch した後、オフラインになった
+        dp.fetch_origin().unwrap();
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let e = dp.add_doc(a).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+    }
+
+    /// 大文字小文字だけ違う名前空間のローカルのブランチは、大文字小文字を区別しないファイルシステムでだけ止め、
+    /// 消し方を添える（#78）
+    #[test]
+    fn local_branch_with_namespace_differing_only_in_case_blocks_only_case_insensitive_fs() {
+        let repo = base_repo();
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &["update-ref", "refs/heads/docs+/test-user/review", &main],
+        );
+        let dp = open(&repo);
+        let doc_args = || {
+            let mut a = add("spec/new.md", "決済の仕様");
+            a.tags = vec!["api".into()];
+            a.summary = "支払い".into();
+            a
+        };
+        git(&repo.clone, &["config", "core.ignorecase", "true"]);
+        let e = dp.add_doc(doc_args()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("git branch -D"), "{}", e.message);
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+        git(&repo.clone, &["config", "core.ignorecase", "false"]);
+        assert_eq!(dp.add_doc(doc_args()).unwrap().status, "written");
     }
 
     /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る（#78）。
