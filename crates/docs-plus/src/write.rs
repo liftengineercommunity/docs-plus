@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::app::DocsPlus;
 use crate::config::REMOTE;
@@ -1393,6 +1394,61 @@ impl DocsPlus {
         ))
     }
 
+    /// add の前に、大文字小文字（と Unicode の正規化）だけが違う名前が無いか確かめる（#77）。
+    ///
+    /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、そうした文書は
+    /// checkout で 1 つのファイル（フォルダなら 1 つのフォルダ）に重なる。比べる相手は、書く先の
+    /// 基準（ローカルの公開ブランチ＋このブランチ）にある文書フォルダのファイルと、自分のほかの
+    /// 未マージのブランチで変えたファイル（両方マージされると公開ブランチで重なるため）。
+    /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
+    fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<()> {
+        let git = &self.cfg.git;
+        let doc_path = |p: &str| self.cfg.doc_id(p).map(str::to_string);
+        let mut existing: Vec<(String, Option<String>)> = git
+            .ls_tree(&prep.base, &self.cfg.docs_dir)?
+            .iter()
+            .filter_map(|e| doc_path(&e.path))
+            .map(|p| (p, None))
+            .collect();
+        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        for (name, tip) in self.own_branches()? {
+            if name == prep.branch || self.merged(&prep.public, origin_public.as_deref(), &tip)? {
+                continue;
+            }
+            let changed: std::collections::HashSet<String> = self
+                .changed_paths(&prep.public, &tip)?
+                .into_iter()
+                .collect();
+            existing.extend(
+                git.ls_tree(&tip, &self.cfg.docs_dir)?
+                    .iter()
+                    .filter(|e| changed.contains(&e.path))
+                    .filter_map(|e| doc_path(&e.path))
+                    .map(|p| (p, Some(name.clone()))),
+            );
+        }
+        let Some(hit) = case_collision(path, &existing) else {
+            return Ok(());
+        };
+        let place = match &hit.branch {
+            Some(b) => format!("自分の未マージのブランチ {b} に"),
+            None => String::new(),
+        };
+        let message = if hit.folder {
+            let fixed = format!("{}{}", hit.existing, &path[hit.requested.len()..]);
+            format!(
+                "大文字小文字だけが違うフォルダ {}/ が{place}既にあります: {path}（Windows・macOS では同じフォルダになります。{fixed} のように、既にあるフォルダの綴りに合わせてください）",
+                hit.existing
+            )
+        } else {
+            format!(
+                "大文字小文字だけが違うパスの文書が{place}既にあります: {path}（既にあるのは {}。Windows・macOS では同じファイルになります。書き換えるならそのパスで update を、別の文書なら別の名前で add してください）",
+                hit.existing
+            )
+        };
+        Err(Error::new(Code::AlreadyExists, message))
+    }
+
     // -----------------------------------------------------------------------
     // add / update / delete
 
@@ -1439,6 +1495,7 @@ impl DocsPlus {
             }
             None => {}
         }
+        self.check_case_collision(&prep, &path)?;
 
         let mut warnings = self.related_warnings(&prep.index, &meta.related);
         warnings.extend(self.tag_warnings(&prep.index, &meta.tags));
@@ -1594,6 +1651,78 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// 大文字小文字を区別しないファイルシステムで同じ名前になるかを比べるための形（#77）。
+///
+/// Windows の NTFS は ASCII に限らず Unicode の大文字小文字を 1 文字ずつ同一視し（`ı` と `I`、`ς` と `Σ` も同じ）、
+/// macOS の APFS（既定）は大文字小文字に加えて Unicode の正規化の違い（NFC と NFD）も同一視する。
+/// どちらかで重なるものを拾えるよう、NFC にしてから 1 文字ずつ大文字にして小文字に戻す（単純な畳み込みの近似）。
+/// `ß` と `ss` のように文字数が変わる対応は、どちらのファイルシステムも同一視しないので畳まない。
+fn fs_fold(s: &str) -> String {
+    // 対応が 1 文字になるときだけ使う（単純な対応の近似）
+    fn single(mut mapped: impl Iterator<Item = char>, c: char) -> char {
+        match (mapped.next(), mapped.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    }
+    let folded: String = s
+        .nfc()
+        .map(|c| {
+            let upper = single(c.to_uppercase(), c);
+            single(upper.to_lowercase(), upper)
+        })
+        .collect();
+    folded.nfc().collect()
+}
+
+/// `case_collision` で見つかった、重なる既存の名前。
+#[derive(Debug, PartialEq, Eq)]
+struct CaseCollision {
+    /// 書こうとしたパスのうち、重なった部分（ファイルならパス全体、フォルダならその先頭からの部分）
+    requested: String,
+    /// 既にある綴り（フォルダなら末尾の `/` を除いたもの）
+    existing: String,
+    /// フォルダの名前が重なったか（false ならファイル）
+    folder: bool,
+    /// 自分の未マージのブランチで見つかったなら、その名前
+    branch: Option<String>,
+}
+
+/// `path` が、`existing`（パスと、見つけたブランチ）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
+/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りのものがあれば重ならないとみなす。
+fn case_collision(path: &str, existing: &[(String, Option<String>)]) -> Option<CaseCollision> {
+    use std::collections::{HashMap, HashSet};
+    // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
+    let mut exact: HashSet<&str> = HashSet::new();
+    let mut folded: HashMap<String, (&str, bool, &Option<String>)> = HashMap::new();
+    for (p, branch) in existing {
+        let names = p
+            .match_indices('/')
+            .map(|(i, _)| (&p[..i], true))
+            .chain(std::iter::once((p.as_str(), false)));
+        for (name, folder) in names {
+            exact.insert(name);
+            folded
+                .entry(fs_fold(name))
+                .or_insert((name, folder, branch));
+        }
+    }
+    let file = std::iter::once(path);
+    let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
+    file.chain(folders).find_map(|name| {
+        if exact.contains(name) {
+            return None;
+        }
+        let (found, folder, branch) = folded.get(&fs_fold(name))?;
+        Some(CaseCollision {
+            requested: name.to_string(),
+            existing: found.to_string(),
+            folder: *folder,
+            branch: (*branch).clone(),
+        })
+    })
 }
 
 impl crate::git::Git {
@@ -1765,6 +1894,147 @@ mod tests {
         assert_eq!(as_of.fetch_status, "ok");
     }
 
+    #[test]
+    fn fs_fold_matches_case_insensitive_file_systems() {
+        let same = |a: &str, b: &str| fs_fold(a) == fs_fold(b);
+        assert!(same("OPS/A.md", "ops/a.md"));
+        assert!(same("\u{c4}.md", "\u{e4}.md")); // Ä と ä（ASCII 以外も NTFS・APFS は同一視する）
+        assert!(same("\u{131}.md", "I.md")); // ı と I（NTFS は ı を I に大文字化して比べる）
+        assert!(same("\u{3c2}.md", "\u{3a3}.md")); // ς と Σ
+        assert!(same("caf\u{e9}.md", "CAFE\u{301}.md")); // NFC と NFD（APFS）
+        assert!(!same("stra\u{df}e.md", "strasse.md")); // ß と ss は同一視しない
+        assert!(!same("a.md", "b.md"));
+    }
+
+    #[test]
+    fn case_collision_finds_file_then_folder_and_ignores_exact_names() {
+        let ex = |paths: &[&str]| -> Vec<(String, Option<String>)> {
+            paths.iter().map(|p| (p.to_string(), None)).collect()
+        };
+        let existing = ex(&["ops/oncall.md", "spec/pay.md"]);
+        // 同じ綴りは重ならない（ほかの重複チェックに任せる）
+        assert_eq!(case_collision("ops/oncall.md", &existing), None);
+        assert_eq!(case_collision("ops/new.md", &existing), None);
+        assert_eq!(case_collision("new.md", &existing), None);
+        // ファイル全体を先に比べる
+        let hit = case_collision("OPS/ONCALL.md", &existing).unwrap();
+        assert_eq!(
+            hit,
+            CaseCollision {
+                requested: "OPS/ONCALL.md".into(),
+                existing: "ops/oncall.md".into(),
+                folder: false,
+                branch: None,
+            }
+        );
+        // フォルダだけが違う（深いフォルダも見る）
+        let hit = case_collision("Spec/a/b.md", &existing).unwrap();
+        assert_eq!(
+            (hit.requested.as_str(), hit.existing.as_str(), hit.folder),
+            ("Spec", "spec", true)
+        );
+        let existing = ex(&["ops/night/oncall.md"]);
+        let hit = case_collision("ops/Night/x.md", &existing).unwrap();
+        assert_eq!(
+            (hit.requested.as_str(), hit.existing.as_str(), hit.folder),
+            ("ops/Night", "ops/night", true)
+        );
+        // 綴りの長さ（バイト数）が違っても、書こうとした側の重なった部分を返す
+        let existing = ex(&["\u{131}/a.md"]);
+        let hit = case_collision("I/b.md", &existing).unwrap();
+        assert_eq!(
+            (hit.requested.as_str(), hit.existing.as_str()),
+            ("I", "\u{131}")
+        );
+        // 見つけたブランチを返す
+        let existing = vec![(
+            "spec/new.md".to_string(),
+            Some("docs+/u/spec-new-1".to_string()),
+        )];
+        let hit = case_collision("spec/NEW.md", &existing).unwrap();
+        assert_eq!(hit.branch.as_deref(), Some("docs+/u/spec-new-1"));
+    }
+
+    /// 大文字小文字だけ違うパスは、Windows・macOS の checkout で 1 つのファイルに重なるので add で断る（#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_case_from_public_doc() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        for path in [
+            "OPS/ONCALL.md",
+            "ops/Oncall.md",
+            "OPS/oncall.md",
+            "ops/oncall.MD",
+        ] {
+            let e = dp.add_doc(add(path, "別の文書")).unwrap_err();
+            assert_eq!(e.code, Code::AlreadyExists, "{path}: {e:?}");
+            assert!(e.message.contains("ops/oncall.md"), "{path}: {}", e.message);
+        }
+        // フォルダの大文字小文字だけが違うのも、Windows・macOS では同じフォルダに混ざるので断る
+        let e = dp.add_doc(add("OPS/new.md", "新しい手順")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("ops/"), "{}", e.message);
+        // 何も書いていない
+        assert_eq!(dp.status().unwrap().0.my_branches.pushed, 0);
+        // 既存と同じ綴りのフォルダなら書ける
+        let mut a = add("ops/new.md", "新しい手順");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        assert!(dp.add_doc(a).is_ok());
+    }
+
+    /// 自分の未マージの書き込みブランチで追加した文書とも比べる（両方マージされると main で重なる。#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_case_from_own_unmerged_doc() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+
+        let e = dp.add_doc(add("spec/NEW.md", "別の仕様")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("spec/new.md"), "{}", e.message);
+        let e = dp.add_doc(add("Spec/other.md", "別の仕様")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("spec/"), "{}", e.message);
+        assert_eq!(dp.status().unwrap().0.my_branches.pushed, 1);
+    }
+
+    /// 同じ group（同じブランチ）の中の文書とも比べる（#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_case_within_group() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a.group = Some("g".into());
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+        let mut b = add("SPEC/New.md", "別の仕様");
+        b.group = Some("g".into());
+        let e = dp.add_doc(b).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+    }
+
+    /// macOS（APFS）は Unicode の正規化の違いも同じ名前として扱うので、NFC と NFD だけ違うパスも断る（#77）
+    #[test]
+    fn add_rejects_path_differing_only_in_unicode_normalization() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                "documents/ops/caf\u{e9}.md",
+                &doc("当番の手順", "ops", "夜間の当番", "夜間は電話する"),
+            )],
+            "docs",
+        );
+        let dp = open(&repo);
+        let e = dp
+            .add_doc(add("ops/CAFE\u{301}.md", "別の文書"))
+            .unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+    }
     #[test]
     fn review_gate_then_write_records_review_in_commit() {
         let repo = base_repo();
