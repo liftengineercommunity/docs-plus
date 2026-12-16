@@ -89,11 +89,12 @@ fn safe_directory_from(stderr: &str) -> Option<String> {
 /// stderr は `LC_ALL=C` で英語にそろえたものを渡す（判定が利用者の言語設定に左右されないように）。
 ///
 /// - リポジトリの外（`not a git repository (or any ...)`）: `InvalidArgument`。`--repo` で直せる
-/// - 所有者違い（`detected dubious ownership`）: `Git`。`safe.directory` の追加を案内する
+/// - 所有者違い（`detected dubious ownership`・古い git の `unsafe repository`）: `Git`。`safe.directory` の追加を案内する
 /// - それ以外（壊れた `.git` など）: `Git`。git の理由を 1 行にして伝える
 fn discover_error(start: &Path, stderr: &[u8], exit_code: Option<i32>) -> Error {
     let stderr = String::from_utf8_lossy(stderr);
-    if stderr.contains("detected dubious ownership") {
+    // git 2.36 より前（2.35.2 や、修正を取り込んだ古い版）は `unsafe repository ('...' is owned by someone else)`
+    if stderr.contains("detected dubious ownership") || stderr.contains("unsafe repository (") {
         let command = match safe_directory_from(&stderr) {
             // Windows のパスは `"` を含まないので、そのまま囲めばスペースを含むパスでも貼り付けて動く
             Some(path) => format!("git config --global --add safe.directory \"{path}\""),
@@ -724,6 +725,20 @@ mod tests {
             );
             assert!(!e.message.contains('\n'), "{}", e.message);
         }
+
+        // 古い git（2.35.2）の書き方。パスは引用されない
+        let e = discover_error(
+            start,
+            b"fatal: unsafe repository ('C:/My Repo' is owned by someone else)\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory C:/My Repo\n",
+            Some(128),
+        );
+        assert_eq!(e.code, Code::Git);
+        assert!(
+            e.message
+                .contains("git config --global --add safe.directory \"C:/My Repo\""),
+            "{}",
+            e.message
+        );
 
         // 案内の行が見つからなければ、git の出力を 1 行で添える
         let e = discover_error(
