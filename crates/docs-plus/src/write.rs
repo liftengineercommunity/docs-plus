@@ -1899,6 +1899,98 @@ mod tests {
     }
 
     #[test]
+    fn add_with_crlf_body_stores_lf_blob() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let mut a = add("spec/crlf.md", "改行の確認");
+        a.tags = vec!["eol".into()];
+        a.summary = "CRLF の本文".into();
+        a.body = "一行目\r\n二行目\r三行目\r\n".into();
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let blob = r.blob.unwrap();
+        let branch = r.branch.unwrap();
+        // 返した blob が、コミットした blob と同じ
+        let committed = git(
+            &repo.clone,
+            &[
+                "rev-parse",
+                &format!("refs/heads/{branch}:documents/spec/crlf.md"),
+            ],
+        );
+        assert_eq!(committed, blob);
+        // hash-object --stdin は改行を変換しないので、docs+ が LF にそろえて渡している
+        let bytes = dp
+            .cfg
+            .git
+            .read_blobs(std::slice::from_ref(&blob))
+            .unwrap()
+            .remove(&blob)
+            .unwrap();
+        let content = String::from_utf8(bytes).unwrap();
+        assert!(!content.contains('\r'), "{content:?}");
+        assert!(
+            content.ends_with("---\n\n一行目\n二行目\n三行目\n"),
+            "{content:?}"
+        );
+        // push した先も同じ
+        assert_eq!(
+            origin_file(&repo, &branch, "documents/spec/crlf.md").as_deref(),
+            Some(content.as_str())
+        );
+    }
+
+    #[test]
+    fn update_with_same_body_in_crlf_is_unchanged() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        // いったん docs+ で LF の本文を書く
+        let r = dp
+            .update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: blob,
+                body: Some("夜間は電話する\n朝に引き継ぐ\n".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let branch = r.branch.unwrap();
+        let tip = git(&repo.clone, &["rev-parse", &format!("refs/heads/{branch}")]);
+        let lf_blob = r.blob.unwrap();
+
+        let update = |body: Option<&str>| {
+            dp.update_doc(UpdateArgs {
+                path: "ops/oncall.md".into(),
+                base: lf_blob.clone(),
+                body: body.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // 何も変えない update（変化なし）と、同じ本文を CRLF で渡した update は同じ結果になる
+        let no_change = update(None);
+        assert_eq!(no_change.status, "unchanged", "{no_change:#?}");
+        assert_eq!(no_change.blob.as_deref(), Some(lf_blob.as_str()));
+        let crlf = update(Some("夜間は電話する\r\n朝に引き継ぐ\r\n"));
+        assert_eq!(
+            serde_json::to_value(&crlf).unwrap(),
+            serde_json::to_value(&no_change).unwrap()
+        );
+        // コミットも増えない
+        assert_eq!(
+            git(&repo.clone, &["rev-parse", &format!("refs/heads/{branch}")]),
+            tip
+        );
+    }
+
+    #[test]
     fn rejects_secrets_and_bad_fields() {
         let repo = base_repo();
         let dp = open(&repo);

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "docs-plus": {
+      "command": "docs-plus",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -35,6 +35,8 @@ pub const LOCAL_CONFIG_FILE: &str = ".docs-plus/config.local.toml";
 pub const DEFAULT_DOCS_DIRS: [&str; 2] = ["documents", "Documents"];
 /// docs+ が使う remote。
 pub const REMOTE: &str = "origin";
+/// 設定にも origin/HEAD にも無いときの公開ブランチ。
+pub const DEFAULT_PUBLIC_BRANCH: &str = "main";
 
 /// コマンドラインからの上書き。
 #[derive(Debug, Clone, Default)]
@@ -103,7 +105,7 @@ pub struct Config {
     pub config_files: Vec<PathBuf>,
 }
 
-fn clean_dir(dir: &str) -> Result<String> {
+pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
     if d.split('/').any(|seg| seg == ".." || seg == ".")
         || Path::new(&d).is_absolute()
@@ -116,11 +118,69 @@ fn clean_dir(dir: &str) -> Result<String> {
     Ok(d)
 }
 
+/// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
+/// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
+pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
+    git.text(&[
+        "symbolic-ref",
+        "--short",
+        &format!("refs/remotes/{REMOTE}/HEAD"),
+    ])
+    .ok()
+    .and_then(|s| s.strip_prefix(&format!("{REMOTE}/")).map(str::to_string))
+}
+
+/// 公開ブランチを決める: 設定ファイルの値（前後の空白を除き、空なら無いものとする）→ origin/HEAD → main。
+/// `Config::load` と init が使う。
+pub(crate) fn resolve_public_branch(git: &Git, configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| origin_head_branch(git))
+        .unwrap_or_else(|| DEFAULT_PUBLIC_BRANCH.to_string())
+}
+
+/// `config.toml`（チームで共通の設定だけ。`config.local.toml` は見ない）に書いた `public_branch`。
+/// ファイルが無い・値が無ければ None。読めなければエラー。
+pub(crate) fn shared_public_branch(git: &Git) -> Result<Option<String>> {
+    Ok(read_file_config(&git.root().join(CONFIG_FILE))?.and_then(|f| f.docs.public_branch))
+}
+
+/// ローカルの公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
+/// 設定ファイルに `dirs` が無いときの自動判定（`Config::load` と init が使う）。
+pub(crate) fn detect_docs_dir(git: &Git, public_branch: &str) -> Option<String> {
+    let names: Vec<String> = match git.resolve_commit(&format!("refs/heads/{public_branch}")) {
+        Some(oid) => git.top_level_names(&oid).ok()?,
+        None => std::fs::read_dir(git.root())
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect(),
+    };
+    DEFAULT_DOCS_DIRS
+        .iter()
+        .find(|d| names.iter().any(|n| n == *d))
+        .map(|d| d.to_string())
+}
+
 fn read_file_config(path: &Path) -> Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        // UTF-8 でない（UTF-16 で保存したなど）のは、TOML の構文エラーと同じく利用者が直せる誤り。
+        // 権限が無いなど、中身と関係ない失敗だけを Internal にする。
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(Error::invalid(format!(
+                "{} を読めません（UTF-8 で保存してください）: {e}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(Error::internal(format!(
+                "{} を読めません: {e}",
+                path.display()
+            )));
+        }
     };
     toml::from_str(&text)
         .map(Some)
@@ -149,17 +209,7 @@ impl Config {
         let local = read(LOCAL_CONFIG_FILE)?;
         let file = local.or(shared);
 
-        let public_branch = file
-            .docs
-            .public_branch
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty())
-            .or_else(|| {
-                git.text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-                    .ok()
-                    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-            })
-            .unwrap_or_else(|| "main".to_string());
+        let public_branch = resolve_public_branch(&git, file.docs.public_branch.as_deref());
 
         let configured: Vec<String> = file
             .docs
@@ -189,7 +239,7 @@ impl Config {
         (cfg.docs_dir, cfg.docs_dir_source) = match (&o.docs_dir, configured.first()) {
             (Some(d), _) => (clean_dir(d)?, "option"),
             (None, Some(d)) => (d.clone(), "config"),
-            (None, None) => match cfg.detect_docs_dir() {
+            (None, None) => match detect_docs_dir(&cfg.git, &cfg.public_branch) {
                 Some(d) => (d, "auto"),
                 None => (DEFAULT_DOCS_DIRS[0].to_string(), "default"),
             },
@@ -198,21 +248,6 @@ impl Config {
             cfg.docs_dirs.push(cfg.docs_dir.clone());
         }
         Ok(cfg)
-    }
-
-    /// 公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
-    fn detect_docs_dir(&self) -> Option<String> {
-        let names: Vec<String> = match self.read_ref() {
-            Some((_, oid)) => self.git.top_level_names(&oid).ok()?,
-            None => std::fs::read_dir(self.git.root())
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect(),
-        };
-        DEFAULT_DOCS_DIRS
-            .iter()
-            .find(|d| names.iter().any(|n| n == *d))
-            .map(|d| d.to_string())
     }
 
     /// 読み書きの基準のコミット: ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`。OPEN_DECISIONS #20）。
@@ -368,5 +403,63 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn non_utf8_config_is_invalid_argument_with_file_name() {
+        let repo = TestRepo::new();
+        // BOM（FF FE）付きの UTF-16LE（UTF-8 としては不正なバイト）
+        let mut bytes: Vec<u8> = vec![0xff, 0xfe];
+        bytes.extend("[docs]\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let shared = repo.clone.join(CONFIG_FILE);
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::write(&shared, &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
+
+        // config.local.toml も、どちらのファイルかが出る
+        let repo = TestRepo::new();
+        let local = repo.clone.join(LOCAL_CONFIG_FILE);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, &bytes).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.local.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn config_io_error_unrelated_to_content_is_internal() {
+        // config.toml の場所にフォルダがあると、中身を読む前に入出力が失敗する
+        // （Windows では権限エラー、Unix ではフォルダのエラー。どちらも UTF-8 の誤りではない）
+        let repo = TestRepo::new();
+        std::fs::create_dir_all(repo.clone.join(CONFIG_FILE)).unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert!(
+            e.message.contains("config.toml を読めません"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.code, crate::error::Code::Internal);
     }
 }

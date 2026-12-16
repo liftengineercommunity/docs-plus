@@ -58,6 +58,8 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 導入する: 設定ファイルを用意し、MCP と監査の設定例を表示する
+    Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
         query: Vec<String>,
@@ -223,6 +225,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         repo: cli.repo,
         docs_dir: cli.docs_dir,
     };
+    if let Command::Init = cli.command {
+        let report = docs_plus::init::run(&overrides)?;
+        print!("{}", docs_plus::init::render(&report));
+        println!("\nMCP を登録する（Claude Code）\n\nclaude mcp add docs-plus -- docs-plus mcp");
+        println!(
+            "\n.mcp.json の設定例\n\n{}",
+            include_str!("init-examples/mcp.json").trim_end()
+        );
+        println!("\n対象のリポジトリを固定するには --repo を指定します。");
+        println!("  コマンド: docs-plus mcp --repo /path/to/repo");
+        println!("  JSON の args: [\"mcp\", \"--repo\", \"/path/to/repo\"]");
+        println!(
+            "\nPR で監査を実行するには、以下を .github/workflows/docs-plus-audit.yml に置いてください。\n\
+             push の対象は公開ブランチ（{branch}）にしています。GitHub の既定ブランチと違うときは、既定ブランチに合わせてください。\n\n{}",
+            docs_plus::init::audit_workflow(&report.public_branch).trim_end(),
+            branch = report.public_branch,
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Mcp = cli.command {
         docs_plus::mcp::serve(overrides)?;
         return Ok(ExitCode::SUCCESS);
@@ -531,6 +552,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Command::Init => unreachable!(),
         Command::Mcp => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
