@@ -706,29 +706,36 @@ impl DocsPlus {
             .collect())
     }
 
-    /// 自分のブランチ（ローカルと origin。別のマシンで push した分も入れる）。返り値は（ブランチ名, 先頭）。
-    /// 先頭は `prepare` と同じく、ローカルが無い・遅れているならリモートの先頭にする。
-    fn own_branch_tips(&self) -> Result<Vec<(String, String)>> {
+    /// 自分のブランチ（ローカルと origin。別のマシンで push した分も入れる）のうち、先頭が `public` の
+    /// 祖先でないもの（merge コミット・fast-forward でマージ済みのものは 1 回の for-each-ref で除く）。
+    /// 返り値は（ブランチ名, 先頭）。先頭は `prepare` と同じく、ローカルが無い・遅れているならリモートの先頭にする。
+    fn own_branch_tips(&self, public: &str) -> Result<Vec<(String, String)>> {
         let git = &self.cfg.git;
         let ns = user_namespace(&self.cfg.user);
-        let remote = git.text(&[
+        let local_prefix = format!("refs/heads/{ns}/");
+        let remote_prefix = format!("refs/remotes/{REMOTE}/{ns}/");
+        let out = git.text(&[
             "for-each-ref",
-            "--format=%(refname:strip=3) %(objectname)",
-            &format!("refs/remotes/{REMOTE}/{ns}/"),
+            &format!("--no-merged={public}"),
+            "--format=%(refname) %(objectname)",
+            &local_prefix,
+            &remote_prefix,
         ])?;
         let mut tips: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
             Default::default();
-        for (name, tip) in self.own_branches()? {
-            tips.entry(name).or_default().0 = Some(tip);
-        }
-        for (name, tip) in remote.lines().filter_map(|l| l.rsplit_once(' ')) {
-            tips.entry(name.to_string()).or_default().1 = Some(tip.to_string());
+        for (refname, tip) in out.lines().filter_map(|l| l.rsplit_once(' ')) {
+            let tip = Some(tip.to_string());
+            if let Some(rest) = refname.strip_prefix(&local_prefix) {
+                tips.entry(format!("{ns}/{rest}")).or_default().0 = tip;
+            } else if let Some(rest) = refname.strip_prefix(&remote_prefix) {
+                tips.entry(format!("{ns}/{rest}")).or_default().1 = tip;
+            }
         }
         Ok(tips
             .into_iter()
             .filter_map(|(name, (local, remote))| {
                 let tip = match (local, remote) {
-                    (Some(l), Some(r)) if self.is_ancestor(&l, &r) => r,
+                    (Some(l), Some(r)) if l != r && self.is_ancestor(&l, &r) => r,
                     (Some(l), _) => l,
                     (None, r) => r?,
                 };
@@ -1433,70 +1440,86 @@ impl DocsPlus {
     ///
     /// - 書く先の基準（ローカルの公開ブランチ＋このブランチ）にある文書フォルダのファイル
     /// - origin の公開ブランチのファイル（まだ sync していない分。マージ済みの自分のブランチの分も入る）
-    /// - 自分のほかの未マージのブランチ（別のマシンで push した分も）で変えたファイル
+    /// - 自分のほかの未マージのブランチ（別のマシンで push した分も）で追加したファイル
     ///
     /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
     fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<()> {
         let git = &self.cfg.git;
         let docs_dir = &self.cfg.docs_dir;
         let doc_path = |p: &str| self.cfg.doc_id(p).map(str::to_string);
-        let mut existing: Vec<(String, Option<String>)> = git
+        let mut existing: Vec<(String, NameSource)> = git
             .ls_tree(&prep.base, docs_dir)?
             .iter()
             .filter_map(|e| doc_path(&e.path))
-            .map(|p| (p, None))
+            .map(|p| (p, NameSource::Base))
             .collect();
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
         if let Some(o) = origin_public.as_deref().filter(|o| *o != prep.public) {
-            let source = format!(
-                "origin の {}（まだ sync していない分）",
-                self.cfg.public_branch
-            );
             existing.extend(
                 git.ls_tree(o, docs_dir)?
                     .iter()
                     .filter_map(|e| doc_path(&e.path))
-                    .map(|p| (p, Some(source.clone()))),
+                    .map(|p| (p, NameSource::OriginPublic)),
             );
         }
-        for (name, tip) in self.own_branch_tips()? {
+        for (name, tip) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
             }
+            // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）。
             // 比べられないブランチ（公開ブランチの履歴が書き換わって共通の祖先が無いなど）は飛ばす。
             // ここで止めると、関係のない文書の add まで書けなくなるため
-            let changed = match self.merged(&prep.public, origin_public.as_deref(), &tip) {
-                Ok(false) => match self.changed_paths(&prep.public, &tip) {
-                    Ok(c) => c.into_iter().collect::<std::collections::HashSet<_>>(),
-                    Err(_) => continue,
-                },
-                Ok(true) | Err(_) => continue,
+            let mut args = vec![
+                "diff".to_string(),
+                "--name-only".into(),
+                "-z".into(),
+                "--no-renames".into(),
+                "--diff-filter=A".into(),
+                format!("{}...{tip}", prep.public),
+            ];
+            if !docs_dir.is_empty() {
+                args.extend(["--".to_string(), docs_dir.clone()]);
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let Ok(out) = git.run(&refs) else {
+                continue;
             };
-            let source = format!("自分の未マージのブランチ {name}");
             existing.extend(
-                git.ls_tree(&tip, docs_dir)?
-                    .iter()
-                    .filter(|e| changed.contains(&e.path))
-                    .filter_map(|e| doc_path(&e.path))
-                    .map(|p| (p, Some(source.clone()))),
+                out.split(|b| *b == 0)
+                    .filter(|r| !r.is_empty())
+                    .filter_map(|r| doc_path(&String::from_utf8_lossy(r)))
+                    .map(|p| (p, NameSource::OwnBranch(name.clone()))),
             );
         }
         let Some(hit) = case_collision(path, &existing) else {
             return Ok(());
         };
-        let place = match &hit.source {
-            Some(source) => format!("{source}に"),
-            None => String::new(),
+        let (place, stale) = match &hit.source {
+            NameSource::Base => (String::new(), String::new()),
+            NameSource::OriginPublic => (
+                format!(
+                    "origin の {}（まだ sync していない分）に",
+                    self.cfg.public_branch
+                ),
+                String::new(),
+            ),
+            // 自分のブランチは消さない限り残るので、もう要らないブランチの消し方も添える
+            NameSource::OwnBranch(b) => (
+                format!("自分の未マージのブランチ {b} に"),
+                format!(
+                    "。そのブランチがもう要らないなら、git branch -D {b} と git push origin --delete {b} で消せます"
+                ),
+            ),
         };
         let message = if hit.folder {
             let fixed = format!("{}{}", hit.existing, &path[hit.requested.len()..]);
             format!(
-                "大文字小文字だけが違うフォルダ {}/ が{place}既にあります: {path}（Windows・macOS では同じフォルダになります。{fixed} のように、既にあるフォルダの綴りに合わせてください）",
+                "大文字小文字だけが違うフォルダ {}/ が{place}既にあります: {path}（Windows・macOS では同じフォルダになります。{fixed} のように、既にあるフォルダの綴りに合わせてください{stale}）",
                 hit.existing
             )
         } else {
             format!(
-                "大文字小文字だけが違うパスの文書が{place}既にあります: {path}（既にあるのは {}。Windows・macOS では同じファイルになります。書き換えるならそのパスで update を、別の文書なら別の名前で add してください）",
+                "大文字小文字だけが違うパスの文書が{place}既にあります: {path}（既にあるのは {}。Windows・macOS では同じファイルになります。書き換えるならそのパスで update を、別の文書なら別の名前で add してください{stale}）",
                 hit.existing
             )
         };
@@ -1740,17 +1763,28 @@ struct CaseCollision {
     existing: String,
     /// フォルダの名前が重なったか（false ならファイル）
     folder: bool,
-    /// 書く先の基準のほかで見つかったなら、その場所（`origin の main` や自分のほかのブランチ）
-    source: Option<String>,
+    /// 見つけた場所
+    source: NameSource,
+}
+
+/// `case_collision` に渡す既存の名前を、どこで見つけたか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NameSource {
+    /// 書く先の基準（ローカルの公開ブランチ＋このブランチ）
+    Base,
+    /// origin の公開ブランチ（まだ sync していない分）
+    OriginPublic,
+    /// 自分のほかの未マージのブランチ（名前）
+    OwnBranch(String),
 }
 
 /// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
 /// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りのものがあれば重ならないとみなす。
-fn case_collision(path: &str, existing: &[(String, Option<String>)]) -> Option<CaseCollision> {
+fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseCollision> {
     use std::collections::{HashMap, HashSet};
     // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
     let mut exact: HashSet<&str> = HashSet::new();
-    let mut folded: HashMap<String, (&str, bool, &Option<String>)> = HashMap::new();
+    let mut folded: HashMap<String, (&str, bool, &NameSource)> = HashMap::new();
     for (p, source) in existing {
         let names = p
             .match_indices('/')
@@ -1962,8 +1996,11 @@ mod tests {
 
     #[test]
     fn case_collision_finds_file_then_folder_and_ignores_exact_names() {
-        let ex = |paths: &[&str]| -> Vec<(String, Option<String>)> {
-            paths.iter().map(|p| (p.to_string(), None)).collect()
+        let ex = |paths: &[&str]| -> Vec<(String, NameSource)> {
+            paths
+                .iter()
+                .map(|p| (p.to_string(), NameSource::Base))
+                .collect()
         };
         let existing = ex(&["ops/oncall.md", "spec/pay.md"]);
         // 同じ綴りは重ならない（ほかの重複チェックに任せる）
@@ -1978,7 +2015,7 @@ mod tests {
                 requested: "OPS/ONCALL.md".into(),
                 existing: "ops/oncall.md".into(),
                 folder: false,
-                source: None,
+                source: NameSource::Base,
             }
         );
         // フォルダだけが違う（深いフォルダも見る）
@@ -2001,12 +2038,10 @@ mod tests {
             ("I", "\u{131}")
         );
         // 見つけた場所を返す
-        let existing = vec![(
-            "spec/new.md".to_string(),
-            Some("docs+/u/spec-new-1".to_string()),
-        )];
+        let own = NameSource::OwnBranch("docs+/u/spec-new-1".into());
+        let existing = vec![("spec/new.md".to_string(), own.clone())];
         let hit = case_collision("spec/NEW.md", &existing).unwrap();
-        assert_eq!(hit.source.as_deref(), Some("docs+/u/spec-new-1"));
+        assert_eq!(hit.source, own);
     }
 
     /// 大文字小文字だけ違うパスは、Windows・macOS の checkout で 1 つのファイルに重なるので add で断る（#77）
@@ -2050,6 +2085,13 @@ mod tests {
         let e = dp.add_doc(add("spec/NEW.md", "別の仕様")).unwrap_err();
         assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
         assert!(e.message.contains("spec/new.md"), "{}", e.message);
+        // 要らなくなった自分のブランチの消し方も添える
+        assert!(
+            e.message
+                .contains("git branch -D docs+/Test-User/spec-new-"),
+            "{}",
+            e.message
+        );
         let e = dp.add_doc(add("Spec/other.md", "別の仕様")).unwrap_err();
         assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
         assert!(e.message.contains("spec/"), "{}", e.message);
