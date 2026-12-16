@@ -318,14 +318,25 @@ fn envelope(dp: &DocsPlus, result: Value, next_step: Option<String>) -> Result<V
 pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Value> {
     match name {
         "search" => {
-            let p: SearchParams = parse(args)?;
-            let (r, _) = dp.search(&p)?;
+            // 失敗した search の後は、その前の検索とも結びつけない（直前の検索を消す）
+            let searched = parse::<SearchParams>(args).and_then(|p| {
+                let (r, _) = dp.search(&p)?;
+                Ok((p, r))
+            });
+            let (p, r) = searched.inspect_err(|_| dp.forget_search())?;
             let next = if r.hits.is_empty() {
                 "一致する文書がありません。語を変えて探すか、タグ・フォルダの絞り込みを外してください。関係する知見を得たら、書き残すことをメンバーに提案してください".to_string()
             } else {
                 "概要で判断できないときだけ、必要な文書を get で読んでください".to_string()
             };
-            envelope(dp, serde_json::to_value(r)?, Some(next))
+            // 応答を組み立ててから覚える（get と結びつけるため）。組み立てに失敗したら、
+            // AI は結果を見ていないので、その前の検索とも結びつけない。
+            let out = serde_json::to_value(&r)
+                .map_err(Into::into)
+                .and_then(|v| envelope(dp, v, Some(next)))
+                .inspect_err(|_| dp.forget_search())?;
+            dp.remember_search(&p, &r, crate::state::now_ms());
+            Ok(out)
         }
         "list" => {
             let p: ListParams = parse(args)?;
