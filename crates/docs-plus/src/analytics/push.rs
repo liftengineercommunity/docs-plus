@@ -132,10 +132,13 @@ pub fn sanitize_push_error(raw: &str) -> String {
 pub fn classify_push_error(error: &str) -> &'static str {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    if has(&["利用者名"]) {
-        "利用者名が既定値のままです"
+    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける
+    if has(&["予約名"]) {
+        "利用者名から作るファイル名が Windows の予約名です"
     } else if has(&["大文字小文字"]) {
         "main のファイル名と大文字小文字が衝突しています"
+    } else if has(&["既定値"]) {
+        "利用者名が既定値のままです"
     } else if has(&["fetch first", "non-fast-forward"]) {
         // 送り直しのあいだも origin が進み続けた（ほかの人の push と重なった）。権限の問題ではない
         "ほかの人の push と重なりました"
@@ -957,6 +960,52 @@ mod push_tests {
         assert_eq!(s.last_success_at_ms, Some(NOW + 5));
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
         assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
+    }
+
+    /// push が実際に保存する失敗の理由（切り詰めた例文ではなく）を分類する。
+    fn saved_failure_class(name: &str, setup: impl Fn(&TestRepo)) -> &'static str {
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", name]);
+        setup(&repo);
+        let dp = open(&repo);
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        let out = dp.push_analytics(&l, NOW);
+        assert!(matches!(out, PushOutcome::Failed(_)), "{name}: {out:?}");
+        let saved = load_push_state(&dp.cfg.state_dir().unwrap());
+        classify_push_error(saved.last_error.as_deref().unwrap_or(""))
+    }
+
+    #[test]
+    fn real_failure_reasons_are_classified_by_their_cause() {
+        let none = |_: &TestRepo| {};
+        assert_eq!(
+            saved_failure_class("unknown", none),
+            "利用者名が既定値のままです"
+        );
+        assert_eq!(
+            saved_failure_class("con", none),
+            "利用者名から作るファイル名が Windows の予約名です"
+        );
+        let case_collision = |repo: &TestRepo| {
+            repo.push_from_other(
+                &[(
+                    ".docs-plus/analytics/test-user.json",
+                    "{\"schema\":1,\"user\":\"test-user\",\"days\":{}}\n",
+                )],
+                "小文字",
+            );
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+        };
+        assert_eq!(
+            saved_failure_class("Test User", case_collision),
+            "main のファイル名と大文字小文字が衝突しています"
+        );
+        let denied = |repo: &TestRepo| repo.reject_pushes("push は許可されていません");
+        assert_eq!(
+            saved_failure_class("Test User", denied),
+            "権限またはブランチ保護で拒否されています"
+        );
     }
 }
 
