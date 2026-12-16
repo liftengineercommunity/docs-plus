@@ -87,8 +87,8 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
 const ERROR_MAX_CHARS: usize = 300;
 
 /// 失敗の理由を、保存・表示できる形に整える。
-/// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除き、改行を「 / 」で 1 行にし、
-/// 300 文字に切る。何度かけても同じ結果になる。
+/// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除き、改行（LF・CR）を「 / 」で 1 行にし、
+/// ほかの制御文字を空白にして、300 文字に切る。何度かけても同じ結果になる。
 pub fn sanitize_push_error(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -105,9 +105,17 @@ pub fn sanitize_push_error(raw: &str) -> String {
         }
     }
     out.push_str(rest);
-    let lines: Vec<&str> = out
-        .lines()
-        .map(str::trim)
+    // リモートのフックの出力は CR や端末の制御（ESC など）をそのまま含むことがあるので、
+    // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）
+    let lines: Vec<String> = out
+        .split(['\n', '\r'])
+        .map(|l| {
+            l.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|l| !l.is_empty())
         .collect();
     let one = lines.join(" / ");
@@ -128,6 +136,9 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "利用者名が既定値のままです"
     } else if has(&["大文字小文字"]) {
         "main のファイル名と大文字小文字が衝突しています"
+    } else if has(&["fetch first", "non-fast-forward"]) {
+        // 送り直しのあいだも origin が進み続けた（ほかの人の push と重なった）。権限の問題ではない
+        "ほかの人の push と重なりました"
     } else if has(&[
         "権限",
         "許可",
@@ -464,6 +475,19 @@ mod tests {
     }
 
     #[test]
+    fn failure_reason_has_no_cr_or_terminal_controls() {
+        // git 2.55 で、リモートの pre-receive フックの出力の CR と ESC がそのまま stderr に来ることを確かめた形
+        let raw = "remote: a        \rremote: b\u{1b}[31mred\u{1b}[0m        \nTo ../origin.git\n\t! [remote rejected]";
+        let e = sanitize_push_error(raw);
+        assert!(!e.chars().any(char::is_control), "{e:?}");
+        assert_eq!(
+            e,
+            "remote: a / remote: b [31mred [0m / To ../origin.git / ! [remote rejected]"
+        );
+        assert_eq!(sanitize_push_error(&e), e);
+    }
+
+    #[test]
     fn failed_reason_is_sanitized_before_saving() {
         let s = apply_outcome(
             &PushState::default(),
@@ -488,6 +512,14 @@ mod tests {
         assert!(c("Connection timed out").contains("ネットワーク"));
         assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
         assert!(c("なぞのエラー").contains("last_push_error"));
+        // 送り直しの回数を使い切った競合は、権限ではなく「重なった」
+        let race = sanitize_push_error(
+            "main への push に失敗しました: To ../origin.git\n ! [rejected]        abc -> main (fetch first)\nerror: failed to push some refs to '../origin.git'\nhint: Updates were rejected because the remote contains work that you do not have locally.",
+        );
+        assert!(c(&race).contains("重なりました"), "{}", c(&race));
+        assert!(c("! [rejected] abc -> main (non-fast-forward)").contains("重なりました"));
+        // フックやブランチ保護での拒否は、これまでどおり権限
+        assert!(c("! [remote rejected] abc -> main (pre-receive hook declined)").contains("権限"));
         // 分類名に元の文言は入らない
         assert!(!c("secret-token-xyz").contains("secret"));
     }

@@ -383,7 +383,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。fetch のたびに 1 時間ごとに送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
                     crate::analytics::push::classify_push_error(
                         s.analytics.last_push_error.as_deref().unwrap_or("")
                     )
@@ -787,7 +787,7 @@ mod tests {
         assert!(next.contains("権限またはブランチ保護"), "{next}");
         assert!(!next.contains("権限がありません"), "{next}");
         assert!(next.contains("ローカルに残っており"), "{next}");
-        assert!(next.contains("1 時間ごと"), "{next}");
+        assert!(next.contains("1 時間たっていれば"), "{next}");
     }
 
     #[test]

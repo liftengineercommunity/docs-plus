@@ -188,7 +188,7 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
                 a.last_push_error.as_deref().unwrap_or("理由は不明")
             ),
             format!(
-                "  記録はローカルに残っています。fetch のたびに 1 時間ごとに送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
+                "  記録はローカルに残っています。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
                 a.last_attempt_at.as_deref().unwrap_or("不明")
             ),
         ],
@@ -611,7 +611,8 @@ mod tests {
         assert!(text.contains("失敗"), "{text}");
         assert!(text.contains("権限がありません"), "{text}");
         assert!(text.contains("ローカルに残っています"), "{text}");
-        assert!(text.contains("1 時間ごと"), "{text}");
+        assert!(text.contains("sync のとき"), "{text}");
+        assert!(text.contains("1 時間たっていれば"), "{text}");
         assert!(text.contains("未 push 2 件"), "{text}");
         assert!(text.contains("2026-12-11T13:00:00Z"), "{text}");
     }
