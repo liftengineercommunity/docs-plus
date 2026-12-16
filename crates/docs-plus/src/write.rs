@@ -2559,6 +2559,7 @@ mod tests {
             other => other.unwrap_err(),
         };
         assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
+        assert!(e.message.contains("ツリーに入れられないパス"), "{e:?}");
 
         // その文書の delete
         let branch = delete("git~1/x.md").branch.unwrap();
