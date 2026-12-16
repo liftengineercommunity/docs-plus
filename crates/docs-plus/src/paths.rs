@@ -122,8 +122,10 @@ const HFS_IGNORABLE_CHARS: [char; 16] = [
 /// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
 /// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
 /// 大文字小文字は問わない）。範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、
-/// `LPT0` は拒まれる）。ref 名の区切りに使う #66 の判定に、`CONIN$`・`CONOUT$` を足したもの
-/// （ref 名の区切りは `escape_ref_part` が `$` を落とすので、ref 名では #66 の判定と結果は変わらない）。
+/// `LPT0` は拒まれる）。名前の後ろの空白（`con .md` の `con `）は落とさないので、空白が残りうる
+/// 文書パスでは呼び出し側で落としてから渡す（[`validate_writable_doc_path`]）。ref 名の区切りに
+/// 使う #66 の判定に、`CONIN$`・`CONOUT$` を足したもの（ref 名の区切りには `escape_ref_part` が
+/// `$` を残さない（`-` に置き換え、末尾なら落とす）ので、ref 名では #66 の判定と結果は変わらない）。
 pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or_default();
     matches!(
