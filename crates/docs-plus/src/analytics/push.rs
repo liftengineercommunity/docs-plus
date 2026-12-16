@@ -151,6 +151,9 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "forbidden",
         "403",
         "gh006",
+        // GitHub のルールセットの拒否。前置きの行が長く、300 文字で切ると `[remote rejected]` が残らない
+        "gh013",
+        "rule violation",
         "not allowed",
         "authentication",
         "rejected",
@@ -549,6 +552,20 @@ mod tests {
         assert!(c("! [rejected] abc -> main (non-fast-forward)").contains("重なりました"));
         // フックやブランチ保護での拒否は、これまでどおり権限
         assert!(c("! [remote rejected] abc -> main (pre-receive hook declined)").contains("権限"));
+        // GitHub のルールセット（GH013）の拒否。前置きの remote: の行が長く、300 文字で切ると
+        // `[remote rejected]` の行は残らないので、先頭の行だけで分かること
+        let ruleset = sanitize_push_error(
+            "main への push に失敗しました: remote: error: GH013: Repository rule violations found for refs/heads/main.        \n\
+             remote: Review all repository rules at https://github.com/liftengineercommunity/docs-plus/rules?ref=refs%2Fheads%2Fmain        \n\
+             remote:        \n\
+             remote: - Changes must be made through a pull request.        \n\
+             remote:        \n\
+             To https://github.com/liftengineercommunity/docs-plus.git\n \
+             ! [remote rejected] abc -> main (push declined due to repository rule violations)\n\
+             error: failed to push some refs to 'https://github.com/liftengineercommunity/docs-plus.git'",
+        );
+        assert!(!ruleset.contains("remote rejected"), "{ruleset}");
+        assert!(c(&ruleset).contains("権限"), "{}", c(&ruleset));
         // 分類名に元の文言は入らない
         assert!(!c("secret-token-xyz").contains("secret"));
     }
