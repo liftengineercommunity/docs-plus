@@ -34,6 +34,47 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// 書き込む（add・update）文書パスの検証: [`validate_doc_path`] に加え、どの区切りも Windows の
+/// 予約名でないこと。git for Windows はこうしたパスを index に入れられず（`Invalid path`）、
+/// ほかの OS で書いて main にマージされると、Windows のメンバーが main を取り出せなくなる（#68）。
+/// 読み取りと delete には掛けない（既にある予約名の文書を読めない・消せない状態にしないため）。
+pub fn validate_writable_doc_path(path: &str) -> Result<()> {
+    validate_doc_path(path)?;
+    // Windows は名前の後ろの空白を無視するので、`con .md` も `CON` に当たる
+    if let Some(seg) = path.split('/').find(|seg| {
+        is_windows_reserved_part(
+            seg.split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(' '),
+        )
+    }) {
+        return Err(Error::invalid(format!(
+            "文書パスが不正です（`{seg}` は Windows の予約名なので、フォルダ名・ファイル名に使えません。\
+             CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9 は、大文字小文字や `.` より後ろに関係なく使えないので、\
+             名前を変えてください）: {path}"
+        )));
+    }
+    Ok(())
+}
+
+/// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
+/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9` のどれか。大文字小文字は問わない）。
+/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、`LPT0` は拒まれる）。
+/// ref 名の区切りに使う #66 の判定と同じにしてある。
+pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
+    let base = part.split('.').next().unwrap_or_default();
+    matches!(
+        base.to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
+    )
+}
+
 /// 本文から、見出し `name` の節（次の同じか上の階層の見出しの前まで）を取り出す。
 pub fn extract_section(body: &str, name: &str) -> Option<String> {
     let want = name.trim().trim_start_matches('#').trim().to_lowercase();
@@ -128,6 +169,92 @@ mod tests {
             "a\\b.md",
         ] {
             assert!(validate_doc_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn writable_paths_reject_windows_reserved_names() {
+        for bad in [
+            "aux.v2.md",
+            "con/a.md",
+            "ops/nul.md",
+            "con.md",
+            "CON.md",
+            "Prn.md",
+            "a/Aux/b.md",
+            "com1.md",
+            "COM9.md",
+            "lpt0.md",
+            "LPT9.x.md",
+            "nul.md.md",
+            "con .md",
+            "con  /a.md",
+        ] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
+            assert!(e.message.contains("Windows の予約名"), "{bad}: {e}");
+            // 読み取り・delete の検証では通す（既にある文書を読めない・消せないようにしない）
+            assert!(validate_doc_path(bad).is_ok(), "{bad}");
+        }
+        // git for Windows が受け付ける近い名前は書ける
+        for ok in [
+            "ops/oncall.md",
+            "com0.md",
+            "COM10.md",
+            "lpt10.md",
+            "com.md",
+            "console.md",
+            "conx/a.md",
+            "con_.md",
+            "con-a.md",
+            "aux_.v2.md",
+            "a.con.md",
+            " con.md",
+            "com\u{b9}.md",
+            "決済/con決済.md",
+        ] {
+            assert!(validate_writable_doc_path(ok).is_ok(), "{ok}");
+        }
+        // 予約名でなくても、ほかの不正は今までどおり断る
+        assert!(validate_writable_doc_path("../x.md").is_err());
+        assert!(validate_writable_doc_path("x.txt").is_err());
+    }
+
+    #[test]
+    fn windows_reserved_parts_are_detected() {
+        for s in [
+            "con",
+            "CON",
+            "Prn",
+            "aux",
+            "nul",
+            "com1",
+            "COM9",
+            "lpt0",
+            "lpt9",
+            "aux.team",
+            "Aux.Team",
+            "nul.v2-abc123",
+        ] {
+            assert!(is_windows_reserved_part(s), "{s}");
+        }
+        // git for Windows は COM0 を拒まない（LPT0 は拒む）
+        for s in [
+            "",
+            "com0",
+            "COM10",
+            "lpt10",
+            "com",
+            "lpt",
+            "conx",
+            "console",
+            "con_",
+            "con-abc123",
+            "aux_.team",
+            "user",
+            ".con",
+        ] {
+            assert!(!is_windows_reserved_part(s), "{s}");
         }
     }
 

@@ -1403,7 +1403,7 @@ impl DocsPlus {
                 "path は必須です。文書フォルダからの相対パス（例: ops/oncall.md）にしてください",
             ));
         }
-        paths::validate_doc_path(&path)?;
+        paths::validate_writable_doc_path(&path)?;
         let meta = Meta {
             title: a.title.trim().to_string(),
             tags: rules::normalize_tags(&a.tags),
@@ -1475,7 +1475,7 @@ impl DocsPlus {
 
     pub fn update_doc(&self, a: UpdateArgs) -> Result<WriteResult> {
         let path = a.path.trim().to_string();
-        paths::validate_doc_path(&path)?;
+        paths::validate_writable_doc_path(&path)?;
         let prep = self.prepare(&path, a.group.as_deref())?;
         let current_blob = self.check_base(&prep, &path, &a.base)?;
         let current = self
@@ -1986,6 +1986,56 @@ mod tests {
         a.status = Some("deleted".into());
         assert!(dp.add_doc(a).is_err());
         assert!(dp.add_doc(add("../x.md", "外")).is_err());
+    }
+
+    /// 文書のパスに Windows の予約名があれば、どの OS でも書く前に断る（#68。
+    /// Windows では git の `Invalid path` になり、ほかの OS では書けて main を Windows で取り出せなくしていた）
+    #[test]
+    fn add_and_update_reject_windows_reserved_paths() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        for path in ["aux.v2.md", "con/a.md", "ops/nul.md", "Ops/COM1.md"] {
+            let e = dp.add_doc(add(path, "予約名")).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(e.message.contains("Windows の予約名"), "{path}: {e}");
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(e.message.contains("Windows の予約名"), "{path}: {e}");
+        }
+        // ブランチも作らない
+        for dir in [&repo.clone, &repo.origin] {
+            assert_eq!(
+                git(
+                    dir,
+                    &["for-each-ref", "--format=%(refname)", "refs/heads/docs+"]
+                ),
+                ""
+            );
+        }
+        // 予約名に当たらない近い名前は書ける
+        dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
+    }
+
+    /// 予約名の文書がすでにあっても、消せなくはしない（delete はこの検証を通さない）
+    #[test]
+    fn delete_does_not_reject_windows_reserved_paths() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let e = dp
+            .delete_doc(DeleteArgs {
+                path: "con/a.md".into(),
+                base: "0".repeat(40),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e.code, Code::NotFound, "{e}");
     }
 
     #[test]
