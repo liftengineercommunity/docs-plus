@@ -1460,57 +1460,93 @@ impl DocsPlus {
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、そうした文書は
     /// checkout で 1 つのファイル（フォルダなら 1 つのフォルダ）に重なる。同じパスの add と違って
-    /// PR の衝突にもならないので、書く前に次と比べる。
+    /// PR の衝突にもならないので、書く前に、マージ後の公開ブランチにありそうな名前と比べる。
     ///
-    /// - 書く先の基準（ローカルの公開ブランチ＋このブランチ）にある文書フォルダのファイル
-    /// - origin の公開ブランチのファイル（まだ sync していない分。マージ済みの自分のブランチの分も入る）
+    /// - 公開ブランチの今の名前: origin の公開ブランチがローカルより先にあれば（まだ sync していない）
+    ///   そちらを使う（ローカルの古い綴りで、origin での改名に合わせた add を止めないため）。
+    ///   そこに、このブランチでの追加と削除（ローカルの公開ブランチからの差分）を重ねる
     /// - 自分のほかの未マージのブランチ（別のマシンで push した分も）で追加したファイル
     ///
     /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
     fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<()> {
+        use std::collections::HashSet;
         let git = &self.cfg.git;
         let docs_dir = &self.cfg.docs_dir;
-        let doc_path = |p: &str| self.cfg.doc_id(p).map(str::to_string);
-        let mut existing: Vec<(String, NameSource)> = git
-            .ls_tree(&prep.base, docs_dir)?
-            .iter()
-            .filter_map(|e| doc_path(&e.path))
-            .map(|p| (p, NameSource::Base))
-            .collect();
         // 同じ文書が既に自分のブランチにある（オフラインの add の再実行で、push だけが残っている）なら比べない。
         // ここで止めると、コミット済みの文書を push できなくなるため
-        if existing
-            .iter()
-            .any(|(p, s)| p == path && *s == NameSource::Base)
+        if git
+            .blob_oid(&prep.base, &self.cfg.repo_path(path))
+            .is_some()
         {
             return Ok(());
         }
+        let doc_path = |p: &str| self.cfg.doc_id(p).map(str::to_string);
+        let base: Vec<String> = git
+            .ls_tree(&prep.base, docs_dir)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
-        if let Some(o) = origin_public.as_deref().filter(|o| *o != prep.public) {
-            // このブランチで消したファイルは除く（group の中で消してから綴りを変えて add する改名のため）
-            let deleted: std::collections::HashSet<String> = if prep.base == prep.public {
-                Default::default()
-            } else {
-                self.diff_names(&prep.public, &prep.base, "D")?
-                    .into_iter()
-                    .collect()
-            };
-            existing.extend(
-                git.ls_tree(o, docs_dir)?
-                    .iter()
-                    .filter(|e| !deleted.contains(&e.path))
-                    .filter_map(|e| doc_path(&e.path))
-                    .map(|p| (p, NameSource::OriginPublic)),
-            );
+        let newer = origin_public
+            .as_deref()
+            .filter(|o| *o != prep.public && self.is_ancestor(&prep.public, o));
+        let mut existing: Vec<(String, NameSource)> = Vec::new();
+        match newer {
+            None => existing.extend(
+                base.iter()
+                    .filter_map(|p| doc_path(p))
+                    .map(|p| (p, NameSource::Base)),
+            ),
+            Some(o) => {
+                let (added, deleted) = if prep.base == prep.public {
+                    (Vec::new(), HashSet::new())
+                } else {
+                    (
+                        self.diff_names(&prep.public, &prep.base, "A")?,
+                        self.diff_names(&prep.public, &prep.base, "D")?
+                            .into_iter()
+                            .collect(),
+                    )
+                };
+                let base: HashSet<String> = base.into_iter().collect();
+                existing.extend(
+                    git.ls_tree(o, docs_dir)?
+                        .into_iter()
+                        .filter(|e| !deleted.contains(&e.path))
+                        .filter_map(|e| {
+                            let source = if base.contains(&e.path) {
+                                NameSource::Base
+                            } else {
+                                NameSource::OriginPublic
+                            };
+                            Some((doc_path(&e.path)?, source))
+                        }),
+                );
+                existing.extend(
+                    added
+                        .iter()
+                        .filter_map(|p| doc_path(p))
+                        .map(|p| (p, NameSource::Base)),
+                );
+            }
         }
+        // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
+        let public_now = newer.unwrap_or(&prep.public);
         for (name, tip) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
             }
-            // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）。
-            // 比べられないブランチ（公開ブランチの履歴が書き換わって共通の祖先が無いなど）は飛ばす。
+            // マージ済み（squash でも内容が公開ブランチと同じ）なら、prepare・status と同じく飛ばす。
+            // 比べられないブランチ（公開ブランチの履歴が書き換わって共通の祖先が無いなど）も飛ばす。
             // ここで止めると、関係のない文書の add まで書けなくなるため
-            let Ok(added) = self.diff_names(&prep.public, &tip, "A") else {
+            if !matches!(
+                self.merged(&prep.public, origin_public.as_deref(), &tip),
+                Ok(false)
+            ) {
+                continue;
+            }
+            // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）
+            let Ok(added) = self.diff_names(public_now, &tip, "A") else {
                 continue;
             };
             existing.extend(
@@ -2238,6 +2274,94 @@ mod tests {
 
         let r2 = dp.add_doc(a).unwrap();
         assert!(r2.state.unwrap().pushed, "{:?}", r2.warnings);
+    }
+
+    /// origin の公開ブランチで git の操作をしてから push する（ローカルの main は動かさない）。
+    fn on_origin_main(repo: &TestRepo, ops: &[&[&str]]) {
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        git(
+            &repo.clone,
+            &["switch", "-q", "-c", "tmp-origin", "origin/main"],
+        );
+        for args in ops {
+            git(&repo.clone, args);
+        }
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "tmp-origin"]);
+    }
+
+    /// origin でフォルダの綴りが変わった（まだ sync していない）なら、新しい綴りに合わせた add は通し、
+    /// 古い綴りの add は origin の綴りを示して断る（どちらの綴りでも断られて行き詰まらない。#77）
+    #[test]
+    fn add_follows_folder_case_rename_on_origin_not_synced() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        on_origin_main(
+            &repo,
+            &[
+                &["mv", "documents/ops", "documents/Ops-tmp"],
+                &["mv", "documents/Ops-tmp", "documents/Ops"],
+                &["commit", "-qm", "rename"],
+            ],
+        );
+        let e = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("Ops/new.md"), "{}", e.message);
+        assert!(e.message.contains("origin の main"), "{}", e.message);
+        let mut a = add("Ops/new.md", "新しい手順");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let r = dp.add_doc(a);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// 別のマシンで新しい origin の main から作った自分のブランチについて、その間に他のメンバーが
+    /// 追加した文書を「自分のブランチで追加した」と数えない（#77）
+    #[test]
+    fn own_branch_from_newer_origin_main_counts_only_its_own_additions() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        // P2: 他のメンバーが spec/a.md を追加した
+        advance_origin_main(&repo, "documents/spec/a.md", &doc("A", "api", "a", "本文"));
+        // 別のマシンで、P2 から自分のブランチを作って push した
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        git(
+            &repo.clone,
+            &["switch", "-q", "-c", "tmp-own", "origin/main"],
+        );
+        std::fs::write(
+            repo.clone.join("documents/spec/x.md"),
+            doc("X", "api", "x", "本文"),
+        )
+        .unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-qm", "own"]);
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                "HEAD:refs/heads/docs+/Test-User/spec-x-000000",
+            ],
+        );
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "tmp-own"]);
+        // P3: spec/a.md が消された（ローカルの main は P1 のまま）
+        on_origin_main(
+            &repo,
+            &[
+                &["rm", "-q", "documents/spec/a.md"],
+                &["commit", "-qm", "rm"],
+            ],
+        );
+
+        let mut a = add("spec/A.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let r = dp.add_doc(a);
+        assert!(r.is_ok(), "{r:?}");
     }
 
     /// group の中で消してから綴りを変えて add する改名は、ローカルの main が origin より遅れていても通す（#77）
