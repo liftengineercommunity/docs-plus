@@ -64,8 +64,11 @@ impl DocsPlus {
     /// 通信に失敗しても、呼び出し側は引き続き手元を読み、AsOf から理由を取得できる。
     pub fn fetch(&self) -> Result<()> {
         let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
-        // 読み取りのための fetch なので、検索の記録の push はしない（D78・D81。push は書き込み系と sync で行う）
-        self.fetch_origin_with(&lock, crate::state::now_ms(), false)?;
+        // 検索の記録の push も行う（SEARCH_ANALYTICS 4.6）。読み取りのための fetch なので、lazy fetch と同じく
+        // push は別スレッドで行い、ここでは待たない（D78・D81）
+        let now = crate::state::now_ms();
+        let (fetch_error, _) = self.fetch_origin_with(&lock, now, false)?;
+        self.push_analytics_in_background(lock, fetch_error.is_none(), now);
         Ok(())
     }
 
@@ -199,13 +202,14 @@ impl DocsPlus {
         Ok(None)
     }
 
-    /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら調べるだけ。
+    /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら origin の main もローカルの
+    /// 公開ブランチも変えない（fetch はする。保留分の検索の行動の記録はローカルの記録に書く）。
     pub fn sync(&self, dry_run: bool) -> Result<SyncResult> {
         let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
         let git = &self.cfg.git;
         let public = &self.cfg.public_branch;
 
-        // dry_run は origin の main を変えない（検索の行動の記録は push しない）
+        // dry_run は origin の main を変えない（検索の行動の記録は push しない。保留分はローカルの記録に書く）
         let (fetch_error, origin) =
             self.fetch_origin_with(&lock, crate::state::now_ms(), !dry_run)?;
         if let Some(e) = fetch_error {

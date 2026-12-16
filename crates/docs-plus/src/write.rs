@@ -671,8 +671,8 @@ impl DocsPlus {
         self.fetch_origin_with(lock, crate::state::now_ms(), true)
     }
 
-    /// `fetch_origin` の本体。`allow_push` が false なら fetch だけにして、記録の push はしない
-    /// （`sync --dry-run` は origin の main を進めない）。`now_ms` はテストで時刻を固定するために渡せる。
+    /// `fetch_origin` の本体。`allow_push` が false なら記録の push はしない（保留分の記録をローカルに書くだけ。
+    /// `sync --dry-run` と、push を別スレッドで行う読み取りの fetch）。`now_ms` はテストで時刻を固定するために渡せる。
     pub(crate) fn fetch_origin_with(
         &self,
         lock: &WriteLock,
@@ -700,6 +700,10 @@ impl DocsPlus {
                     "検索の行動の記録を送れませんでした: {}",
                     crate::analytics::push::redact_url_credentials(&e)
                 );
+            }
+            // push で origin の公開ブランチが進んだので、上で記録した先頭（push の前の値）を直す
+            crate::analytics::push::PushOutcome::Pushed { .. } => {
+                self.note_origin_head_after_push();
             }
             other => tracing::debug!("検索の行動の記録の push: {other:?}"),
         }
