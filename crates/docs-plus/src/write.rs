@@ -12,8 +12,9 @@
 //!    候補として返し、候補ごとの判定（review）を受け取るまで書かない。`check_token` は保存せず、
 //!    「引数＋候補＋ローカルの公開ブランチの先頭」のハッシュにする（OPEN_DECISIONS #4）。
 //! 5. 秘密情報が文書・reason・コミットメッセージにあれば書かない（SPEC 5.6）。
-//! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・一時 index・
-//!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。
+//! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・`mktree`・
+//!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。一時 index は使わない
+//!    （Windows で使えない名前のパスが木にあると、git for Windows の `read-tree` が拒むため。#71）。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -2490,5 +2491,78 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    /// 文書フォルダがリポジトリのルートのとき、git が `.git` とみなす名前（`git~1`）のフォルダの文書が
+    /// ほかの手段で main に入っていても、関係の無い文書の add・delete と、その文書の delete ができる。
+    /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（#71 と同じ仕組み）。
+    /// その文書に書く（update）のは、`.git` とみなされる名前を木に入れることになるので断る。
+    #[test]
+    fn writes_succeed_in_root_docs_dir_when_public_branch_has_dotgit_alias() {
+        let repo = base_repo();
+        let alias = doc("別名の手順", "ops", "git~1 の下", "本文");
+        push_windows_unsafe_docs(&repo, &[("git~1/x.md", alias.as_str())]);
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some(String::new()),
+        })
+        .unwrap();
+        let index = dp.index().unwrap();
+        assert!(index.get("git~1/x.md").is_some());
+
+        let delete = |p: &str| {
+            let blob = dp.index().unwrap().get(p).unwrap().blob.clone();
+            let args = |check_token, review| DeleteArgs {
+                path: p.into(),
+                base: blob.clone(),
+                reason: Some("消す".into()),
+                check_token,
+                review,
+                ..Default::default()
+            };
+            let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+            written(first, |t, v| dp.delete_doc(args(t, v)).unwrap())
+        };
+
+        // 関係の無い文書の delete
+        let branch = delete("documents/ops/oncall.md").branch.unwrap();
+        assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_none());
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_some());
+
+        // 関係の無い文書の add
+        let first = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/new.md", "新しい手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, "ops/new.md").is_some());
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_some());
+
+        // その文書の update は断る（同じパスのブランチに積むので、delete より先に試す）
+        let blob = index.get("git~1/x.md").unwrap().blob.clone();
+        let update = |check_token, review| UpdateArgs {
+            path: "git~1/x.md".into(),
+            base: blob.clone(),
+            body: Some("書き換える".into()),
+            reason: Some("テスト".into()),
+            check_token,
+            review,
+            ..Default::default()
+        };
+        let e = match dp.update_doc(update(None, Vec::new())) {
+            Ok(first) if first.status == "needs_review" => dp
+                .update_doc(update(first.check_token.clone(), ok_all(&first)))
+                .unwrap_err(),
+            other => other.unwrap_err(),
+        };
+        assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
+
+        // その文書の delete
+        let branch = delete("git~1/x.md").branch.unwrap();
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_none());
+        assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_some());
     }
 }
