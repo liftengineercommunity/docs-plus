@@ -18,6 +18,7 @@ make release          # target/release/docs-plus
 リポジトリの中で実行します（`--repo` で別のリポジトリも指定できます）。
 
 ```sh
+docs-plus init                         # 導入: .docs-plus/config.toml を作り、.gitignore に足す（すでにあれば触らない）。MCP と監査の設定例を表示する
 docs-plus status                       # 鮮度・文書数・未解決の食い違い・自分のブランチ・origin の先行
 docs-plus search デプロイ 手順          # 空白区切りは AND
 docs-plus search 決済 [api]             # [ラベル] はタグでの絞り込み
