@@ -568,7 +568,7 @@ impl DocsPlus {
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
         let (fetch_error, origin_public) = self.fetch_origin()?;
-        self.check_namespace_case()?;
+        self.check_namespace_case(fetch_error.as_deref())?;
         let Some((_, public)) = self.cfg.read_ref() else {
             let hint = if origin_public.is_some() {
                 "origin にはあるので、sync でローカルに作ってください"
@@ -683,23 +683,45 @@ impl DocsPlus {
     }
 
     /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
-    /// origin にあれば、書く前に止める（#78）。
+    /// origin（かローカル）にあれば、書く前に止める（#78）。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、git の loose ref の
     /// フォルダが同じになる。そのため相手のブランチを自分のブランチとして読んで積み増したり
-    /// （同じ文書なら同じブランチ名になる）、fetch が `cannot lock ref` で失敗したりする。
-    /// ローカルの ref の一覧は、そのフォルダの綴りに引きずられて名前が変わるので当てにならない。
-    /// origin に直接聞く（`ls-remote`）。聞けなければ（オフラインなど）止めない（fetch の失敗と同じ扱い）。
-    fn check_namespace_case(&self) -> Result<()> {
-        let Ok(refs) = self
-            .cfg
-            .git
-            .text(&["ls-remote", REMOTE, "refs/heads/docs+/*"])
-        else {
-            return Ok(());
-        };
+    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。
+    ///
+    /// ローカルの ref の一覧は、先にできたフォルダの綴りに引きずられて名前が変わるので、それだけでは
+    /// 見落とす。origin に届くときは origin に直接聞く（`ls-remote`）。fetch が回線の理由で失敗した
+    /// ときは聞かず（待ち時間を 2 回にしない）、ローカルの一覧だけで確かめる。
+    fn check_namespace_case(&self, fetch_error: Option<&str>) -> Result<()> {
+        let git = &self.cfg.git;
         let slug = user_slug(&self.cfg.user);
-        let found = case_variant_namespaces(&slug, &refs);
+        let mut names: Vec<String> = Vec::new();
+        // ローカルのブランチと、前に fetch した origin のブランチ
+        if let Ok(local) = git.text(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/docs+/",
+            &format!("refs/remotes/{REMOTE}/docs+/"),
+        ]) {
+            names.extend(local.lines().filter_map(|r| {
+                r.strip_prefix("refs/heads/docs+/")
+                    .or_else(|| r.strip_prefix(&format!("refs/remotes/{REMOTE}/docs+/")))
+                    .map(str::to_string)
+            }));
+        }
+        // fetch が成功した、または origin には届いたが ref を書けずに失敗した（大文字小文字だけ違う ref など）
+        let reachable = fetch_error.is_none_or(|e| {
+            e.contains("cannot lock ref") || e.contains("unable to update local ref")
+        });
+        if reachable && let Ok(remote) = git.text(&["ls-remote", REMOTE, "refs/heads/docs+/*"]) {
+            names.extend(remote.lines().filter_map(|l| {
+                l.split('\t')
+                    .nth(1)?
+                    .strip_prefix("refs/heads/docs+/")
+                    .map(str::to_string)
+            }));
+        }
+        let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
         if found.is_empty() {
             return Ok(());
         }
@@ -711,7 +733,7 @@ impl DocsPlus {
         Err(Error::new(
             Code::Git,
             format!(
-                "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {list} があるので、書き込みを止めました。\
+                "自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {list} があるので、書き込みを止めました。\
                  Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
                  別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
                  以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください"
@@ -1634,14 +1656,11 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
         .collect()
 }
 
-/// `ls-remote` の出力から、書き込みブランチの名前空間（`refs/heads/docs+/` の直下の名前）のうち、
-/// `slug` と大文字小文字だけが違うものを返す（#78）。利用者名の slug は `escape_ref_part` で
-/// ASCII だけになるので、ASCII の大文字小文字で比べる。
-fn case_variant_namespaces(slug: &str, ls_remote: &str) -> Vec<String> {
-    let mut found: Vec<String> = ls_remote
-        .lines()
-        .filter_map(|l| l.split('\t').nth(1))
-        .filter_map(|r| r.strip_prefix("refs/heads/docs+/"))
+/// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
+/// 大文字小文字だけが違うものを返す（#78）。利用者名の slug は `escape_ref_part` で ASCII だけに
+/// なるので、ASCII の大文字小文字で比べる。
+fn case_variant_namespaces<'a>(slug: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut found: Vec<String> = names
         .filter_map(|rest| rest.split('/').next())
         .filter(|ns| *ns != slug && ns.eq_ignore_ascii_case(slug))
         .map(str::to_string)
@@ -1822,24 +1841,23 @@ mod tests {
 
     #[test]
     fn case_variant_namespaces_finds_only_case_differences() {
-        let refs = "a\trefs/heads/docs+/Moto/x\n\
-                    b\trefs/heads/docs+/moto/y\n\
-                    c\trefs/heads/docs+/MOTO/g-a-1\n\
-                    d\trefs/heads/docs+/moto/z\n\
-                    e\trefs/heads/docs+/motoko/a\n\
-                    f\trefs/heads/docs+/mOto\n\
-                    g\trefs/heads/main\n\
-                    h\trefs/heads/feat/moto/a\n";
+        let names = [
+            "Moto/x",
+            "moto/y",
+            "MOTO/g-a-1",
+            "moto/z",
+            "motoko/a",
+            "mOto",
+            "other/moto",
+        ];
+        let find = |slug: &str| case_variant_namespaces(slug, names.iter().copied());
+        assert_eq!(find("Moto"), ["MOTO", "mOto", "moto"]);
+        assert_eq!(find("motoko"), Vec::<String>::new());
+        assert_eq!(find("other"), Vec::<String>::new());
         assert_eq!(
-            case_variant_namespaces("Moto", refs),
-            ["MOTO", "mOto", "moto"]
-        );
-        assert_eq!(
-            case_variant_namespaces("motoko", refs),
+            case_variant_namespaces("Moto", std::iter::empty()),
             Vec::<String>::new()
         );
-        assert_eq!(case_variant_namespaces("other", refs), Vec::<String>::new());
-        assert_eq!(case_variant_namespaces("Moto", ""), Vec::<String>::new());
     }
 
     /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る（#78）。
@@ -1877,6 +1895,33 @@ mod tests {
         // origin に自分の名前空間のブランチを作っていない
         let heads = git(&repo.origin, &["for-each-ref", "--format=%(refname)"]);
         assert!(!heads.contains("refs/heads/docs+/Test-User/"), "{heads}");
+    }
+
+    /// origin に届かないときも、前に fetch した ref に大文字小文字だけ違う名前空間があれば止める（#78）
+    #[test]
+    fn write_refuses_offline_when_fetched_refs_have_namespace_differing_only_in_case() {
+        let repo = base_repo();
+        let theirs = branch_name("Test User", "spec/new.md", None).replacen(
+            "docs+/Test-User/",
+            "docs+/test-user/",
+            1,
+        );
+        git(
+            &repo.clone,
+            &["push", "-q", "origin", &format!("main:refs/heads/{theirs}")],
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let e = dp.add_doc(a).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
     }
 
     #[test]
