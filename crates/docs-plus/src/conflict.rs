@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Code, Error, Result};
+use crate::fsutil;
 use crate::git::Git;
 use crate::index::Index;
 use crate::state::now_ms;
@@ -184,24 +185,22 @@ impl ConflictStore {
     }
 
     /// 書き換える（一時ファイルに書いてから置き換える）。
+    ///
+    /// Windows では、作ったばかりの記録をほかのプロセス（ウイルス対策ソフトなど）が少しの間
+    /// 開いていて、置き換えが os error 5 になることがある。そのときは短く待ってやり直す（#63）。
     fn save(&self, c: &Conflict) -> Result<()> {
-        let tmp = self
-            .dir
-            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
-        std::fs::write(&tmp, to_yaml(c)?)?;
-        std::fs::rename(&tmp, self.file(c.id))?;
+        fsutil::write_replace(&self.file(c.id), to_yaml(c)?.as_bytes())?;
         Ok(())
     }
 
     /// 新しく置く。同じ id が既にあれば Ok(false)。
     fn create(&self, c: &Conflict) -> Result<bool> {
-        let tmp = self
-            .dir
-            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
+        let file = self.file(c.id);
+        let tmp = fsutil::temp_path(&file);
         std::fs::write(&tmp, to_yaml(c)?)?;
         // hard_link は置き先が既にあれば失敗する（途中まで書いたファイルを他のプロセスに見せない）
-        let linked = std::fs::hard_link(&tmp, self.file(c.id));
-        let _ = std::fs::remove_file(&tmp);
+        let linked = fsutil::retry_if_busy(|| std::fs::hard_link(&tmp, &file));
+        let _ = fsutil::retry_if_busy(|| std::fs::remove_file(&tmp));
         match linked {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -319,7 +318,7 @@ impl ConflictStore {
     /// 判断がコミットメッセージ（と判断ファイル）に残ったので、記録を消す。
     pub fn remove(&self, ids: &[i64]) -> Result<()> {
         for id in ids {
-            match std::fs::remove_file(self.file(*id)) {
+            match fsutil::retry_if_busy(|| std::fs::remove_file(self.file(*id))) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
