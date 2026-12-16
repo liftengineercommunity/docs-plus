@@ -119,7 +119,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             "search",
-            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。関連度の差はひっくり返らない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。",
+            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
             json!({ "type": "object", "properties": search_props }),
             read_only(),
         ),
@@ -318,16 +318,25 @@ fn envelope(dp: &DocsPlus, result: Value, next_step: Option<String>) -> Result<V
 pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Value> {
     match name {
         "search" => {
-            let p: SearchParams = parse(args)?;
-            let (r, _) = dp.search(&p)?;
-            // 直前の検索として覚える（get と結びつけるため）。応答は変えない。
-            dp.remember_search(&p.query, &r, crate::state::now_ms());
+            // 失敗した search の後は、その前の検索とも結びつけない（直前の検索を消す）
+            let searched = parse::<SearchParams>(args).and_then(|p| {
+                let (r, _) = dp.search(&p)?;
+                Ok((p, r))
+            });
+            let (p, r) = searched.inspect_err(|_| dp.forget_search())?;
             let next = if r.hits.is_empty() {
                 "一致する文書がありません。語を変えて探すか、タグ・フォルダの絞り込みを外してください。関係する知見を得たら、書き残すことをメンバーに提案してください".to_string()
             } else {
                 "概要で判断できないときだけ、必要な文書を get で読んでください".to_string()
             };
-            envelope(dp, serde_json::to_value(r)?, Some(next))
+            // 応答を組み立ててから覚える（get と結びつけるため）。組み立てに失敗したら、
+            // AI は結果を見ていないので、その前の検索とも結びつけない。
+            let out = serde_json::to_value(&r)
+                .map_err(Into::into)
+                .and_then(|v| envelope(dp, v, Some(next)))
+                .inspect_err(|_| dp.forget_search())?;
+            dp.remember_search(&p, &r, crate::state::now_ms());
+            Ok(out)
         }
         "list" => {
             let p: ListParams = parse(args)?;
