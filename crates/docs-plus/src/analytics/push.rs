@@ -111,21 +111,7 @@ const ERROR_MAX_CHARS: usize = 300;
 /// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除き、改行（LF・CR）を「 / 」で 1 行にし、
 /// ほかの制御文字を空白にして、300 文字に切る。何度かけても同じ結果になる。
 pub fn sanitize_push_error(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        // 認証部分は、次の `@` までで、途中に区切り（/ ? # 空白）が無いものだけ
-        let end = tail
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        match tail[..end].rfind('@') {
-            Some(at) => rest = &tail[at + 1..],
-            None => rest = tail,
-        }
-    }
-    out.push_str(rest);
+    let out = redact_url_credentials(raw);
     // リモートのフックの出力は CR や端末の制御（ESC など）をそのまま含むことがあるので、
     // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）
     let lines: Vec<String> = out
@@ -153,13 +139,27 @@ pub fn sanitize_push_error(raw: &str) -> String {
 pub fn classify_push_error(error: &str) -> &'static str {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける
-    if has(&["予約名"]) {
+    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける。
+    // 利用者名を文中に含む理由のうち、名前の後ろに分類の語が来ないもの（既定値・ファイル名を作れない）は
+    // 文頭の固定の文言で見分ける（名前に「予約名」などが入っていてもずれないように）
+    if e.starts_with("利用者名が既定値") {
+        "利用者名が既定値のままです"
+    } else if e.starts_with("利用者名からファイル名を作れない") {
+        "利用者名に英数字が無く、ファイル名を作れません"
+    } else if has(&["予約名"]) {
         "利用者名から作るファイル名が Windows の予約名です"
     } else if has(&["大文字小文字"]) {
         "main のファイル名と大文字小文字が衝突しています"
-    } else if has(&["既定値"]) {
-        "利用者名が既定値のままです"
+    } else if has(&[
+        // 資格情報がキャッシュされていない（D57 で対話を止めているので、入力を求められずに失敗する）。
+        // git 2.55 の文言（資格情報の helper なし・GCM・GIT_TERMINAL_PROMPT=0 だけのとき）
+        "unable to get password",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "user interactivity has been disabled",
+    ]) {
+        "資格情報が保存されていません。git push を一度手で実行して保存してください"
     } else if has(&["fetch first", "non-fast-forward"]) {
         // 送り直しのあいだも origin が進み続けた（ほかの人の push と重なった）。権限の問題ではない
         "ほかの人の push と重なりました"
@@ -603,7 +603,36 @@ mod tests {
         assert!(c("remote: error: GH006: Protected branch update failed").contains("権限"));
         assert!(c("push は許可されていません").contains("権限"));
         assert!(c("Permission denied (publickey)").contains("権限"));
-        assert!(c("利用者名（\"unknown\"）が既定値のため").contains("利用者名"));
+        assert_eq!(
+            c("利用者名が既定値（\"unknown\"）のため、main には push しません"),
+            "利用者名が既定値のままです"
+        );
+        // 日本語だけの名前は既定値ではない。名前に分類の語が入っていても、文頭で見分ける
+        for name in ["山田太郎", "既定値", "予約名", "大文字小文字"] {
+            assert_eq!(
+                c(&format!(
+                    "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません（こうした名前の人どうしで記録が混ざるため）。利用者名: {name:?}。"
+                )),
+                "利用者名に英数字が無く、ファイル名を作れません",
+                "{name}"
+            );
+        }
+        // 資格情報がキャッシュされていない（D57。対話を止めているので入力を求められない）。git 2.55 の実際の文言
+        let no_helper = sanitize_push_error(
+            "main への push に失敗しました: git push に失敗しました: fatal: unable to get password from user\n。記録はローカルに残っており、次回に送り直します",
+        );
+        let gcm = sanitize_push_error(
+            "main への push に失敗しました: git push に失敗しました: fatal: Cannot prompt because user interactivity has been disabled.\nfatal: unable to get password from user\n。記録はローカルに残っており、次回に送り直します",
+        );
+        let terminal =
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+        for e in [no_helper.as_str(), gcm.as_str(), terminal] {
+            assert_eq!(
+                c(e),
+                "資格情報が保存されていません。git push を一度手で実行して保存してください",
+                "{e}"
+            );
+        }
         assert!(c("main に大文字小文字だけ違う記録ファイル").contains("大文字小文字"));
         assert!(c("Connection timed out").contains("ネットワーク"));
         assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
@@ -1139,6 +1168,10 @@ mod push_tests {
         assert_eq!(
             saved_failure_class("unknown", none),
             "利用者名が既定値のままです"
+        );
+        assert_eq!(
+            saved_failure_class("山田太郎", none),
+            "利用者名に英数字が無く、ファイル名を作れません"
         );
         assert_eq!(
             saved_failure_class("con", none),
