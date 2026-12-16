@@ -29,7 +29,7 @@ use crate::docs::{self, SIMILAR_LIMIT};
 use crate::error::{Code, Error, Result};
 use crate::frontmatter::{self, Meta, STATUS_ARCHIVED};
 use crate::index::{DocSummary, Index};
-use crate::state::{self, now_ms};
+use crate::state;
 use crate::{paths, rules};
 
 /// 書き込みのロックを待つ時間と、壊れたロックとみなすまでの時間
@@ -1091,49 +1091,25 @@ impl DocsPlus {
         message: &str,
     ) -> Result<(WriteState, bool)> {
         let git = &self.cfg.git;
-        let tmp_index =
-            self.cfg
-                .state_dir()?
-                .join(format!("index-{}-{}", std::process::id(), now_ms()));
-        let env = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
-        let result = (|| -> Result<String> {
-            git.run_with(&["read-tree", &prep.base], None, &env)?;
-            for (repo_path, content) in changes {
-                match content {
-                    Some(c) => {
-                        let oid = git.hash_object(c.as_bytes(), true)?;
-                        git.run_with(
-                            &[
-                                "update-index",
-                                "--add",
-                                "--cacheinfo",
-                                &format!("100644,{oid},{repo_path}"),
-                            ],
-                            None,
-                            &env,
-                        )?;
-                    }
-                    None => {
-                        git.run_with(
-                            &["update-index", "--force-remove", "--", repo_path],
-                            None,
-                            &env,
-                        )?;
-                    }
-                }
-            }
-            Ok(
-                String::from_utf8_lossy(&git.run_with(&["write-tree"], None, &env)?)
-                    .trim()
-                    .to_string(),
-            )
-        })();
-        let _ = std::fs::remove_file(&tmp_index);
-        let tree = result?;
+        // 一時 index は使わない（Windows で使えない名前のパスが木にあると read-tree が拒むため。#71）
+        let mut blobs = Vec::with_capacity(changes.len());
+        for (repo_path, content) in changes {
+            let oid = match content {
+                Some(c) => Some(git.hash_object(c.as_bytes(), true)?),
+                None => None,
+            };
+            blobs.push((repo_path.as_str(), oid));
+        }
+        let edits: Vec<(&str, Option<&str>)> = blobs
+            .iter()
+            .map(|(path, oid)| (*path, oid.as_deref()))
+            .collect();
+        let base_tree = self.tree_of(&prep.base)?;
+        let tree = git.edit_tree(&base_tree, &edits)?;
 
         let local_ref = format!("refs/heads/{}", prep.branch);
         let mut committed_now = false;
-        let head = if tree == self.tree_of(&prep.base)? {
+        let head = if tree == base_tree {
             // 同じ内容のコミットが既にある（オフラインの add の再実行など）。コミットを増やさない
             prep.base.clone()
         } else {
@@ -2368,5 +2344,151 @@ mod tests {
             ],
         );
         assert_eq!(count, "1");
+    }
+
+    /// `tree` に `path`（`/` 区切り）→ `blob` を足したツリーを、index を使わずに `mktree` で作る。
+    /// Windows で作業ツリーに置けない名前でも、ほかの OS で書いたのと同じ木を作れる。
+    fn tree_with_file(git: &crate::git::Git, tree: Option<&str>, path: &str, blob: &str) -> String {
+        let (head, rest) = match path.split_once('/') {
+            Some((h, r)) => (h, Some(r)),
+            None => (path, None),
+        };
+        let mut lines: Vec<String> = match tree {
+            Some(t) => git
+                .text(&["ls-tree", t])
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        let old = lines
+            .iter()
+            .position(|l| l.split_once('\t').is_some_and(|(_, name)| name == head))
+            .map(|i| lines.remove(i));
+        let entry = match rest {
+            Some(r) => {
+                let old_tree = old.and_then(|l| l.split([' ', '\t']).nth(2).map(str::to_string));
+                let sub = tree_with_file(git, old_tree.as_deref(), r, blob);
+                format!("040000 tree {sub}\t{head}")
+            }
+            None => format!("100644 blob {blob}\t{head}"),
+        };
+        lines.push(entry);
+        git.text_with_input(&["mktree"], format!("{}\n", lines.join("\n")).as_bytes())
+            .unwrap()
+    }
+
+    /// ほかの OS から、Windows で作業ツリーに置けない名前の文書を main に入れたのと同じ状態にする。
+    /// clone の作業ツリーは別のブランチに移しておき、ローカルと origin の main だけを進める。
+    fn push_windows_unsafe_docs(repo: &TestRepo, files: &[(&str, &str)]) {
+        let g = crate::git::Git::discover(&repo.clone).unwrap();
+        git(&repo.clone, &["switch", "-q", "-c", "work"]);
+        let mut tree = git(&repo.clone, &["rev-parse", "main^{tree}"]);
+        for (path, content) in files {
+            let blob = g.hash_object(content.as_bytes(), true).unwrap();
+            tree = tree_with_file(&g, Some(&tree), path, &blob);
+        }
+        let commit = git(
+            &repo.clone,
+            &["commit-tree", &tree, "-p", "main", "-m", "from another OS"],
+        );
+        git(&repo.clone, &["update-ref", "refs/heads/main", &commit]);
+        git(&repo.clone, &["push", "-q", "origin", "main"]);
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+    }
+
+    /// 確認を求められたら、候補を全部 ok にしてもう一度書く。
+    fn written(
+        first: WriteResult,
+        retry: impl FnOnce(Option<String>, Vec<Verdict>) -> WriteResult,
+    ) -> WriteResult {
+        let r = if first.status == "needs_review" {
+            retry(first.check_token.clone(), ok_all(&first))
+        } else {
+            first
+        };
+        assert_eq!(r.status, "written", "{r:#?}");
+        assert!(r.state.as_ref().unwrap().pushed, "{r:#?}");
+        r
+    }
+
+    /// Windows で使えない名前（予約名・`:` を含む名前）の文書がほかの OS から main に入っていても、
+    /// Windows でもその文書を読めて delete でき、関係の無い文書の add もできる（#71）。
+    /// 書き込みが一時 index を使っていると、git for Windows の `read-tree` がこうしたパスを拒んでいた。
+    #[test]
+    fn writes_succeed_when_public_branch_has_windows_unsafe_paths() {
+        let repo = base_repo();
+        let unsafe_docs = ["con.md", "ops/nul.md", "ops/a:b.md"];
+        let contents: Vec<(String, String)> = unsafe_docs
+            .iter()
+            .map(|p| {
+                (
+                    format!("documents/{p}"),
+                    doc(&format!("{p} の手順"), "ops", "ほかの OS で書いた", "本文"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = contents
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        push_windows_unsafe_docs(&repo, &files);
+        let dp = open(&repo);
+
+        // 読む操作は git のオブジェクトから読むので、もともと動く
+        let index = dp.index().unwrap();
+        for p in unsafe_docs {
+            assert!(index.get(p).is_some(), "{p}");
+        }
+        let (got, _) = dp
+            .get(&crate::docs::GetParams {
+                paths: unsafe_docs.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(got.docs.len(), 3, "{got:#?}");
+
+        // その文書の delete
+        for (i, p) in ["con.md", "ops/a:b.md"].into_iter().enumerate() {
+            let blob = index.get(p).unwrap().blob.clone();
+            let args = |check_token, review| DeleteArgs {
+                path: p.into(),
+                base: blob.clone(),
+                reason: Some("Windows で取り出せない名前なので消す".into()),
+                check_token,
+                review,
+                ..Default::default()
+            };
+            let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+            let r = written(first, |t, v| dp.delete_doc(args(t, v)).unwrap());
+            let branch = r.branch.unwrap();
+            assert!(origin_file(&repo, &branch, &format!("documents/{p}")).is_none());
+            // ほかの文書は残る
+            for other in unsafe_docs.iter().filter(|o| **o != p) {
+                assert!(
+                    origin_file(&repo, &branch, &format!("documents/{other}")).is_some(),
+                    "{i}: {other}"
+                );
+            }
+            assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_some());
+        }
+
+        // 関係の無い文書の add
+        let first = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/new.md", "新しい手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, "documents/ops/new.md").is_some());
+        for p in unsafe_docs {
+            assert!(
+                origin_file(&repo, &branch, &format!("documents/{p}")).is_some(),
+                "{p}"
+            );
+        }
     }
 }
