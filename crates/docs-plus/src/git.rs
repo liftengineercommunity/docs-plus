@@ -304,6 +304,9 @@ impl Git {
     }
 
     /// 内容の blob OID（`write` が true なら、オブジェクトとして保存もする）。
+    ///
+    /// `--path` を付けないので `.gitattributes` の改行の変換はかからず、渡した内容がそのまま blob になる。
+    /// 呼び出しごとに OID が食い違わないよう、ここでは変換しない（文書の改行は `frontmatter::compose` でそろえる）。
     pub fn hash_object(&self, content: &[u8], write: bool) -> Result<String> {
         let args: &[&str] = if write {
             &["hash-object", "-w", "--stdin"]
