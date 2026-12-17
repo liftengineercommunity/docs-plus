@@ -76,6 +76,9 @@ fn cli_get_keeps_its_record_while_a_slow_push_runs() {
     for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
         let _ = std::fs::remove_file(state_dir.join(name));
     }
+    // 1 回目の get の push は「送るものが無かった」ことが試みとして保存される（#33。1 時間の判定はそこから数える）。
+    // 1 時間たった状況にするため、保存した結果も消す
+    let _ = std::fs::remove_file(state_dir.join("analytics-push.json"));
     let hook = work.join(".git").join("hooks").join("pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "#!/bin/sh\nsleep 12\n").unwrap();

@@ -141,10 +141,18 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "利用者名が既定値のままです"
     } else if e.starts_with("利用者名からファイル名を作れない") {
         "利用者名に英数字が無く、ファイル名を作れません"
-    } else if has(&["予約名"]) {
+    } else if e.starts_with("利用者名に ascii 以外") {
+        "利用者名に ASCII 以外の文字があり、ファイル名にできません"
+    } else if e.starts_with("利用者名（") && has(&["予約名"]) {
         "利用者名から作るファイル名が Windows の予約名です"
-    } else if has(&["大文字小文字"]) {
+    } else if e.starts_with("main に大文字小文字") {
         "main のファイル名と大文字小文字が衝突しています"
+    } else if e.starts_with("origin に公開ブランチ") {
+        "origin に公開ブランチがありません"
+    } else if e.starts_with("main の ") && has(&["読めない"]) {
+        "main の自分の記録ファイルを読めないため、push していません"
+    } else if has(&["取り込みも失敗しました"]) {
+        "push 後の取り込み（fetch）にも失敗しました"
     } else if has(&[
         // 資格情報がキャッシュされていない（D57 で対話を止めているので、入力を求められずに失敗する）。
         // git 2.55 の文言（資格情報の helper なし・GCM・GIT_TERMINAL_PROMPT=0 だけのとき）
@@ -155,6 +163,16 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "user interactivity has been disabled",
     ]) {
         "資格情報が保存されていません。git push を一度手で実行して保存してください"
+    } else if has(&[
+        // 認証が通らない（ssh の鍵・ホストの鍵、https のトークンや保存された資格情報）。権限・ブランチ保護とは
+        // 次の手順が違う（鍵や資格情報を直す）ので分ける。GitHub の権限の拒否（`Permission to o/r denied`・403）は
+        // ここに入れない（`permission denied (` は ssh の認証の失敗だけが出す）
+        "permission denied (",
+        "authentication failed",
+        "host key verification failed",
+        "invalid username or password",
+    ]) {
+        "認証に失敗しました（鍵・資格情報を確かめてください）"
     } else if has(&["fetch first", "non-fast-forward"]) {
         // 送り直しのあいだも origin が進み続けた（ほかの人の push と重なった）。権限の問題ではない
         "ほかの人の push と重なりました"
@@ -171,7 +189,6 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "gh013",
         "rule violation",
         "not allowed",
-        "authentication",
         "rejected",
     ]) {
         "権限またはブランチ保護で拒否されています"
@@ -713,7 +730,19 @@ mod tests {
         let c = classify_push_error;
         assert!(c("remote: error: GH006: Protected branch update failed").contains("権限"));
         assert!(c("push は許可されていません").contains("権限"));
-        assert!(c("Permission denied (publickey)").contains("権限"));
+        // 認証の失敗（資格情報・鍵が通らない）は、権限・ブランチ保護とは別の分類（次の手順が違う）
+        const AUTH: &str = "認証に失敗しました（鍵・資格情報を確かめてください）";
+        for e in [
+            "git@github.com: Permission denied (publickey).",
+            "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+            "Host key verification failed.",
+            "git@github.com: Permission denied (publickey).\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。ssh なら鍵を ssh-agent に登録し（ssh-add）、",
+            "remote: Invalid username or password.",
+        ] {
+            assert_eq!(c(e), AUTH, "{e}");
+        }
+        // 認証の文言が混ざっても、GitHub の権限の拒否（403・ブランチ保護）は権限のまま
+        assert!(c("remote: Permission to o/r.git denied to u. fatal: unable to access: The requested URL returned error: 403").contains("権限"));
         assert_eq!(
             c("利用者名が既定値（\"unknown\"）のため、main には push しません"),
             "利用者名が既定値のままです"
@@ -745,6 +774,38 @@ mod tests {
             );
         }
         assert!(c("main に大文字小文字だけ違う記録ファイル").contains("大文字小文字"));
+        // push_inner が自分で出す理由は、どれも「不明」に落ちない
+        for (reason, want) in [
+            (
+                "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、main には push しません。利用者名: \"山田 taro\"。",
+                "ASCII 以外",
+            ),
+            (
+                "利用者名（\"con\"）から作るファイル名（.docs-plus/analytics/con.json）が Windows の予約名のため、main には push しません",
+                "予約名",
+            ),
+            (
+                "main に大文字小文字だけ違う記録ファイル（.docs-plus/analytics/Taro.json）があるため、push しません",
+                "大文字小文字",
+            ),
+            ("origin に公開ブランチ main がありません", "公開ブランチ"),
+            (
+                "main の .docs-plus/analytics/t.json の中身（abc）を読めないため push しません。",
+                "読めない",
+            ),
+            (
+                "main の .docs-plus/analytics/t.json を読めないため push しません（x）。",
+                "読めない",
+            ),
+            (
+                "push に失敗し（x）、取り込みも失敗しました（y）。記録はローカルに残っており、次回に送り直します",
+                "取り込み",
+            ),
+        ] {
+            let got = c(reason);
+            assert!(got.contains(want), "{reason}: {got}");
+            assert!(!got.contains("last_push_error"), "{reason}: {got}");
+        }
         assert!(c("Connection timed out").contains("ネットワーク"));
         assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
         assert!(c("なぞのエラー").contains("last_push_error"));
@@ -1550,6 +1611,9 @@ mod fetch_origin_tests {
         let (r, _) = dp.get(&p).unwrap();
         // get の lazy fetch が別スレッドで始めた push（送るものは無い）が、記録のロックの待ちと重ならないように
         dp.wait_background_push();
+        // その push は「送るものが無かった」ことが試みとして保存される（#33。1 時間の判定はそこから数える）。
+        // 以降のテストは「記録を書いてから初めての push」を見るので、保存した結果を消しておく
+        let _ = std::fs::remove_file(dp.cfg.state_dir().unwrap().join(PUSH_STATE_FILE));
         let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),

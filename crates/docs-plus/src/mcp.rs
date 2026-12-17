@@ -383,7 +383,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
                     crate::analytics::push::classify_push_error(
                         s.analytics.last_push_error.as_deref().unwrap_or("")
                     )
@@ -750,20 +750,24 @@ mod tests {
         (repo, dp)
     }
 
-    fn push_now(dp: &DocsPlus) {
+    /// 今の時刻で push する（status の lazy fetch が始める push が、1 時間の判定で重ならないように、
+    /// 固定の昔の時刻は使わない）。使った時刻を返す。
+    fn push_now(dp: &DocsPlus) -> i64 {
+        let now = crate::state::now_ms();
         let lock = crate::write::WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
-        dp.push_analytics(&lock, 1_796_990_400_000);
+        dp.push_analytics(&lock, now);
+        now
     }
 
     #[test]
     fn status_shows_analytics_ok_after_push() {
         let (_repo, dp) = analytics_repo();
-        push_now(&dp);
+        let now = push_now(&dp);
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         let a = &v["result"]["analytics"];
         assert_eq!(a["enabled"], true);
         assert_eq!(a["last_push_status"], "ok");
-        assert_eq!(a["last_push_at"], "2026-12-11T12:00:00Z");
+        assert_eq!(a["last_push_at"], crate::app::iso8601(now).as_str());
         assert_eq!(a["unpushed"], 0);
         let next = v["next_step"].as_str().unwrap_or("");
         assert!(!next.contains("main に push できていません"), "{next}");
