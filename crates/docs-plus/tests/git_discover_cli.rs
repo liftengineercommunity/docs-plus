@@ -7,6 +7,15 @@ fn describe(r: &Run) -> String {
     format!("stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr)
 }
 
+/// git の案内に出るパスと比べるための形（`\\?\` を外し、区切りを `/` にそろえる）。
+fn git_hint_path(path: &std::path::Path) -> String {
+    let full = path.canonicalize().expect("canonicalize");
+    let full = full.to_string_lossy();
+    full.strip_prefix(r"\\?\")
+        .unwrap_or(&full)
+        .replace('\\', "/")
+}
+
 #[test]
 fn dubious_ownership_suggests_safe_directory() {
     // 前提: リポジトリの所有者が今のユーザーと違う（git のテスト用の変数で、所有者違いとして扱わせる）
@@ -20,12 +29,7 @@ fn dubious_ownership_suggests_safe_directory() {
         let msg = describe(&r);
         assert_eq!(r.code, Some(2), "{args:?}\n{msg}");
         // git の案内から取れたリポジトリのルートが入る（取れなかったときの代わりの文言は入らない）
-        let root = sb.work.canonicalize().expect("canonicalize");
-        let root = root.to_string_lossy();
-        let root = root
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&root)
-            .replace('\\', "/");
+        let root = git_hint_path(&sb.work);
         assert!(
             r.stderr.contains(&format!(
                 "git config --global --add safe.directory \"{root}\""
@@ -64,12 +68,7 @@ fn dubious_ownership_names_the_repository_root_not_the_start_folder() {
         !r.stderr.contains(&format!("{} は", sub.display())),
         "{msg}"
     );
-    let root = sb.work.canonicalize().expect("canonicalize");
-    let root = root.to_string_lossy();
-    let root = root
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&root)
-        .replace('\\', "/");
+    let root = git_hint_path(&sb.work);
     assert!(
         r.stderr.contains(&format!("{root} はフォルダの所有者が")),
         "expected root: {root}\n{msg}"
