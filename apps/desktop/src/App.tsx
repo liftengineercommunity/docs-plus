@@ -11,6 +11,7 @@ import StarView from "./StarView";
 import SearchView from "./SearchView";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
+import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
@@ -24,6 +25,7 @@ export default function App() {
   const [review, setReview] = useState<RequestState<ReviewDocument[]>>({ status: "idle" });
   const [stars, setStars] = useState<RequestState<StarredDoc[]>>({ status: "idle" });
   const [starError, setStarError] = useState<string>();
+  const zoom = usePaneZoom();
   const repository = startup.status === "success" ? startup.data : undefined;
   const loaded = repository !== undefined;
 
@@ -201,6 +203,13 @@ export default function App() {
                 <span className="attention-count">{starCount ?? (stars.status === "error" ? "!" : "…")}</span>
               </button>
             </nav>
+            {zoom.maximized && (
+              <p className="zoom-status" role="status">
+                {PANE_LABEL[zoom.maximized]}を最大化
+                {zoom.scale !== 1 && <> ・ {Math.round(zoom.scale * 100)}%</>}
+                <button type="button" className="zoom-reset" onClick={zoom.reset}>元に戻す（⌘/Ctrl + 0）</button>
+              </p>
+            )}
           </>
         )}
       </header>
@@ -284,10 +293,12 @@ export default function App() {
         </div>
       )}
       {repository && (
-        <div className="panes">
+        <div className="panes" data-max={zoom.maximized ?? undefined}>
           <section
             className="pane pane-results"
             aria-label="一覧"
+            onPointerDown={() => zoom.activate("results")}
+            onFocus={() => zoom.activate("results")}
           >
             {/* 一覧から戻ってきたときも、直前の検索結果を表示する。 */}
             <div hidden={listView !== "results"}>
@@ -319,6 +330,8 @@ export default function App() {
             className="pane pane-doc"
             aria-label="文書"
             ref={docPane}
+            onPointerDown={() => zoom.activate("doc")}
+            onFocus={() => zoom.activate("doc")}
           >
             <DocumentView
               key={docPath ?? ""}

@@ -909,6 +909,56 @@ mark {
   align-items: flex-start;
 }
 
+/* ---- ⌘/Ctrl + + で、選んでいるペインだけにする（もう一方は畳むだけで、中身と位置は残す） ---- */
+
+.panes[data-max] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.panes[data-max="results"] > .pane-doc,
+.panes[data-max="doc"] > .pane-results {
+  display: none;
+}
+
+.panes[data-max] > .pane {
+  border: none;
+}
+
+/* 最大化と戻すときに、ペインが伸び縮みして見えるようにする（View Transitions のある環境だけ） */
+.pane-results {
+  view-transition-name: pane-results;
+}
+
+.pane-doc {
+  view-transition-name: pane-doc;
+}
+
+::view-transition-group(*) {
+  animation-duration: 200ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.zoom-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+}
+
+.zoom-reset {
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: var(--font-xs);
+}
+
+.zoom-reset:hover {
+  border-color: var(--accent);
+}
+
 @media (max-width: 760px) {
   .panes {
     grid-template-columns: 1fr;
