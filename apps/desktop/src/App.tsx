@@ -10,6 +10,7 @@ import ConflictView from "./ConflictView";
 import DocumentView from "./DocumentView";
 import ReviewView from "./ReviewView";
 import StarView from "./StarView";
+import SyncView from "./SyncView";
 import SearchView from "./SearchView";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
@@ -19,7 +20,7 @@ import type { RequestState } from "./useRequest";
 import "./App.css";
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
-type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit";
+type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
 
 export default function App() {
   const [startup, setStartup] = useState<RequestState<Repository>>({ status: "loading" });
@@ -154,6 +155,8 @@ export default function App() {
   }
 
   const conflicts = repository?.status.open_conflicts ?? [];
+  /** origin が先にあるコミット数（直近の fetch の時点。分からなければ undefined） */
+  const incomingCommits = repository?.status.origin_ahead?.commits;
   const reviewCount = review.status === "success" ? review.data.length : undefined;
   const showResults = () => setListView("results");
   const starCount = stars.status === "success" ? stars.data.length : undefined;
@@ -219,6 +222,14 @@ export default function App() {
                 onClick={() => toggleList("audit")}
               >
                 監査
+              </button>
+              <button
+                type="button"
+                className={"attention-button" + (incomingCommits ? " is-some" : "")}
+                aria-pressed={listView === "sync"}
+                onClick={() => toggleList("sync")}
+              >
+                取り込み <span className="attention-count">{incomingCommits ?? "?"}</span>
               </button>
             </nav>
             {zoom.maximized && (
@@ -335,6 +346,9 @@ export default function App() {
                 selectedPath={docPath}
                 back={showResults}
               />
+            )}
+            {listView === "sync" && (
+              <SyncView openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
             {listView === "audit" && (
               <AuditView openDocument={openDocument} selectedPath={docPath} back={showResults} />

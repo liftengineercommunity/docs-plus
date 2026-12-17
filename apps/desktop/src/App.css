@@ -655,6 +655,14 @@ mark {
   color: var(--issue-text);
 }
 
+.sync-check {
+  padding: var(--space-3) var(--space-4) 0;
+}
+
+.sync-check p:not(.notice) {
+  margin: 0;
+}
+
 /* 監査の結果は種類ごとにまとめ、種類の見出しをそろえる（リズム） */
 .audit-kind {
   margin: 0;

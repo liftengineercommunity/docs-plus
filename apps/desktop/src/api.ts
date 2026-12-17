@@ -180,6 +180,30 @@ export function auditDocuments() {
   return invoke<AuditReport>("audit_documents");
 }
 
+export interface SyncPreview {
+  /** 事前チェック（sync の dry_run）を通ったときの結果 */
+  check: {
+    /** up_to_date（取り込み待ちなし）/ dry_run（取り込める） */
+    status: "up_to_date" | "dry_run";
+    from: string | null;
+    to: string;
+    /** fetch（チェックアウトしていない）/ merge_ff_only（チェックアウトしている） */
+    method: "fetch" | "merge_ff_only";
+    commits: number;
+    doc_commits: number;
+    local_only_commits: number;
+  } | null;
+  /** 取り込めないときの理由と復旧手順 */
+  blocked: string | null;
+  /** origin 側で変わった文書。手元に無い文書は title が null */
+  incoming: { path: string; title: string | null }[];
+}
+
+/** 取り込み待ちの文書と事前チェック。取り込みの操作はしない（fetch はする） */
+export function previewSync() {
+  return invoke<SyncPreview>("preview_sync");
+}
+
 let startupStatus: Promise<Repository> | undefined;
 
 export function loadStartupStatus() {
