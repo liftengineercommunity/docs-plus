@@ -335,7 +335,10 @@ struct SyncPreview {
 #[derive(Debug, Serialize)]
 struct IncomingDoc {
     path: String,
+    /// 手元の版のタイトル。手元に無い文書は None
     title: Option<String>,
+    /// origin で消された文書（取り込むと手元からも消える）
+    deleted: bool,
 }
 
 /// dry_run は fetch するので、呼ぶのは画面で取り込みの一覧を開いたときだけにする
@@ -345,11 +348,16 @@ fn sync_preview(core: &DocsPlus) -> CoreResult<SyncPreview> {
         Err(error) => (None, Some(error.message)),
     };
     let index = core.index()?;
+    let git = &core.cfg.git;
+    let origin = git.resolve_commit(&core.cfg.origin_public_ref());
     let incoming = core
         .changed_doc_paths()?
         .into_iter()
         .map(|path| IncomingDoc {
             title: index.get(&path).map(|doc| doc.summary().title),
+            deleted: origin
+                .as_deref()
+                .is_some_and(|commit| git.blob_oid(commit, &core.cfg.repo_path(&path)).is_none()),
             path,
         })
         .collect();

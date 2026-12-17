@@ -59,7 +59,11 @@ export default function SyncView({ openDocument, selectedPath, back }: {
                         onClick={() => openDocument(doc.path)}
                       >
                         <span className="result-title">{doc.title}</span>
-                        <span className="result-line">手元の版を開きます（取り込むと内容が変わります）</span>
+                        <span className="result-line">
+                          {doc.deleted
+                            ? "origin で消された文書です。手元の版を開きます（取り込むと手元からも消えます）"
+                            : "手元の版を開きます（取り込むと内容が変わります）"}
+                        </span>
                         <span className="result-path">{doc.path}</span>
                       </button>
                     )}

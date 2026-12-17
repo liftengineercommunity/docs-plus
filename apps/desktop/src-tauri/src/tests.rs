@@ -374,7 +374,35 @@ fn previews_sync_without_moving_the_local_branch() {
     assert_eq!(preview.incoming[0].path, "b.md");
     // 手元にまだ無い文書なので title は無い
     assert!(preview.incoming[0].title.is_none());
+    assert!(!preview.incoming[0].deleted);
     assert_eq!(core.cfg.read_ref().unwrap().1, before);
+}
+
+#[test]
+fn previews_documents_deleted_on_origin() {
+    let (_dir, src, work) = cloned_fixture();
+    // a.md を消すとフォルダが空になって消えるので、b.md を先に置く
+    fs::write(src.join("documents/b.md"), "---\ntitle: B\n---\n").unwrap();
+    git(&src, &["rm", "-q", "documents/a.md"]);
+    commit(&src);
+    let core = open_core(Some(work)).unwrap();
+
+    let preview = sync_preview(&core).unwrap();
+
+    let a = preview
+        .incoming
+        .iter()
+        .find(|doc| doc.path == "a.md")
+        .unwrap();
+    // 手元にはあるので title は付くが、取り込むと消える
+    assert_eq!(a.title.as_deref(), Some("A"));
+    assert!(a.deleted);
+    let b = preview
+        .incoming
+        .iter()
+        .find(|doc| doc.path == "b.md")
+        .unwrap();
+    assert!(!b.deleted);
 }
 
 #[test]

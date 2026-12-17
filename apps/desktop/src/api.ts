@@ -217,8 +217,8 @@ export interface SyncPreview {
   } | null;
   /** 取り込めないときの理由と復旧手順 */
   blocked: string | null;
-  /** origin 側で変わった文書。手元に無い文書は title が null */
-  incoming: { path: string; title: string | null }[];
+  /** origin 側で変わった文書。手元に無い文書は title が null。deleted は origin で消された文書 */
+  incoming: { path: string; title: string | null; deleted: boolean }[];
 }
 
 /** 取り込み待ちの文書と事前チェック。取り込みの操作はしない（fetch はする） */
