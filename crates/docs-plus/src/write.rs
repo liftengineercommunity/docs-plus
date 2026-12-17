@@ -2347,56 +2347,83 @@ mod tests {
         assert_eq!(count, "1");
     }
 
-    /// `tree` に `path`（`/` 区切り）→ `blob` を足したツリーを、index を使わずに `mktree` で作る。
-    /// Windows で作業ツリーに置けない名前でも、ほかの OS で書いたのと同じ木を作れる。
-    fn tree_with_file(git: &crate::git::Git, tree: Option<&str>, path: &str, blob: &str) -> String {
-        let (head, rest) = match path.split_once('/') {
-            Some((h, r)) => (h, Some(r)),
-            None => (path, None),
-        };
-        let mut lines: Vec<String> = match tree {
-            Some(t) => git
-                .text(&["ls-tree", t])
-                .unwrap()
-                .lines()
-                .map(str::to_string)
-                .collect(),
-            None => Vec::new(),
-        };
-        let old = lines
-            .iter()
-            .position(|l| l.split_once('\t').is_some_and(|(_, name)| name == head))
-            .map(|i| lines.remove(i));
-        let entry = match rest {
-            Some(r) => {
-                let old_tree = old.and_then(|l| l.split([' ', '\t']).nth(2).map(str::to_string));
-                let sub = tree_with_file(git, old_tree.as_deref(), r, blob);
-                format!("040000 tree {sub}\t{head}")
-            }
-            None => format!("100644 blob {blob}\t{head}"),
-        };
-        lines.push(entry);
-        git.text_with_input(&["mktree"], format!("{}\n", lines.join("\n")).as_bytes())
-            .unwrap()
-    }
-
     /// ほかの OS から、Windows で作業ツリーに置けない名前の文書を main に入れたのと同じ状態にする。
-    /// clone の作業ツリーは別のブランチに移しておき、ローカルと origin の main だけを進める。
+    /// 木は index を使わずに `Git::edit_tree` で作る（Windows でも、ほかの OS で書いたのと同じ木になる）。
     fn push_windows_unsafe_docs(repo: &TestRepo, files: &[(&str, &str)]) {
         let g = crate::git::Git::discover(&repo.clone).unwrap();
+        let blobs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(path, content)| (*path, g.hash_object(content.as_bytes(), true).unwrap()))
+            .collect();
+        let changes: Vec<(&str, Option<&str>)> = blobs
+            .iter()
+            .map(|(path, blob)| (*path, Some(blob.as_str())))
+            .collect();
+        let base = git(&repo.clone, &["rev-parse", "main^{tree}"]);
+        push_main_tree(repo, &g.edit_tree(&base, &changes).unwrap());
+    }
+
+    /// main の木のルートに、`.git` とみなされる名前（`git~1` など）のフォルダ `alias` を足し、その下に
+    /// `name` の文書を置いて main に入れる。`edit_tree` はこうした名前に書くことを断るので、ルートだけは
+    /// `ls-tree -z` で読んで `mktree -z` で作る。
+    fn push_dotgit_alias_doc(repo: &TestRepo, alias: &str, name: &str, content: &str) {
+        let g = crate::git::Git::discover(&repo.clone).unwrap();
+        let blob = g.hash_object(content.as_bytes(), true).unwrap();
+        let empty = g.mktree_blobs(&[]).unwrap();
+        let sub = g.edit_tree(&empty, &[(name, Some(&blob))]).unwrap();
+        let mut input = g.run(&["ls-tree", "-z", "main^{tree}"]).unwrap();
+        input.extend_from_slice(format!("040000 tree {sub}\t{alias}\0").as_bytes());
+        let root = g.text_with_input(&["mktree", "-z"], &input).unwrap();
+        push_main_tree(repo, &root);
+    }
+
+    /// `tree` を main の次のコミットにして、ローカルと origin の main を進める。
+    /// clone の作業ツリーは別のブランチに移しておく（作業ツリーには置けない名前があるため）。
+    fn push_main_tree(repo: &TestRepo, tree: &str) {
         git(&repo.clone, &["switch", "-q", "-c", "work"]);
-        let mut tree = git(&repo.clone, &["rev-parse", "main^{tree}"]);
-        for (path, content) in files {
-            let blob = g.hash_object(content.as_bytes(), true).unwrap();
-            tree = tree_with_file(&g, Some(&tree), path, &blob);
-        }
         let commit = git(
             &repo.clone,
-            &["commit-tree", &tree, "-p", "main", "-m", "from another OS"],
+            &["commit-tree", tree, "-p", "main", "-m", "from another OS"],
         );
         git(&repo.clone, &["update-ref", "refs/heads/main", &commit]);
         git(&repo.clone, &["push", "-q", "origin", "main"]);
         git(&repo.clone, &["fetch", "-q", "origin"]);
+    }
+
+    /// 前提を作る `push_windows_unsafe_docs` は、日本語の名前のフォルダが既にあっても、
+    /// 同じ名前のエントリを 2 つ作らない（`ls-tree` の引用符付きの名前で読み違えない）。
+    #[test]
+    fn push_windows_unsafe_docs_keeps_one_entry_for_non_ascii_folder() {
+        let repo = base_repo();
+        repo.commit_files(
+            &[(
+                "documents/日本語/a.md",
+                &doc("日本語の手順", "ops", "日本語のフォルダ", "本文"),
+            )],
+            "docs",
+        );
+        let unsafe_doc = doc("予約名の手順", "ops", "ほかの OS で書いた", "本文");
+        push_windows_unsafe_docs(&repo, &[("documents/日本語/con.md", unsafe_doc.as_str())]);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.origin)
+            .args(["ls-tree", "-z", "--name-only", "main:documents"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let names: Vec<String> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == "日本語").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(origin_file(&repo, "main", "documents/日本語/a.md").is_some());
+        assert!(origin_file(&repo, "main", "documents/日本語/con.md").is_some());
     }
 
     /// 確認を求められたら、候補を全部 ok にしてもう一度書く。
@@ -2501,7 +2528,7 @@ mod tests {
     fn writes_succeed_in_root_docs_dir_when_public_branch_has_dotgit_alias() {
         let repo = base_repo();
         let alias = doc("別名の手順", "ops", "git~1 の下", "本文");
-        push_windows_unsafe_docs(&repo, &[("git~1/x.md", alias.as_str())]);
+        push_dotgit_alias_doc(&repo, "git~1", "x.md", &alias);
         let dp = DocsPlus::open(&Overrides {
             repo: Some(repo.clone.clone()),
             docs_dir: Some(String::new()),

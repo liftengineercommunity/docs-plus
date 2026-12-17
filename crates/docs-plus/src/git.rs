@@ -64,15 +64,6 @@ impl RawTreeEntry {
             name: name.as_bytes().to_vec(),
         }
     }
-
-    fn is_tree(&self) -> bool {
-        self.kind == "tree"
-    }
-}
-
-/// パスの区切りとして使えないもの（空・`.`・`..`）か。
-fn is_malformed_tree_name(part: &str) -> bool {
-    part.is_empty() || part == "." || part == ".."
 }
 
 /// git が `.git` とみなす名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する）か。
@@ -374,7 +365,9 @@ impl Git {
             input.extend_from_slice(format!("100644 blob {blob}\t{name}").as_bytes());
             input.push(0);
         }
-        let out = self.run_with(&["mktree", "-z", "--missing"], Some(&input), &[])?;
+        // `--missing` は付けない。記録の blob はどれもこの clone で `hash-object -w` したもの
+        // （ローカルだけのブランチから `ls-tree` で読んだものも含む）なので、手元に無ければ壊れている
+        let out = self.run_with(&["mktree", "-z"], Some(&input), &[])?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
@@ -394,7 +387,11 @@ impl Git {
         for (path, blob) in changes {
             if path.contains('\0')
                 || path.split('/').any(|part| {
-                    is_malformed_tree_name(part) || (blob.is_some() && is_dotgit_name(part))
+                    // 空の区切り・`.`・`..` は形が崩れている
+                    part.is_empty()
+                        || part == "."
+                        || part == ".."
+                        || (blob.is_some() && is_dotgit_name(part))
                 })
             {
                 return Err(Error::invalid(format!(
@@ -402,16 +399,18 @@ impl Git {
                 )));
             }
         }
-        match self.edit_subtree(Some(tree), changes)? {
+        match self.edit_subtree(Some(tree), "", changes)? {
             Some(t) => Ok(t),
             None => self.mktree_entries(&[]),
         }
     }
 
-    /// `edit_tree` の本体。`changes` のパスは `tree` からの相対。空になったら None。
+    /// `edit_tree` の本体。`changes` のパスは `tree` からの相対で、`prefix` は `tree` の
+    /// ルートからのパス（ルートなら空、それ以外は `/` で終わる。エラーのメッセージに使う）。空になったら None。
     fn edit_subtree(
         &self,
         tree: Option<&str>,
+        prefix: &str,
         changes: &[(&str, Option<&str>)],
     ) -> Result<Option<String>> {
         let mut entries = match tree {
@@ -429,33 +428,52 @@ impl Git {
         for (head, group) in groups {
             let pos = entries.iter().position(|e| e.name == head.as_bytes());
             let existing_tree = pos
-                .filter(|i| entries[*i].is_tree())
+                .filter(|i| entries[*i].kind == "tree")
                 .map(|i| entries[i].oid.clone());
-            let conflict = || {
-                Error::new(
-                    Code::Git,
-                    format!(
-                        "{head} をファイルとフォルダの両方として書くことになるため、書けません"
-                    ),
-                )
-            };
+            // エラーには、どのパスを直せばよいか分かるよう、ルートからのパスを入れる
+            let here_path = format!("{prefix}{head}");
+            let below_path = |rest: &str| format!("{here_path}/{rest}");
             let new_entry = match group.here {
-                Some(_) if !group.below.is_empty() => return Err(conflict()),
+                Some(_) if !group.below.is_empty() => {
+                    return Err(Error::new(
+                        Code::Git,
+                        format!(
+                            "{here_path} と {} を同時に変えると、{here_path} をファイルとフォルダの両方として扱うことになるため、書けません",
+                            below_path(group.below[0].0)
+                        ),
+                    ));
+                }
                 // `head` そのものを書く・消す
-                Some(Some(_)) if existing_tree.is_some() => return Err(conflict()),
+                Some(Some(_)) if existing_tree.is_some() => {
+                    return Err(Error::new(
+                        Code::Git,
+                        format!("{here_path} はフォルダなので、ファイルとして書けません"),
+                    ));
+                }
                 Some(Some(blob)) => Some(RawTreeEntry::blob(head, blob)),
                 Some(None) if existing_tree.is_some() => continue,
                 Some(None) => None,
                 // `head` の下を書く・消す
                 None if pos.is_some() && existing_tree.is_none() => {
                     // 同じ名前のファイルがある。消すだけなら、そもそも無いパスなので何もしない
-                    if group.below.iter().all(|(_, blob)| blob.is_none()) {
+                    let Some((rest, _)) = group.below.iter().find(|(_, blob)| blob.is_some())
+                    else {
                         continue;
-                    }
-                    return Err(conflict());
+                    };
+                    return Err(Error::new(
+                        Code::Git,
+                        format!(
+                            "{here_path} はファイルなので、{} を書けません",
+                            below_path(rest)
+                        ),
+                    ));
                 }
                 None => self
-                    .edit_subtree(existing_tree.as_deref(), &group.below)?
+                    .edit_subtree(
+                        existing_tree.as_deref(),
+                        &format!("{here_path}/"),
+                        &group.below,
+                    )?
                     .map(|sub| RawTreeEntry::tree(head, &sub)),
             };
             match (pos, new_entry) {
@@ -1027,15 +1045,44 @@ mod tests {
                 "{path}"
             );
         }
-        // フォルダと同じ名前のファイル・ファイルの下のパス・同じ名前を両方として書く
-        for changes in [
-            vec![("documents/ops", Some(blob.as_str()))],
-            vec![("README.md/a.md", Some(blob.as_str()))],
-            vec![("x", Some(blob.as_str())), ("x/a.md", Some(blob.as_str()))],
+        // フォルダと同じ名前のファイル・ファイルの下のパス・同じ名前を両方として書く。
+        // メッセージには、どのパスを直せばよいか分かるよう、ルートからのパスを入れる
+        for (changes, expected) in [
+            (
+                vec![("documents/ops", Some(blob.as_str()))],
+                "documents/ops",
+            ),
+            (
+                vec![("README.md/a.md", Some(blob.as_str()))],
+                "README.md/a.md",
+            ),
+            (
+                vec![("x", Some(blob.as_str())), ("x/a.md", Some(blob.as_str()))],
+                "x/a.md",
+            ),
+            (
+                vec![
+                    ("documents/y", Some(blob.as_str())),
+                    ("documents/y/a.md", Some(blob.as_str())),
+                ],
+                "documents/y/a.md",
+            ),
         ] {
             let e = git.edit_tree(&base, &changes).unwrap_err();
             assert_eq!(e.code, Code::Git, "{changes:?}: {e:?}");
+            assert!(e.message.contains(expected), "{changes:?}: {e:?}");
         }
+    }
+
+    /// `mktree_blobs` は、渡した blob が手元にあるかを確かめる（記録の blob はどれもこの clone で
+    /// `hash-object -w` したものなので、無ければ壊れている）。
+    #[test]
+    fn mktree_blobs_rejects_missing_blob() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let missing = git.hash_object(b"never written\n", false).unwrap();
+        let e = git.mktree_blobs(&[("a.json", &missing)]).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
     }
 
     /// `.git` とみなされる名前のフォルダがほかの手段で木に入っていても、その下の文書は消せる。
