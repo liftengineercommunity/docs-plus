@@ -108,25 +108,31 @@ pub struct Config {
 /// 文書フォルダの値を検証して、前後の空白と `/` を除いた形にする。
 /// リポジトリのルートからの相対パスであることに加え、Windows で使えない名前でないこと
 /// （`< > : " | ? *`・制御文字を含まない・区切りが予約名でない・区切りが `.` か空白で終わらない）。
-/// git for Windows はこうしたパスを取り出せず、書き込みも全部 `invalid path` で失敗する（#70）。
-/// 設定はチームで共有するので、どの OS でも断る。Windows で使えない名前の範囲は、文書のパスの
-/// 書き込みの検証（#69 の `paths::validate_writable_doc_path`）と同じ。
+/// git for Windows はこうしたフォルダの中の文書を取り出せず、上付き数字の予約名のほかは書き込みも
+/// 全部 `invalid path` で失敗する（#70）。設定はチームで共有するので、どの OS でも断る。
 ///
 /// git がどの OS でも index に入れない名前（空の区切り・`.git` とその別名）と、`.` で始まる区切りも
 /// 断る（#76）。前者は書き込みが全部 `invalid path` で失敗する。後者は、文書のパスに `.` で始まる
 /// フォルダ（`.git`・`.docs-plus` など）を含めない SPEC 5.8 の規則に、文書フォルダもそろえたもの。
 /// 範囲は #73 の文書のパスの検証（`paths::validate_writable_doc_path`）と同じ。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
-    let d = dir.trim().trim_matches('/').to_string();
-    // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
-    // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）
-    let drive_absolute =
-        matches!(d.as_bytes(), [l, b':', b'/' | b'\\', ..] if l.is_ascii_alphabetic());
+    let trimmed = dir.trim();
+    let d = trimmed.trim_matches('/').to_string();
+    // エラーには設定した値と区切りを出すが、表示できない文字は `\u{1b}` のような見える形にする
+    let shown = escape_hidden(dir);
+    // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスと、ドライブそのもの（`C:`）は、`:` を
+    // 消せではなく相対パスにするよう伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より
+    // 先に、どの OS でも同じに見る）。末尾の `/` を落とす前の値で見る（`C:/` は `C:` になるので、
+    // 落とした後では `C:` と見分けられない）。`C:docs` は `a:b` と同じく使えない文字の理由で断る
+    let drive_absolute = matches!(
+        trimmed.trim_start_matches('/').as_bytes(),
+        [l, b':'] | [l, b':', b'/' | b'\\', ..] if l.is_ascii_alphabetic()
+    );
     // `:` は Path に頼らず文字で見る。Windows では `a:b` を Path がドライブ名付きと読み、
     // `is_absolute` も偽になるので、下の相対パスの検証を通ってしまう
     if !drive_absolute && let Some(c) = d.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
         return Err(Error::invalid(format!(
-            "文書フォルダに Windows で使えない文字は使えません（`{c}`。< > : \" | ? * を含まない名前にしてください）: {dir}"
+            "文書フォルダに Windows で使えない文字は使えません（`{c}`。< > : \" | ? * を含まない名前にしてください）: {shown}"
         )));
     }
     if drive_absolute
@@ -135,18 +141,18 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         || d.contains('\\')
     {
         return Err(Error::invalid(format!(
-            "文書フォルダはリポジトリのルートからの相対パスにしてください: {dir}"
+            "文書フォルダはリポジトリのルートからの相対パスにしてください: {shown}"
         )));
     }
     if d.chars().any(char::is_control) {
         return Err(Error::invalid(format!(
-            "文書フォルダに制御文字は使えません: {dir}"
+            "文書フォルダに制御文字は使えません: {shown}"
         )));
     }
     // 空（リポジトリ全体）は区切りを持たないので、空の区切りとはみなさない
     if !d.is_empty() && d.split('/').any(str::is_empty) {
         return Err(Error::invalid(format!(
-            "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {dir}"
+            "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {shown}"
         )));
     }
     for seg in d.split('/') {
@@ -154,35 +160,52 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         if seg.starts_with('.') {
             return Err(Error::invalid(format!(
                 "文書フォルダに `.` で始まるフォルダ名は使えません（`{seg}`。`.git`・`.docs-plus` のような \
-                 `.` で始まるフォルダは文書の置き場所にしないので、名前を変えてください）: {dir}"
+                 `.` で始まるフォルダは文書の置き場所にしないので、名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
         if is_dot_git_alias(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
-                 名前を変えてください）: {dir}"
+                 名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
-        // Windows は名前の後ろの空白を無視するので、`con /docs` の `con ` も `CON` に当たる
-        let base = seg.split('.').next().unwrap_or_default();
-        if is_windows_reserved_part(base.trim_end_matches(' ')) {
+        if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
-                "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・\
-                 CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {dir}"
+                "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・\
+                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
         if seg.ends_with(['.', ' ']) {
             return Err(Error::invalid(format!(
                 "文書フォルダに `.` か空白で終わる名前は使えません（`{seg}`。Windows で使えないので、\
-                 フォルダ名の最後の `.` と空白を取ってください）: {dir}"
+                 フォルダ名の最後の `.` と空白を取ってください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
     }
     Ok(d)
 }
 
+/// 表示できない文字（制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなど、std の
+/// `char::escape_debug` が `\u{..}` にする文字）を見える形にする。共有の設定に書いた ESC などで
+/// 読み込んだ人の端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` が
+/// エラーに出す値に使う。`"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、そのまま出す
+/// （そのため、`\u{1b}` と文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、
+/// 読みやすさを選んだ）
+fn escape_hidden(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '"' | '\'' | '\\' => c.to_string(),
+            _ => c.escape_debug().to_string(),
+        })
+        .collect()
+}
+
 /// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
-/// 制御文字を除いたもの。#69 の `paths::WINDOWS_INVALID_CHARS` と同じ。
+/// 制御文字（別の理由で断る）を除いたもの。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
 /// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
@@ -213,23 +236,28 @@ const HFS_IGNORABLE_CHARS: [char; 16] = [
     '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
 ];
 
-/// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
-/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
-/// 大文字小文字は問わない）。範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、
-/// `LPT0` は拒まれる）。文書のパスに使う判定（#69 が `paths.rs` に足す `is_windows_reserved_part`）と
-/// 同じ中身。両方がマージされたら 1 つにまとめる。
+/// パスの区切り 1 つ（そのまま渡す）が、Windows の予約名か。最初の `.` より前から後ろの空白を
+/// 落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`LPT0`〜`LPT9`・`COM¹`〜`COM³`・
+/// `LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
+/// Windows は名前の後ろの空白を無視するので、`con ` も `con .x` も `CON` に当たる。
+/// 範囲は #69（`paths.rs` の同名の関数）にそろえた。git for Windows（2.55.0.windows.5）が index に
+/// 入れるのを拒む名前に、Microsoft の文書が予約名とする `COM0` と、index には入るが checkout で
+/// フォルダを作れない上付き数字（¹²³）を足したもの。
 fn is_windows_reserved_part(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or_default();
+    // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
     matches!(
-        base.to_ascii_uppercase().as_bytes(),
+        base.trim_end_matches(' ').to_ascii_uppercase().as_bytes(),
         b"CON"
             | b"PRN"
             | b"AUX"
             | b"NUL"
             | b"CONIN$"
             | b"CONOUT$"
-            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'C', b'O', b'M', b'0'..=b'9']
             | [b'L', b'P', b'T', b'0'..=b'9']
+            | [b'C', b'O', b'M', 0xC2, 0xB9 | 0xB2 | 0xB3]
+            | [b'L', b'P', b'T', 0xC2, 0xB9 | 0xB2 | 0xB3]
     )
 }
 
@@ -322,6 +350,13 @@ impl Config {
         };
         let shared = read(CONFIG_FILE)?;
         let local = read(LOCAL_CONFIG_FILE)?;
+        // 人ごとの設定に `dirs` があればそちらを使う（`or` と同じ順）。断るときはどちらのファイルを
+        // 直せばよいかを前に付ける。`--docs-dir` を渡しても設定の文書フォルダは全部使うので、ここで断る
+        let dirs_file = if local.docs.dirs.is_some() {
+            LOCAL_CONFIG_FILE
+        } else {
+            CONFIG_FILE
+        };
         let file = local.or(shared);
 
         let public_branch = resolve_public_branch(&git, file.docs.public_branch.as_deref());
@@ -331,7 +366,14 @@ impl Config {
             .dirs
             .unwrap_or_default()
             .iter()
-            .map(|d| clean_dir(d))
+            .map(|d| {
+                clean_dir(d).map_err(|e| {
+                    Error::new(
+                        e.code,
+                        format!("リポジトリの {dirs_file} の `[docs] dirs`: {}", e.message),
+                    )
+                })
+            })
             .collect::<Result<_>>()?;
 
         let mut cfg = Self {
@@ -520,10 +562,11 @@ mod tests {
         );
     }
 
-    /// 文書フォルダが Windows で使えない名前なら、どの OS でも設定の読み込みで断る（#70。
-    /// Windows では書き込みが全部 git の `invalid path` で失敗し、main を取り出せなくもなる）。
+    /// 文書フォルダが Windows で使えない名前なら、どの OS でも設定の読み込みで断る（Windows では
+    /// 書き込みが git の `invalid path` で失敗し、main を取り出せなくもなる）。
     /// 弾くもの・通すものは、Windows 11・git 2.55.0.windows.5 の `git update-index` が
-    /// 拒むか受け付けるかを確かめたもの
+    /// 拒むか受け付けるかを確かめたもの。上付き数字（`COM¹` など）は index には入るが checkout で
+    /// フォルダを作れないこと、`com10` は checkout で取り出せることも確かめた
     #[test]
     fn rejects_windows_invalid_docs_dir() {
         const RESERVED: &str = "Windows の予約名";
@@ -535,6 +578,10 @@ mod tests {
             ("CON", RESERVED),
             ("docs/aux", RESERVED),
             ("Nul.docs", RESERVED),
+            ("com0", RESERVED),
+            ("COM0", RESERVED),
+            ("docs/lpt0", RESERVED),
+            ("com0.v2", RESERVED),
             ("a/COM1/b", RESERVED),
             ("lpt0/", RESERVED),
             ("LPT9.x", RESERVED),
@@ -543,8 +590,13 @@ mod tests {
             ("conin$", RESERVED),
             ("CONOUT$", RESERVED),
             ("docs/Conin$.x", RESERVED),
+            // 上付き数字は git の index には入るが、Windows の checkout でフォルダを作れない
+            ("COM\u{b9}", RESERVED),
+            ("docs/LPT\u{b2}", RESERVED),
+            ("com\u{b3}.x", RESERVED),
             ("a:b", CHARS),
             ("docs/C:/x", CHARS),
+            ("C:docs", CHARS),
             ("docs/a<b", CHARS),
             ("a>b", CHARS),
             ("a\"b", CHARS),
@@ -557,6 +609,14 @@ mod tests {
             ("a/b./", ENDS),
             ("do\u{1}cs", CONTROL),
             ("do\tcs", CONTROL),
+            ("do\u{1b}[2Jcs", CONTROL),
+            ("a:b\u{1b}[2J", CHARS),
+            ("a:\u{202e}cod", CHARS),
+            ("a:b\u{200b}", CHARS),
+            ("a:b\u{2028}c", CHARS),
+            ("a:b\u{2060}c\u{e0061}\u{ad}", CHARS),
+            ("con.\u{202e}x", RESERVED),
+            ("a\u{202e}b./x", ENDS),
         ];
         for (dir, why) in bad {
             // config.toml の dirs（先頭でなくても断る）
@@ -578,7 +638,34 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
-            assert!(e.message.ends_with(&format!(": {dir}")), "{dir:?}: {e}");
+            // どのファイルを直せばよいか分かるように、設定ファイルの名前を前に付ける
+            assert!(
+                e.message
+                    .starts_with(&format!("リポジトリの {CONFIG_FILE} の `[docs] dirs`: ")),
+                "{dir:?}: {e}"
+            );
+            // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
+            // 表示できない文字を見える形にして出す（設定に書いた ESC などで端末を操作させない・
+            // 実際と違う値に見せない）
+            const HIDDEN: [(char, &str); 9] = [
+                ('\u{1}', "\\u{1}"),
+                ('\t', "\\t"),
+                ('\u{1b}', "\\u{1b}"),
+                ('\u{202e}', "\\u{202e}"),
+                ('\u{200b}', "\\u{200b}"),
+                ('\u{2028}', "\\u{2028}"),
+                ('\u{2060}', "\\u{2060}"),
+                ('\u{e0061}', "\\u{e0061}"),
+                ('\u{ad}', "\\u{ad}"),
+            ];
+            assert!(
+                !e.message.contains(|c| HIDDEN.iter().any(|(h, _)| *h == c)),
+                "{dir:?}: {e:?}"
+            );
+            let shown = HIDDEN
+                .iter()
+                .fold(dir.to_string(), |s, (h, esc)| s.replace(*h, esc));
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
 
             // --docs-dir
             let repo = TestRepo::new();
@@ -589,13 +676,21 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
+            // 引数の値なので、設定ファイルの名前は付けない
+            assert!(e.message.starts_with("文書フォルダ"), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
         }
-        // ドライブ名付きの絶対パス（Windows で絶対パスを渡したとき）は、`:` を消せではなく
-        // 相対パスにするよう伝える。どの OS でも同じ理由で断る
+        // ドライブ名付きの絶対パスとドライブそのもの（Windows で絶対パスを渡したとき）は、
+        // `:` を消せではなく相対パスにするよう伝える。どの OS でも同じ理由で断る
         for dir in [
             "C:/docs",
             "c:/Users/me/repo/documents",
             "C:\\Users\\me\\repo\\documents",
+            "C:/",
+            "C:\\",
+            "/C:/docs",
+            "C:",
+            "/C:",
         ] {
             let repo = TestRepo::new();
             let e = Config::load(&Overrides {
@@ -603,16 +698,31 @@ mod tests {
                 docs_dir: Some(dir.into()),
             })
             .unwrap_err();
-            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
-            assert!(e.message.contains("相対パスにしてください"), "{dir:?}: {e}");
+            assert_eq!(
+                e.message,
+                format!("文書フォルダはリポジトリのルートからの相対パスにしてください: {dir}"),
+                "{dir:?}"
+            );
         }
-        // 近いが git for Windows が受け付ける名前は使える
+        // 相対パスの理由で断るときも、値の制御文字は見える形にする
+        let repo = TestRepo::new();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("../\u{1b}[2J".into()),
+        })
+        .unwrap_err();
+        assert_eq!(
+            e.message,
+            "文書フォルダはリポジトリのルートからの相対パスにしてください: ../\\u{1b}[2J"
+        );
+        // 近いが git for Windows が受け付け、取り出せる名前は使える
         let repo = TestRepo::new();
         for dir in [
             "documents",
             "console",
-            "com0",
+            "com",
             "COM10",
+            "com\u{b9}0",
             "lpt10",
             "con_",
             "docs/con-x",
@@ -658,6 +768,7 @@ mod tests {
             ("docs/\u{feff}.GIT\u{200d}", ALIAS),
         ];
         for (dir, why) in bad {
+            let shown = escape_hidden(dir);
             // config.toml の dirs（先頭でなくても断る）
             let repo = TestRepo::new();
             let shared = repo.clone.join(CONFIG_FILE);
@@ -677,7 +788,12 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
-            assert!(e.message.ends_with(&format!(": {dir}")), "{dir:?}: {e}");
+            assert!(
+                e.message
+                    .starts_with(&format!("リポジトリの {CONFIG_FILE} の `[docs] dirs`: ")),
+                "{dir:?}: {e}"
+            );
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
 
             // --docs-dir
             let repo = TestRepo::new();
@@ -688,7 +804,18 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(e.message.starts_with("文書フォルダ"), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
         }
+        // 表示できない文字は、区切りの表示でも見える形にする
+        let repo = TestRepo::new();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("docs/\u{200c}.git".into()),
+        })
+        .unwrap_err();
+        assert!(e.message.contains("`\\u{200c}.git`"), "{e}");
+        assert!(!e.message.contains('\u{200c}'), "{e:?}");
         // 近いが git が受け付ける名前は使える。空（前後の `/` だけ）はリポジトリ全体のまま
         let repo = TestRepo::new();
         for dir in [
@@ -708,6 +835,75 @@ mod tests {
         }
         for dir in ["", "/", "//"] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, "", "{dir:?}");
+        }
+    }
+
+    /// 設定ファイルの文書フォルダで断るときは、どのファイルの値かを前に付ける。人ごとの設定に
+    /// 書いた値なら人ごとの設定ファイルの名前を出す。`--docs-dir` を渡しても、設定の文書フォルダは
+    /// 全部使うので同じく断る
+    #[test]
+    fn invalid_configured_docs_dir_names_the_config_file() {
+        let repo = TestRepo::new();
+        std::fs::create_dir_all(repo.clone.join(".docs-plus")).unwrap();
+        std::fs::write(repo.clone.join(CONFIG_FILE), "[docs]\ndirs = [\"aux\"]\n").unwrap();
+        for docs_dir in [None, Some("documents".to_string())] {
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir,
+            })
+            .unwrap_err();
+            assert_eq!(
+                e.message,
+                "リポジトリの .docs-plus/config.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません（`aux`。\
+                 CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、\
+                 大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: aux"
+            );
+        }
+        std::fs::write(
+            repo.clone.join(LOCAL_CONFIG_FILE),
+            "[docs]\ndirs = [\"docs/con.\u{202e}x\"]\n",
+        )
+        .unwrap();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            e.message,
+            "リポジトリの .docs-plus/config.local.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません\
+             （`con.\\u{202e}x`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・\
+             CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）\
+             : docs/con.\\u{202e}x"
+        );
+    }
+
+    /// 予約名の判定は区切りをそのまま受け取り、`.` より前の後ろの空白も関数の中で落とす
+    /// （呼び出し側で切り出さなくても `con ` が `CON` に当たる）
+    #[test]
+    fn windows_reserved_part_ignores_trailing_spaces_and_extension() {
+        for part in [
+            "con",
+            "con ",
+            "con .x",
+            "CON.txt",
+            "COM0",
+            "lpt0 .x",
+            "COM\u{b9}",
+            "lpt\u{b3}.md",
+        ] {
+            assert!(is_windows_reserved_part(part), "{part:?}");
+        }
+        for part in [
+            "console",
+            " con",
+            "com",
+            "COM10",
+            "lpt10",
+            "com\u{b9}0",
+            "con_",
+        ] {
+            assert!(!is_windows_reserved_part(part), "{part:?}");
         }
     }
 

@@ -657,7 +657,7 @@ mod tests {
         assert!(!bad.clone.join(".gitignore").exists());
     }
 
-    /// `--docs-dir` が Windows で使えない名前なら、設定ファイルを作る前に断る（#70）
+    /// `--docs-dir` が Windows で使えない名前なら、設定ファイルを作る前に断る
     #[test]
     fn rejects_windows_invalid_docs_dir_option() {
         for (dir, why) in [
