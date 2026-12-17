@@ -679,11 +679,15 @@ const NOT_A_REPO_HINT: &str = "docs+ はコードのリポジトリの中に置�
 const BAD_REPO_HINT: &str =
     "--repo で指定したパスを確かめてください（リポジトリの中のフォルダを指します）";
 
+/// `Git::discover` が「リポジトリではない」ときのエラーの書き出し。
+const NOT_A_REPO_PREFIX: &str = "git のリポジトリではありません";
+
 /// `Git::discover` の失敗を、init 向けの案内つきのエラーにする。
-/// discover が `InvalidArgument` を返すのは `git rev-parse --show-toplevel` が失敗したとき（リポジトリの外）だけ。
-/// git を実行できないとき（`Code::Git`）はそのまま返す。
+/// 案内を足すのは「リポジトリではない」（`InvalidArgument`）ときだけ。
+/// フォルダが無い・ファイルのとき（同じ `InvalidArgument`。discover が直し方を書いている）と、
+/// 理由つきで開けないとき（所有者違いの safe.directory など・git を実行できない: `Code::Git`）は、理由を捨てずそのまま返す。
 fn outside_repo_error(e: Error, repo_given: bool) -> Error {
-    if e.code != Code::InvalidArgument {
+    if e.code != Code::InvalidArgument || !e.message.starts_with(NOT_A_REPO_PREFIX) {
         return e;
     }
     let hint = if repo_given {
@@ -1906,6 +1910,23 @@ mod tests {
         // git を動かせないときは触らない
         let g = outside_repo_error(Error::new(Code::Git, "git を実行できません"), false);
         assert_eq!(g.message, "git を実行できません");
+        // 所有者違い（safe.directory）などの理由つきのエラーも、理由ごと触らない
+        let owner = Error::new(Code::Git, "git がリポジトリを開きません: dubious ownership");
+        assert_eq!(
+            outside_repo_error(owner, false).message,
+            "git がリポジトリを開きません: dubious ownership"
+        );
+        // フォルダが無い・ファイルのときは、discover が直し方を書いている。init の案内は足さない
+        for msg in [
+            "フォルダが見つかりません: x（--repo でリポジトリの中のフォルダを指定してください）",
+            "フォルダではありません: x（--repo でリポジトリの中のフォルダを指定してください）",
+        ] {
+            for repo_given in [false, true] {
+                let e = outside_repo_error(Error::invalid(msg), repo_given);
+                assert_eq!(e.message, msg);
+                assert_eq!(e.code, Code::InvalidArgument);
+            }
+        }
     }
 
     #[test]
