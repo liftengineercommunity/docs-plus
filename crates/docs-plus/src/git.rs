@@ -142,6 +142,61 @@ fn git_error(args: &[&str], stderr: &[u8]) -> Error {
     Error::new(Code::Git, format!("git {name} に失敗しました: {msg}"))
 }
 
+/// ssh の鍵のパスフレーズなど、対話の入力を求めさせないために `ssh` へ足すオプション。
+const SSH_BATCH_OPTION: &str = "-o BatchMode=yes";
+
+/// push のとき `GIT_SSH_COMMAND` に渡す、対話しない ssh のコマンド。足す必要が無い・足してはいけないときは None。
+///
+/// 元のコマンドは、優先順位のとおり `GIT_SSH_COMMAND`（環境変数）→ `core.sshCommand`（git の設定）→ 既定の `ssh` の順に選ぶ。
+/// 利用者が自分で決めた ssh（鍵・ポート・踏み台など）を壊さないよう、元のコマンドの後ろにオプションを足す
+/// （ssh は先に書かれた `-o` を優先するので、利用者が `BatchMode` を自分で決めていればそれが残る）。
+/// `GIT_SSH`（プログラムの指定）だけがある人と、ssh 以外のプログラム（plink など `-o` を知らないもの）は触らない。
+fn batch_ssh_command(
+    env_command: Option<&str>,
+    config_command: Option<&str>,
+    git_ssh_program_set: bool,
+) -> Option<String> {
+    let base = match (env_command, config_command) {
+        (Some(c), _) if !c.trim().is_empty() => c.trim(),
+        (_, Some(c)) if !c.trim().is_empty() => c.trim(),
+        _ if git_ssh_program_set => return None,
+        _ => "ssh",
+    };
+    let program = if let Some(rest) = base.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        base.split_whitespace().next().unwrap_or("")
+    };
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file);
+    if stem != "ssh" || base.contains("BatchMode") {
+        return None;
+    }
+    Some(format!("{base} {SSH_BATCH_OPTION}"))
+}
+
+/// push の失敗の文言に、認証が通らなかったときの次の手順を足す（該当しなければそのまま）。
+fn with_auth_hint(message: String) -> String {
+    let lower = message.to_lowercase();
+    let auth = lower.contains("permission denied (")
+        || lower.contains("host key verification failed")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("authentication failed");
+    if !auth {
+        return message;
+    }
+    format!(
+        "{message}\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。\
+         ssh なら鍵を ssh-agent に登録し（ssh-add）、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
+         記録はローカルに残っており、次回に送り直します"
+    )
+}
+
 impl Git {
     /// `start` を含むリポジトリを開く（`git rev-parse --show-toplevel`）。
     pub fn discover(start: &Path) -> Result<Self> {
@@ -509,6 +564,11 @@ impl Git {
         c.args(["-c", "credential.interactive=never"]);
         c.args(args);
         c.env("GCM_INTERACTIVE", "never");
+        // push は別のプロセスグループで動くので、ssh の鍵のパスフレーズの入力は端末から受け取れず、
+        // 待ったまま `timeout` まで止まる。待たずにすぐ失敗させる（記録はローカルに残り、次に回る）
+        if let Some(cmd) = self.noninteractive_ssh_command() {
+            c.env("GIT_SSH_COMMAND", cmd);
+        }
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -542,15 +602,32 @@ impl Git {
                     ),
                 ));
             };
-            return Err(git_error(&args, &stderr));
+            let mut e = git_error(&args, &stderr);
+            e.message = with_auth_hint(e.message);
+            return Err(e);
         }
         Ok(())
+    }
+
+    /// push と同じ理由で、対話しない ssh のコマンド（`batch_ssh_command`）。
+    fn noninteractive_ssh_command(&self) -> Option<String> {
+        batch_ssh_command(
+            std::env::var("GIT_SSH_COMMAND").ok().as_deref(),
+            self.config("core.sshCommand").as_deref(),
+            std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty()),
+        )
     }
 
     /// `remote` の `branch` だけを `refs/remotes/<remote>/<branch>` に取り込む。
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<()> {
         let spec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        self.run(&["fetch", "--quiet", remote, &spec])?;
+        // push のあとの取り込みも、パスフレーズを待たない（`push` と同じ）
+        let ssh = self.noninteractive_ssh_command();
+        let envs: Vec<(&str, &OsStr)> = ssh
+            .iter()
+            .map(|c| ("GIT_SSH_COMMAND", OsStr::new(c.as_str())))
+            .collect();
+        self.run_with(&["fetch", "--quiet", remote, &spec], None, &envs)?;
         Ok(())
     }
 
@@ -1164,5 +1241,109 @@ mod tests {
             .push("origin", &format!("{head}:refs/heads/other"))
             .unwrap_err();
         assert!(err.to_string().contains("権限がありません-denied"), "{err}");
+    }
+
+    #[test]
+    fn batch_ssh_command_keeps_the_users_command() {
+        // 何も指定が無ければ既定の ssh
+        assert_eq!(
+            batch_ssh_command(None, None, false).as_deref(),
+            Some("ssh -o BatchMode=yes")
+        );
+        // 環境変数が設定より優先され、元のコマンドは壊れない
+        assert_eq!(
+            batch_ssh_command(Some("ssh -i /k/id -p 2222"), Some("ssh -i /other"), false)
+                .as_deref(),
+            Some("ssh -i /k/id -p 2222 -o BatchMode=yes")
+        );
+        assert_eq!(
+            batch_ssh_command(
+                None,
+                Some("C:/Windows/System32/OpenSSH/ssh.exe -F cfg"),
+                false
+            )
+            .as_deref(),
+            Some("C:/Windows/System32/OpenSSH/ssh.exe -F cfg -o BatchMode=yes")
+        );
+        assert_eq!(
+            batch_ssh_command(
+                None,
+                Some("\"C:\\Program Files\\Git\\usr\\bin\\ssh.exe\" -v"),
+                false
+            )
+            .as_deref(),
+            Some("\"C:\\Program Files\\Git\\usr\\bin\\ssh.exe\" -v -o BatchMode=yes")
+        );
+    }
+
+    #[test]
+    fn batch_ssh_command_leaves_other_programs_alone() {
+        // GIT_SSH（プログラムの指定）だけの人は、上書きしない
+        assert_eq!(batch_ssh_command(None, None, true), None);
+        // ssh 以外のプログラムは `-o` を知らないかもしれない
+        assert_eq!(batch_ssh_command(Some("plink -batch"), None, false), None);
+        assert_eq!(batch_ssh_command(None, Some("my-ssh-wrapper"), false), None);
+        // 利用者が BatchMode を自分で決めていれば触らない
+        assert_eq!(
+            batch_ssh_command(Some("ssh -o BatchMode=no"), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_hint_is_added_only_for_auth_failures() {
+        let hinted = with_auth_hint("git@host: Permission denied (publickey).".to_string());
+        assert!(hinted.contains("ssh-add"), "{hinted}");
+        assert!(hinted.contains("Permission denied"), "{hinted}");
+        let plain = "remote: hook declined".to_string();
+        assert_eq!(with_auth_hint(plain.clone()), plain);
+    }
+
+    /// 偽の ssh（引数を記録して失敗する）を `core.sshCommand` に設定し、push と取り込みが
+    /// `-o BatchMode=yes` を付けて呼ぶことを確かめる（`sh` のスクリプトを使う。Windows では Git for Windows の sh で動く）。
+    #[test]
+    fn push_runs_ssh_without_prompting() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let script = repo._tmp.path().join("bin").join("ssh");
+        let log = repo._tmp.path().join("ssh-args.log");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'git@example.com: Permission denied (publickey).' >&2\nexit 255\n",
+                log.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git.text(&[
+            "config",
+            "core.sshCommand",
+            &script.to_str().unwrap().replace('\\', "/"),
+        ])
+        .unwrap();
+        git.text(&["remote", "set-url", "origin", "ssh://git@example.com/x.git"])
+            .unwrap();
+        let head = git.text(&["rev-parse", "HEAD"]).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = git
+            .push("origin", &format!("{head}:refs/heads/other"))
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(err.to_string().contains("ssh-add"), "{err}");
+        git.fetch_branch("origin", "main").unwrap_err();
+        let args = std::fs::read_to_string(&log).unwrap();
+        // git が variant を調べる `-G` の呼び出しは除き、実際の接続（push と fetch）だけを見る
+        let connects: Vec<&str> = args.lines().filter(|l| l.contains("git-")).collect();
+        assert!(
+            connects.len() >= 2 && connects.iter().all(|l| l.contains("-o BatchMode=yes")),
+            "{args}"
+        );
     }
 }

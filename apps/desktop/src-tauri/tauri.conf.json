@@ -14,7 +14,8 @@
       {
         "title": "docs-plus",
         "width": 800,
-        "height": 600
+        "height": 600,
+        "minWidth": 360
       }
     ],
     "security": {
