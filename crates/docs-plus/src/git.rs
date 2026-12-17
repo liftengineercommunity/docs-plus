@@ -187,6 +187,34 @@ fn batch_ssh_command(
     Some(format!("{base} {SSH_BATCH_OPTION}"))
 }
 
+/// ssh に関する環境変数（`GIT_SSH_COMMAND`・`GIT_SSH`）の値。読むのは `from_process` の 1 か所だけにし、
+/// テストは `none` で「設定なし」を渡す（`std::env::set_var` は並行するテストに影響するので使わない）。
+struct SshEnv {
+    command: Option<String>,
+    program_set: bool,
+    /// 子プロセスの環境変数から `GIT_SSH_COMMAND`・`GIT_SSH` を外す（テストだけ）
+    scrub: bool,
+}
+
+impl SshEnv {
+    fn from_process() -> Self {
+        Self {
+            command: std::env::var("GIT_SSH_COMMAND").ok(),
+            program_set: std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty()),
+            scrub: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            command: None,
+            program_set: false,
+            scrub: true,
+        }
+    }
+}
+
 /// push の失敗の文言に、認証が通らなかったときの次の手順を足す（該当しなければそのまま）。
 fn with_auth_hint(message: String) -> String {
     let lower = message.to_lowercase();
@@ -706,6 +734,10 @@ impl Git {
     /// 起動するときは自分のプロセスグループの長にし、超えたら孫（フック・remote helper）ごと止める。
     /// どれも書き込みのロックを持ったまま呼ばれるので、止まったままにしない。
     fn run_network(&self, args: &[&str], timeout: Duration) -> Result<()> {
+        self.run_network_with(args, timeout, &SshEnv::from_process())
+    }
+
+    fn run_network_with(&self, args: &[&str], timeout: Duration, ssh: &SshEnv) -> Result<()> {
         let what = format!("git {}", args[0]);
         let mut c = self.command();
         // `credential.interactive` は Git Credential Manager の設定（素の git は `GIT_TERMINAL_PROMPT=0` で止まる）
@@ -714,10 +746,13 @@ impl Git {
         c.env("GCM_INTERACTIVE", "never");
         // push は別のプロセスグループで動くので、ssh の鍵のパスフレーズの入力は端末から受け取れず、
         // 待ったまま `timeout` まで止まる。待たずにすぐ失敗させる（記録はローカルに残り、次に回る）
+        if ssh.scrub {
+            c.env_remove("GIT_SSH_COMMAND").env_remove("GIT_SSH");
+        }
         if let Some(cmd) = batch_ssh_command(
-            std::env::var("GIT_SSH_COMMAND").ok().as_deref(),
+            ssh.command.as_deref(),
             self.config("core.sshCommand").as_deref(),
-            std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty()),
+            ssh.program_set,
         ) {
             c.env("GIT_SSH_COMMAND", cmd);
         }
@@ -1620,12 +1655,29 @@ mod tests {
         let head = git.text(&["rev-parse", "HEAD"]).unwrap();
 
         let started = std::time::Instant::now();
+        // 手元の環境変数 GIT_SSH_COMMAND・GIT_SSH に左右されないよう、「設定なし」を渡す
+        let none = SshEnv::none();
+        let refspec = format!("{head}:refs/heads/other");
         let err = git
-            .push("origin", &format!("{head}:refs/heads/other"))
+            .run_network_with(
+                &["push", "--quiet", "origin", &refspec],
+                PUSH_TIMEOUT,
+                &none,
+            )
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(20));
         assert!(err.to_string().contains("ssh-add"), "{err}");
-        git.fetch_branch("origin", "main").unwrap_err();
+        git.run_network_with(
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/main:refs/docs-plus-test/main",
+            ],
+            PUSH_TIMEOUT,
+            &none,
+        )
+        .unwrap_err();
         let args = std::fs::read_to_string(&log).unwrap();
         // git が variant を調べる `-G` の呼び出しは除き、実際の接続（push と fetch）だけを見る
         let connects: Vec<&str> = args.lines().filter(|l| l.contains("git-")).collect();
