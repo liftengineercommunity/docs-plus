@@ -871,6 +871,44 @@ mark {
   margin: 0;
 }
 
+/* ---- スター ----
+   タイトルの右に置く。付いているときだけアクセントの色にする（強調） */
+
+.doc-title {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.doc-title h2 {
+  flex: 1;
+  min-width: 0;
+}
+
+.star-toggle {
+  flex: none;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: none;
+  font-size: var(--font-xl);
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+
+.star-toggle:hover {
+  border-color: var(--border);
+}
+
+.star-toggle[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+/* 公開ブランチから消えた文書のスター。押しても開けないので、行の形だけそろえる */
+.result-item.is-missing {
+  align-items: flex-start;
+}
+
 @media (max-width: 760px) {
   .panes {
     grid-template-columns: 1fr;

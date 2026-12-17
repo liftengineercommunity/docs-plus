@@ -121,6 +121,23 @@ export interface ReviewDocument {
   changed_paths: string[];
 }
 
+export interface StarredDoc {
+  path: string;
+  /** 付けた時刻（ISO 8601） */
+  starred_at: string;
+  /** 公開ブランチから消えた文書なら null */
+  doc: DocSummary | null;
+}
+
+export function loadStars() {
+  return invoke<StarredDoc[]>("stars");
+}
+
+/** スターを付ける・外す。操作のあとの一覧を返す */
+export function setDocumentStar(path: string, starred: boolean) {
+  return invoke<StarredDoc[]>("set_document_star", { path, starred });
+}
+
 let startupStatus: Promise<Repository> | undefined;
 
 export function loadStartupStatus() {

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStartupStatus, refreshStatus, searchDocuments,
+  NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStars, loadStartupStatus, refreshStatus,
+  searchDocuments, setDocumentStar,
 } from "./api";
-import type { Facets, Filters, Repository, ReviewDocument, Sort } from "./api";
+import type { Facets, Filters, Repository, ReviewDocument, Sort, StarredDoc } from "./api";
 import ConflictView from "./ConflictView";
 import DocumentView from "./DocumentView";
 import ReviewView from "./ReviewView";
+import StarView from "./StarView";
 import SearchView from "./SearchView";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
@@ -14,12 +16,14 @@ import type { RequestState } from "./useRequest";
 import "./App.css";
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
-type ListView = "results" | "conflicts" | "review";
+type ListView = "results" | "conflicts" | "review" | "stars";
 
 export default function App() {
   const [startup, setStartup] = useState<RequestState<Repository>>({ status: "loading" });
   const [refreshError, setRefreshError] = useState<string>();
   const [review, setReview] = useState<RequestState<ReviewDocument[]>>({ status: "idle" });
+  const [stars, setStars] = useState<RequestState<StarredDoc[]>>({ status: "idle" });
+  const [starError, setStarError] = useState<string>();
   const repository = startup.status === "success" ? startup.data : undefined;
   const loaded = repository !== undefined;
 
@@ -66,6 +70,32 @@ export default function App() {
     );
   }, []);
 
+  const starSeq = useRef(0);
+  /** スターの一覧を読む。付け外しの応答も同じ連番で受け、古い応答で新しい一覧を上書きしない */
+  const receiveStars = useCallback((request: Promise<StarredDoc[]>, onError: (message: string) => void) => {
+    const seq = ++starSeq.current;
+    request.then(
+      (data) => {
+        if (seq !== starSeq.current) return;
+        setStars({ status: "success", data });
+        setStarError(undefined);
+      },
+      (error: unknown) => { if (seq === starSeq.current) onError(errorMessage(error)); },
+    );
+  }, []);
+
+  const loadStarList = useCallback(() => {
+    receiveStars(loadStars(), (message) => {
+      setStars((previous) => (previous.status === "success" ? previous : { status: "error", message }));
+    });
+  }, [receiveStars]);
+
+  const setStar = useCallback((path: string, starred: boolean) => {
+    receiveStars(setDocumentStar(path, starred), (message) => {
+      setStarError((starred ? "スターを付けられませんでした。\n" : "スターを外せませんでした。\n") + message);
+    });
+  }, [receiveStars]);
+
   const loadChoices = useCallback(() => {
     // 選択肢が読めなくても検索はできるので、前の選択肢を残す
     loadFacets().then(setFacets, () => undefined);
@@ -75,7 +105,8 @@ export default function App() {
     if (!loaded) return;
     loadReview();
     loadChoices();
-  }, [loaded, loadReview, loadChoices]);
+    loadStarList();
+  }, [loaded, loadReview, loadChoices, loadStarList]);
 
   // commit・push・sync はアプリの外で行うので、ウィンドウに戻ったら状態を読み直す
   useEffect(() => {
@@ -95,10 +126,11 @@ export default function App() {
       );
       loadReview();
       loadChoices();
+      loadStarList();
     }
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [loaded, loadReview, loadChoices]);
+  }, [loaded, loadReview, loadChoices, loadStarList]);
 
   useEffect(() => {
     docPane.current?.scrollTo(0, 0);
@@ -120,6 +152,14 @@ export default function App() {
   const conflicts = repository?.status.open_conflicts ?? [];
   const reviewCount = review.status === "success" ? review.data.length : undefined;
   const showResults = () => setListView("results");
+  const starCount = stars.status === "success" ? stars.data.length : undefined;
+  const starredPaths = useMemo(
+    () => new Set(stars.status === "success" ? stars.data.map((star) => star.path) : []),
+    [stars],
+  );
+  const starControl = stars.status === "success"
+    ? { starred: (path: string) => starredPaths.has(path), setStar }
+    : undefined;
 
   return (
     <div className="app">
@@ -151,12 +191,26 @@ export default function App() {
                   {reviewCount ?? (review.status === "error" ? "!" : "…")}
                 </span>
               </button>
+              <button
+                type="button"
+                className="attention-button"
+                aria-pressed={listView === "stars"}
+                onClick={() => toggleList("stars")}
+              >
+                ☆ スター{" "}
+                <span className="attention-count">{starCount ?? (stars.status === "error" ? "!" : "…")}</span>
+              </button>
             </nav>
           </>
         )}
       </header>
 
       {repository && <FetchFailure asOf={repository.asOf} />}
+      {starError && (
+        <div className="banner">
+          <Notice error={starError} />
+        </div>
+      )}
       {refreshError && (
         <div className="banner">
           <Notice error={"状態を読み直せませんでした。前に読んだ状態を表示しています。\n" + refreshError} />
@@ -231,7 +285,10 @@ export default function App() {
       )}
       {repository && (
         <div className="panes">
-          <section className="pane pane-results" aria-label="一覧">
+          <section
+            className="pane pane-results"
+            aria-label="一覧"
+          >
             {/* 一覧から戻ってきたときも、直前の検索結果を表示する。 */}
             <div hidden={listView !== "results"}>
               {query ? (
@@ -250,16 +307,25 @@ export default function App() {
                 back={showResults}
               />
             )}
+            {listView === "stars" && (
+              <StarView stars={stars} openDocument={openDocument} setStar={setStar}
+                selectedPath={docPath} back={showResults} />
+            )}
             {listView === "review" && (
               <ReviewView review={review} openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
           </section>
-          <section className="pane pane-doc" aria-label="文書" ref={docPane}>
+          <section
+            className="pane pane-doc"
+            aria-label="文書"
+            ref={docPane}
+          >
             <DocumentView
               key={docPath ?? ""}
               path={docPath}
               openDocument={openDocument}
               back={docHistory.length > 1 ? goBack : undefined}
+              star={starControl}
             />
           </section>
         </div>

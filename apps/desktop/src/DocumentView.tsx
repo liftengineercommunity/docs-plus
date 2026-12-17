@@ -7,8 +7,14 @@ import type { DocDetail, DocRef, OpenDocument } from "./api";
 import { Notice, formatDate } from "./presentation";
 import { errorMessage, useRequest } from "./useRequest";
 
-export default function DocumentView({ path, openDocument, back }: {
-  path?: string; openDocument: OpenDocument; back?: () => void;
+/** 文書の ☆。付いているかと、付け外しの操作。スターが読めていなければ undefined */
+export interface StarControl {
+  starred: (path: string) => boolean;
+  setStar: (path: string, starred: boolean) => void;
+}
+
+export default function DocumentView({ path, openDocument, back, star }: {
+  path?: string; openDocument: OpenDocument; back?: () => void; star?: StarControl;
 }) {
   const response = useRequest(path ?? null, loadDocument);
   const result = response.status === "success" ? response.data : undefined;
@@ -23,7 +29,7 @@ export default function DocumentView({ path, openDocument, back }: {
       {result?.not_fetched?.length
         ? <Failure path={path} message="サイズの上限を超えています。" back={back} />
         : null}
-      {doc && <DocumentBody doc={doc} openDocument={openDocument} back={back} />}
+      {doc && <DocumentBody doc={doc} openDocument={openDocument} back={back} star={star} />}
     </section>
   );
 }
@@ -89,16 +95,31 @@ function Related({ id, title, docs, openDocument }: {
   );
 }
 
-function DocumentBody({ doc, openDocument, back }: {
-  doc: DocDetail; openDocument: OpenDocument; back?: () => void;
+function DocumentBody({ doc, openDocument, back, star }: {
+  doc: DocDetail; openDocument: OpenDocument; back?: () => void; star?: StarControl;
 }) {
+  const starred = star?.starred(doc.path) ?? false;
   const [linkError, setLinkError] = useState<string>();
   const linkCount = doc.related.length + doc.backlinks.length;
   return (
     <article className="doc">
       <BackButton back={back} />
       <header className="doc-header">
-        <h2>{doc.title}</h2>
+        <div className="doc-title">
+          <h2>{doc.title}</h2>
+          {star && (
+            <button
+              type="button"
+              className="star-toggle"
+              aria-pressed={starred}
+              title={starred ? "スターを外す" : "スターを付ける"}
+              onClick={() => star.setStar(doc.path, !starred)}
+            >
+              <span aria-hidden="true">{starred ? "★" : "☆"}</span>
+              <span className="visually-hidden">スター</span>
+            </button>
+          )}
+        </div>
         <p className="doc-path">{doc.path}</p>
         <div className="doc-meta">
           {doc.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
