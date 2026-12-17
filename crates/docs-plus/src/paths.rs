@@ -103,12 +103,15 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
-/// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
-const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+/// Windows のフォルダ名・ファイル名に使えない文字のうち、`\` と制御文字を除いたもの。文書パスの
+/// 検証（[`validate_writable_doc_path`]）と文書フォルダの検証（`config.rs` の `clean_dir`）が使う。
+/// `\` と制御文字は、どちらの呼び出し側も別の検査で断るので含めない。
+pub(crate) const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つが、Windows の予約名か（最初の `.` より前から後ろの空白を落としたものが
+/// パスの区切り 1 つが、Windows の予約名か。文書パスの検証と文書フォルダの検証（`config.rs` の
+/// `clean_dir`）が使う。最初の `.` より前から後ろの空白を落としたものが
 /// `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`COM¹`〜`COM³`・`LPT0`〜`LPT9`・`LPT¹`〜`LPT³`・
-/// `CONIN$`・`CONOUT$` のどれか。大文字小文字は問わない）。Windows は名前の後ろの空白を無視する
+/// `CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。Windows は名前の後ろの空白を無視する
 /// ので、`con .md` の `con ` も当たる。範囲は git for Windows が拒む名前に、Microsoft の文書が
 /// 予約名とする `COM0` と上付き数字の `¹²³` を足したもの（git 2.55.0.windows.5 はこれらを index に
 /// 入れるが、Windows 11 でも `com¹/a.md` のようなフォルダは checkout で作れない）。ref 名の区切りに
