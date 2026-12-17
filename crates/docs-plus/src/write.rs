@@ -708,9 +708,9 @@ impl DocsPlus {
 
     /// 自分のブランチ（ローカルと origin。別のマシンで push した分も入れる）のうち、先頭が `public` の
     /// 祖先でないもの（merge コミット・fast-forward でマージ済みのものは 1 回の for-each-ref で除く）。
-    /// 返り値は（ブランチ名, 先頭, ローカルにもあるか）。先頭は `prepare` と同じく、ローカルが無い・
-    /// 遅れているならリモートの先頭にする。
-    fn own_branch_tips(&self, public: &str) -> Result<Vec<(String, String, bool)>> {
+    /// 返り値は（ブランチ名, 先頭, ローカルと origin のどちらにあるか）。先頭は `prepare` と同じく、
+    /// ローカルが無い・遅れているならリモートの先頭にする。
+    fn own_branch_tips(&self, public: &str) -> Result<Vec<(String, String, OwnRefs)>> {
         let git = &self.cfg.git;
         let ns = user_namespace(&self.cfg.user);
         let local_prefix = format!("refs/heads/{ns}/");
@@ -735,13 +735,16 @@ impl DocsPlus {
         Ok(tips
             .into_iter()
             .filter_map(|(name, (local, remote))| {
-                let has_local = local.is_some();
+                let refs = OwnRefs {
+                    local: local.is_some(),
+                    remote: remote.is_some(),
+                };
                 let tip = match (local, remote) {
                     (Some(l), Some(r)) if l != r && self.is_ancestor(&l, &r) => r,
                     (Some(l), _) => l,
                     (None, r) => r?,
                 };
-                Some((name, tip, has_local))
+                Some((name, tip, refs))
             })
             .collect())
     }
@@ -1534,7 +1537,7 @@ impl DocsPlus {
         }
         // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
         let public_now = newer.unwrap_or(&prep.public);
-        for (name, tip, local) in self.own_branch_tips(&prep.public)? {
+        for (name, tip, refs) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
             }
@@ -1556,7 +1559,7 @@ impl DocsPlus {
                     p,
                     NameSource::OwnBranch {
                         name: name.clone(),
-                        local,
+                        refs,
                     },
                 )
             }));
@@ -1573,18 +1576,23 @@ impl DocsPlus {
                 ),
                 String::new(),
             ),
-            // ローカルのブランチは消さない限り残るので、マージ済みで要らないときの消し方も添える。
-            // origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、消し方は添えない
-            NameSource::OwnBranch { name, local } => (
-                format!("自分の未マージのブランチ {name} に"),
-                if *local {
-                    format!(
-                        "。マージ済みで要らないローカルのブランチなら、git branch -D {name} で消せます"
-                    )
-                } else {
-                    String::new()
-                },
-            ),
+            // 取り下げて要らないブランチは、消さない限り残り続けるので、消す場所を添える。
+            // origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、
+            // 消すコマンドは示さず、自分のものか確かめてから消すよう伝える
+            NameSource::OwnBranch { name, refs } => {
+                let mut hint = String::new();
+                if refs.local {
+                    hint.push_str(&format!(
+                        "。取り下げて要らないブランチなら、ローカルのブランチを git branch -D {name} で消してください"
+                    ));
+                }
+                if refs.remote {
+                    hint.push_str(&format!(
+                        "。origin にもブランチ {name} があります。取り下げた自分の PR のブランチなら、GitHub でそのブランチも消してください"
+                    ));
+                }
+                (format!("自分の未マージのブランチ {name} に"), hint)
+            }
         };
         let message = if hit.folder {
             let fixed = format!("{}{}", hit.existing, &path[hit.requested.len()..]);
@@ -1849,37 +1857,60 @@ enum NameSource {
     Base,
     /// origin の公開ブランチ（まだ sync していない分）
     OriginPublic,
-    /// 自分のほかの未マージのブランチ（名前と、ローカルにもあるか）
-    OwnBranch { name: String, local: bool },
+    /// 自分のほかの未マージのブランチ（名前と、ローカルと origin のどちらにあるか）
+    OwnBranch { name: String, refs: OwnRefs },
+}
+
+/// 自分のブランチが、ローカルと origin のどちらにあるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnRefs {
+    local: bool,
+    remote: bool,
 }
 
 /// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
-/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。同じ綴りが既にあれば重ならないとみなす
-/// （公開ブランチに既に両方の綴りがあるとき、どちらの綴りでも書けずに行き詰まらないため）。
+/// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。
+///
+/// 公開ブランチ（`Base`・`OriginPublic`）に同じ綴りが既にあれば、公開ブランチの違う綴りとは重ならない
+/// とみなす（公開ブランチに既に両方の綴りがあるとき、どちらの綴りでも書けずに行き詰まらないため）。
+/// 自分のほかのブランチが追加した違う綴り（フォルダの綴りを変える改名など）は、マージで新しく入るので
+/// 同じ綴りがあっても重なるとみなす。
 fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseCollision> {
     use std::collections::{HashMap, HashSet};
-    // 既にある名前（ファイルとフォルダ）。綴りそのものと、畳んだ形から最初に見つけた綴り
-    let mut exact: HashSet<&str> = HashSet::new();
-    let mut folded: HashMap<String, (&str, bool, &NameSource)> = HashMap::new();
+    // 公開ブランチにある綴りそのものと、畳んだ形ごとの（綴りの違う）名前
+    let mut public_exact: HashSet<&str> = HashSet::new();
+    let mut folded: HashMap<String, Vec<(&str, bool, &NameSource)>> = HashMap::new();
     for (p, source) in existing {
         let names = p
             .match_indices('/')
             .map(|(i, _)| (&p[..i], true))
             .chain(std::iter::once((p.as_str(), false)));
         for (name, folder) in names {
-            exact.insert(name);
-            folded
-                .entry(fs_fold(name))
-                .or_insert((name, folder, source));
+            if !matches!(source, NameSource::OwnBranch { .. }) {
+                public_exact.insert(name);
+            }
+            let found = folded.entry(fs_fold(name)).or_default();
+            if found.iter().all(|(n, _, s)| *n != name || *s != source) {
+                found.push((name, folder, source));
+            }
         }
     }
     let file = std::iter::once(path);
     let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
     file.chain(folders).find_map(|name| {
-        if exact.contains(name) {
-            return None;
-        }
-        let (found, folder, source) = folded.get(&fs_fold(name))?;
+        let others: Vec<_> = folded
+            .get(&fs_fold(name))?
+            .iter()
+            .filter(|(n, _, _)| *n != name)
+            .collect();
+        let own = others
+            .iter()
+            .find(|(_, _, s)| matches!(s, NameSource::OwnBranch { .. }));
+        let (found, folder, source) = match own {
+            Some(o) => *o,
+            None if public_exact.contains(name) => return None,
+            None => *others.first()?,
+        };
         Some(CaseCollision {
             requested: name.to_string(),
             existing: found.to_string(),
@@ -2118,10 +2149,30 @@ mod tests {
         assert_eq!(case_collision("ops/c.md", &existing), None);
         assert_eq!(case_collision("Ops/c.md", &existing), None);
         assert!(case_collision("OPS/c.md", &existing).is_some());
+        // 自分のほかのブランチが追加した違う綴り（フォルダの改名など）は、公開ブランチに同じ綴りがあっても重なる
+        let renamed = NameSource::OwnBranch {
+            name: "docs+/u/g-rename-1".into(),
+            refs: OwnRefs {
+                local: true,
+                remote: true,
+            },
+        };
+        let existing = vec![
+            ("ops/oncall.md".to_string(), NameSource::Base),
+            ("Ops/oncall.md".to_string(), renamed.clone()),
+        ];
+        let hit = case_collision("ops/new.md", &existing).unwrap();
+        assert_eq!(
+            (hit.existing.as_str(), hit.folder, hit.source),
+            ("Ops", true, renamed)
+        );
         // 見つけた場所を返す
         let own = NameSource::OwnBranch {
             name: "docs+/u/spec-new-1".into(),
-            local: true,
+            refs: OwnRefs {
+                local: true,
+                remote: false,
+            },
         };
         let existing = vec![("spec/new.md".to_string(), own.clone())];
         let hit = case_collision("spec/NEW.md", &existing).unwrap();
@@ -2197,6 +2248,13 @@ mod tests {
         let e = dp.add_doc(add("spec/NEW.md", "別の仕様")).unwrap_err();
         assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
         assert!(e.message.contains(&branch), "{}", e.message);
+        // ローカルに無いブランチの消し方は示さず、origin のブランチを確かめて消すよう伝える
+        assert!(!e.message.contains("git branch -D"), "{}", e.message);
+        assert!(
+            e.message.contains("GitHub でそのブランチも消して"),
+            "{}",
+            e.message
+        );
     }
 
     /// origin でマージ済みで、まだ sync していない文書とも比べる（ローカルの公開ブランチにはまだ無い。#77）
