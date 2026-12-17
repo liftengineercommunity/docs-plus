@@ -136,15 +136,13 @@ pub fn classify_push_error(error: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける。
     // 利用者名を文中に含む理由のうち、名前の後ろに分類の語が来ないもの（既定値・ファイル名を作れない）は
-    // 文頭の固定の文言で見分ける（名前に「予約名」などが入っていてもずれないように）
+    // 文頭の固定の文言で見分ける（名前に「既定値」などが入っていてもずれないように）
     if e.starts_with("利用者名が既定値") {
         "利用者名が既定値のままです"
     } else if e.starts_with("利用者名からファイル名を作れない") {
         "利用者名に英数字が無く、ファイル名を作れません"
     } else if e.starts_with("利用者名に ascii 以外") {
         "利用者名に ASCII 以外の文字があり、ファイル名にできません"
-    } else if e.starts_with("利用者名（") && has(&["予約名"]) {
-        "利用者名から作るファイル名が Windows の予約名です"
     } else if e.starts_with("main に大文字小文字") {
         "main のファイル名と大文字小文字が衝突しています"
     } else if e.starts_with("origin に公開ブランチ") {
@@ -207,24 +205,6 @@ pub fn classify_push_error(error: &str) -> &'static str {
     } else {
         "原因は status の last_push_error を見てください"
     }
-}
-
-/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・
-/// `LPT0`〜`LPT9`。最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが
-/// main に入ると、Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
-/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず取り出せる。`LPT0` は拒まれる。
-/// `user_slug` が避ける名前とも同じ）。
-fn is_windows_reserved_name(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or_default();
-    matches!(
-        base.to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'0'..=b'9']
-    )
 }
 
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
@@ -445,14 +425,7 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
     }
     let slug = crate::write::user_slug(user);
     let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
-    // Windows の予約名のファイルは、Windows の clone で main を取り出せなくするので書かない
-    // （Windows の git はツリーを作る時点で断るが、ほかの OS の git は通してしまう）
-    if is_windows_reserved_name(&slug) {
-        return Ok(PushOutcome::Failed(format!(
-            "利用者名（{user:?}）から作るファイル名（{file}）が Windows の予約名のため、main には push しません\
-             （Windows で main を取り出せなくなるため）。config.local.toml の [user] name を別の名前にしてください。記録はローカルに残っています"
-        )));
-    }
+    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）ので、ここでは調べない。
     let today = day_index(now_ms);
     let mut local = match read_local(git, user) {
         Ok(l) => l.log,
@@ -779,10 +752,6 @@ mod tests {
             (
                 "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、main には push しません。利用者名: \"山田 taro\"。",
                 "ASCII 以外",
-            ),
-            (
-                "利用者名（\"con\"）から作るファイル名（.docs-plus/analytics/con.json）が Windows の予約名のため、main には push しません",
-                "予約名",
             ),
             (
                 "main に大文字小文字だけ違う記録ファイル（.docs-plus/analytics/Taro.json）があるため、push しません",
@@ -1267,59 +1236,37 @@ mod push_tests {
     }
 
     #[test]
-    fn skips_push_for_windows_reserved_file_name() {
-        // `con.json` などが main に入ると、Windows の clone で main を取り出せなくなる
-        for name in ["con", "Aux.Team", "com1", "NUL"] {
+    fn pushes_windows_reserved_user_names_with_underscore_file_name() {
+        // `con.json` などが main に入ると Windows の clone で main を取り出せなくなるので、
+        // 予約名の利用者は `_` を足したファイル名（#66）で push する
+        for (name, file) in [
+            ("con", "con_.json"),
+            ("Aux.Team", "Aux_.Team.json"),
+            ("com1", "com1_.json"),
+            ("NUL", "NUL_.json"),
+            // `com0` は git for Windows も通すので、そのまま
+            ("com0", "com0.json"),
+        ] {
             let repo = repo();
             git(&repo.clone, &["config", "user.name", name]);
             let dp = open(&repo);
             record(&dp, vec![open_event("ops/release.md")], NOW);
-            let head = origin_head(&repo);
             let l = lock(&dp);
             let out = dp.push_analytics(&l, NOW);
-            assert!(
-                matches!(out, PushOutcome::Failed(ref m) if m.contains("予約名")),
-                "{name}: {out:?}"
+            assert!(matches!(out, PushOutcome::Pushed { .. }), "{name}: {out:?}");
+            git(
+                &repo.origin,
+                &[
+                    "cat-file",
+                    "-e",
+                    &format!("main:.docs-plus/analytics/{file}"),
+                ],
             );
-            assert_eq!(origin_head(&repo), head, "{name}");
-            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
-            assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
-        }
-        // `com0` は git for Windows も通すので push する
-        let repo = repo();
-        git(&repo.clone, &["config", "user.name", "com0"]);
-        let dp = open(&repo);
-        record(&dp, vec![open_event("ops/release.md")], NOW);
-        let l = lock(&dp);
-        let out = dp.push_analytics(&l, NOW);
-        assert!(matches!(out, PushOutcome::Pushed { .. }), "{out:?}");
-        git(
-            &repo.origin,
-            &["cat-file", "-e", "main:.docs-plus/analytics/com0.json"],
-        );
-    }
-
-    #[test]
-    fn windows_reserved_names_are_detected() {
-        for s in [
-            "con", "CON", "Prn", "aux", "nul", "COM1", "com9", "lpt0", "lpt9", "Aux.Team",
-        ] {
-            assert!(is_windows_reserved_name(s), "{s}");
-        }
-        // git for Windows は COM0 を拒まない（Windows 11 でも取り出せる）。LPT0 は拒む
-        for s in [
-            "com0",
-            "COM0.team",
-            "Conan",
-            "console",
-            "auxiliary",
-            "com",
-            "COM10",
-            "lpt",
-            "nul-team",
-            "user",
-        ] {
-            assert!(!is_windows_reserved_name(s), "{s}");
+            let tree = git(
+                &repo.origin,
+                &["ls-tree", "--name-only", "main:.docs-plus/analytics"],
+            );
+            assert_eq!(tree.trim(), file, "{name}");
         }
     }
 
