@@ -38,21 +38,64 @@ export interface Conflict {
   created_at_ms: number;
 }
 
-interface DocSummary {
+export interface DocSummary {
   path: string;
   title: string;
   tags: string[];
   summary: string;
   updated_at?: number;
+  /** status: archived の文書か（archived のときだけ来る） */
+  archived?: boolean;
 }
 
-interface SearchHit extends DocSummary {
+export interface SearchHit extends DocSummary {
   excerpt?: { text: string; hit: boolean }[];
 }
 
 export interface SearchResult {
   hits: SearchHit[];
   has_more: boolean;
+  /** 続きの位置。30 件に達したら、続きがあっても null */
+  next_offset: number | null;
+}
+
+interface ListResult {
+  docs: DocSummary[];
+  has_more: boolean;
+  next_offset: number | null;
+}
+
+/** 画面の絞り込み。タグは 1 つだけ選べる */
+export interface Filters {
+  tag: string;
+  folder: string;
+  include_archived: boolean;
+}
+
+export const NO_FILTERS: Filters = { tag: "", folder: "", include_archived: false };
+
+/** 検索語が空のときの一覧の並べ方 */
+export type Sort = "newest" | "path";
+
+export interface Facets {
+  /** （タグ, 文書数） */
+  tags: [string, number][];
+  folders: string[];
+}
+
+/** 結果の 1 ページ。検索結果も一覧も、この形にそろえて左のペインに出す */
+export interface Page {
+  items: SearchHit[];
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+function screenFilters(filters: Filters) {
+  return {
+    tag: filters.tag || null,
+    folder: filters.folder || null,
+    include_archived: filters.include_archived,
+  };
 }
 
 export interface DocRef {
@@ -98,9 +141,28 @@ export async function refreshStatus(): Promise<Repository> {
   return { status, asOf };
 }
 
-export async function searchDocuments({ query }: { query: string }) {
-  const [result, asOf] = await invoke<[SearchResult, AsOf]>("search", { query });
-  return { result, asOf };
+export async function searchDocuments(
+  { query, filters }: { query: string; filters: Filters },
+  offset: number,
+): Promise<Page> {
+  const [result] = await invoke<[SearchResult, AsOf]>("search", {
+    query, filters: screenFilters(filters), offset,
+  });
+  return { items: result.hits, hasMore: result.has_more, nextOffset: result.next_offset };
+}
+
+export async function listDocuments(
+  { filters, sort }: { filters: Filters; sort: Sort },
+  offset: number,
+): Promise<Page> {
+  const [result] = await invoke<[ListResult, AsOf]>("list_documents", {
+    filters: screenFilters(filters), sort, offset,
+  });
+  return { items: result.docs, hasMore: result.has_more, nextOffset: result.next_offset };
+}
+
+export function loadFacets() {
+  return invoke<Facets>("search_facets");
 }
 
 export function loadDocument(path: string) {

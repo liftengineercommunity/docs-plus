@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { loadReviewDocuments, loadStartupStatus, refreshStatus } from "./api";
-import type { Repository, ReviewDocument } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStartupStatus, refreshStatus, searchDocuments,
+} from "./api";
+import type { Facets, Filters, Repository, ReviewDocument, Sort } from "./api";
 import ConflictView from "./ConflictView";
 import DocumentView from "./DocumentView";
 import ReviewView from "./ReviewView";
 import SearchView from "./SearchView";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
+import { usePaged } from "./usePaged";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
@@ -21,8 +24,16 @@ export default function App() {
   const loaded = repository !== undefined;
 
   const [draft, setDraft] = useState("");
-  /** 確定した検索語（Enter・検索ボタンで確定したもの） */
+  /** 確定した検索語（Enter・検索ボタンで確定したもの）。空なら文書の一覧を出す */
   const [query, setQuery] = useState("");
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const [sort, setSort] = useState<Sort>("newest");
+  const [facets, setFacets] = useState<Facets>();
+  // 一覧は検索中も読んだまま残し、入力を消したら読み直さずに戻る
+  const listingInput = useMemo(() => (loaded ? { filters, sort } : null), [loaded, filters, sort]);
+  const searchInput = useMemo(() => (loaded && query ? { query, filters } : null), [loaded, query, filters]);
+  const listing = usePaged(listingInput, listDocuments);
+  const search = usePaged(searchInput, searchDocuments);
   const [listView, setListView] = useState<ListView>("results");
   /** 右のペインで開いた文書の履歴。末尾が今開いている文書 */
   const [docHistory, setDocHistory] = useState<string[]>([]);
@@ -55,9 +66,16 @@ export default function App() {
     );
   }, []);
 
+  const loadChoices = useCallback(() => {
+    // 選択肢が読めなくても検索はできるので、前の選択肢を残す
+    loadFacets().then(setFacets, () => undefined);
+  }, []);
+
   useEffect(() => {
-    if (loaded) loadReview();
-  }, [loaded, loadReview]);
+    if (!loaded) return;
+    loadReview();
+    loadChoices();
+  }, [loaded, loadReview, loadChoices]);
 
   // commit・push・sync はアプリの外で行うので、ウィンドウに戻ったら状態を読み直す
   useEffect(() => {
@@ -76,10 +94,11 @@ export default function App() {
         },
       );
       loadReview();
+      loadChoices();
     }
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [loaded, loadReview]);
+  }, [loaded, loadReview, loadChoices]);
 
   useEffect(() => {
     docPane.current?.scrollTo(0, 0);
@@ -157,9 +176,47 @@ export default function App() {
             placeholder="検索語・タグ（例 [api] 決済）"
             value={draft}
             disabled={!repository}
-            onChange={(event) => setDraft(event.currentTarget.value)}
+            onChange={(event) => {
+              const text = event.currentTarget.value;
+              setDraft(text);
+              // 入力を消したら、検索し直さずに文書の一覧へ戻る
+              if (!text.trim()) setQuery("");
+            }}
           />
           <button type="submit" disabled={!repository || !draft.trim()}>検索</button>
+        </div>
+        <div className="filter-row">
+          <label>
+            タグ
+            <select value={filters.tag} disabled={!repository}
+              onChange={(event) => setFilters({ ...filters, tag: event.currentTarget.value })}>
+              <option value="">すべて</option>
+              {facets?.tags.map(([tag, count]) => <option key={tag} value={tag}>{tag}（{count}）</option>)}
+            </select>
+          </label>
+          <label>
+            フォルダ
+            <select value={filters.folder} disabled={!repository}
+              onChange={(event) => setFilters({ ...filters, folder: event.currentTarget.value })}>
+              <option value="">すべて</option>
+              {facets?.folders.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+            </select>
+          </label>
+          {!query && (
+            <label>
+              並び順
+              <select value={sort} disabled={!repository}
+                onChange={(event) => setSort(event.currentTarget.value as Sort)}>
+                <option value="newest">新しい順</option>
+                <option value="path">パス順</option>
+              </select>
+            </label>
+          )}
+          <label>
+            <input type="checkbox" checked={filters.include_archived} disabled={!repository}
+              onChange={(event) => setFilters({ ...filters, include_archived: event.currentTarget.checked })} />
+            archived も含める
+          </label>
         </div>
       </form>
 
@@ -177,7 +234,13 @@ export default function App() {
           <section className="pane pane-results" aria-label="一覧">
             {/* 一覧から戻ってきたときも、直前の検索結果を表示する。 */}
             <div hidden={listView !== "results"}>
-              <SearchView query={query} selectedPath={docPath} openDocument={openDocument} />
+              {query ? (
+                <SearchView mode="search" state={search.state} loadMore={search.loadMore}
+                  selectedPath={docPath} openDocument={openDocument} />
+              ) : (
+                <SearchView mode="listing" state={listing.state} loadMore={listing.loadMore}
+                  selectedPath={docPath} openDocument={openDocument} />
+              )}
             </div>
             {listView === "conflicts" && (
               <ConflictView
