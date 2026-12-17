@@ -409,14 +409,11 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
-    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（書き込み系・sync）。
+    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（テストで別の docs+ のロックを作る。
+    /// 書き込み系・sync は、別スレッドの push も待つ `DocsPlus::acquire_write_lock` を使う）。
+    #[cfg(test)]
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
-        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| {
-            Error::internal(format!(
-                "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
-                dir.join("write.lock").display()
-            ))
-        })
+        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| busy_error(dir))
     }
 
     /// ロックを取る。別の docs+ が持っていれば、待たずに None を返す（読み取り系の lazy fetch）。
@@ -464,6 +461,34 @@ impl WriteLock {
                     std::thread::sleep((wait - elapsed).min(Duration::from_millis(100)));
                 }
                 Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// ロックを `LOCK_WAIT` 待っても取れなかったときのエラー。
+fn busy_error(dir: &Path) -> Error {
+    Error::internal(format!(
+        "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+        dir.join("write.lock").display()
+    ))
+}
+
+impl DocsPlus {
+    /// 書き込み系・sync・DocsPlus::fetch のロックを取る（`WriteLock::acquire` と同じく `LOCK_WAIT` 待つ）。
+    /// 同じプロセスの読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、その終わりを待つ
+    /// （push が `LOCK_WAIT` より長いと、書き込みが失敗するため）。待ち始めた後に別の読み取りが新しく push を
+    /// 始めることもあるので、取れなかったときに待つ push があれば、待ってからやり直す。待つ push が無かったときも
+    /// （別のスレッドが同じ push を待って回収した直後かもしれないので）、もう一度だけ `LOCK_WAIT` 待って取る。
+    pub(crate) fn acquire_write_lock(&self) -> Result<WriteLock> {
+        let dir = self.cfg.state_dir()?;
+        self.wait_background_push();
+        loop {
+            if let Some(lock) = WriteLock::acquire_within(&dir, LOCK_WAIT)? {
+                return Ok(lock);
+            }
+            if self.wait_background_push().is_none() {
+                return WriteLock::acquire_within(&dir, LOCK_WAIT)?.ok_or_else(|| busy_error(&dir));
             }
         }
     }
@@ -563,7 +588,8 @@ impl DocsPlus {
     }
 
     fn prepare(&self, path: &str, group: Option<&str>) -> Result<Prep> {
-        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        // 読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、終わるのを待ってから取る
+        let lock = self.acquire_write_lock()?;
         let git = &self.cfg.git;
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
@@ -671,8 +697,8 @@ impl DocsPlus {
         self.fetch_origin_with(lock, crate::state::now_ms(), true)
     }
 
-    /// `fetch_origin` の本体。`allow_push` が false なら fetch だけにして、記録の push はしない
-    /// （`sync --dry-run` は origin の main を進めない）。`now_ms` はテストで時刻を固定するために渡せる。
+    /// `fetch_origin` の本体。`allow_push` が false なら記録の push はしない（保留分の記録をローカルに書くだけ。
+    /// `sync --dry-run` と、push を別スレッドで行う読み取りの fetch）。`now_ms` はテストで時刻を固定するために渡せる。
     pub(crate) fn fetch_origin_with(
         &self,
         lock: &WriteLock,
@@ -694,17 +720,17 @@ impl DocsPlus {
             (Some(e), _) => state::record_fetch(c, Err(e)),
         })?;
         // allow_push が false のときは「fetch していない」扱いにする（保留分の書き込みだけ行い、push しない）
-        match self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms) {
-            crate::analytics::push::PushOutcome::Failed(e) => {
-                tracing::warn!(
-                    "検索の行動の記録を送れませんでした: {}",
-                    crate::analytics::push::redact_url_credentials(&e)
-                );
-            }
-            other => tracing::debug!("検索の行動の記録の push: {other:?}"),
-        }
+        // 失敗は push の側で（資格情報を伏せて）ログに出し、保存してある
+        let outcome = self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms);
+        tracing::debug!("検索の行動の記録の push: {outcome:?}");
         // push で origin の公開ブランチが進んだかもしれないので、取り直す（呼び出し元に最新を返す）
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        // 進んだときは、上で記録した先頭（push の前の値）も直す
+        if let (crate::analytics::push::PushOutcome::Pushed { .. }, Some(head)) =
+            (&outcome, &origin_public)
+        {
+            self.note_origin_head_after_push(head);
+        }
         Ok((fetch_error, origin_public))
     }
 

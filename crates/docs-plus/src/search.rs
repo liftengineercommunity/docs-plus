@@ -26,6 +26,9 @@ pub const LIST_DEFAULT_LIMIT: usize = 50;
 pub const LIST_MAX_LIMIT: usize = 200;
 /// 抜粋の長さ（1件につき120文字。OPEN_DECISIONS #6）。一致箇所の前に1/3、後ろに2/3を取る
 const EXCERPT_CHARS: usize = 120;
+/// 別枠（この語で探した人が開いた文書）に出す最大件数と、出す条件の人日（SEARCH_ANALYTICS 6.3）
+const ALSO_OPENED_MAX: usize = 3;
+const ALSO_OPENED_MIN_PERSON_DAYS: f64 = 2.0;
 /// 検索の応答の上限（バイト）。超えたら件数を減らして has_more にする
 const SEARCH_MAX_BYTES: usize = 16 * 1024;
 /// 本文のヒット数の上限（長い文書が数だけで上に来ないように）
@@ -117,6 +120,20 @@ pub struct SearchResult {
     pub has_more: bool,
     /// 続きを取るときに渡す offset（続きが無ければ None）
     pub next_offset: Option<usize>,
+    /// AND では当たらないが、同じ検索語で 2 人日以上開かれた文書（最大 3 件。SEARCH_ANALYTICS 6.3）。
+    /// 通常の結果には混ぜない。既定の順位で、最初のページ（offset 0）のときだけ付ける
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_opened: Vec<AlsoOpened>,
+}
+
+/// 別枠の 1 件。応答を小さく保つため概要だけにし、本文や抜粋は付けない
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AlsoOpened {
+    pub path: String,
+    pub title: String,
+    pub summary: String,
+    /// 今回の検索語をすべて含む過去の検索から、この文書を開いた人日
+    pub query_opens: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,6 +333,12 @@ fn search_inner(
         }
         hits.push(hit);
     }
+    let also_opened = match &behavior {
+        Some(b) if offset == 0 && p.rank == Rank::Default => {
+            also_opened(index, &scored, &b.query_opens, &p.filters, &labels)
+        }
+        _ => Vec::new(),
+    };
     SearchResult {
         query,
         labels,
@@ -323,7 +346,41 @@ fn search_inner(
         next_offset: has_more.then_some(offset + hits.len()),
         has_more,
         hits,
+        also_opened,
     }
+}
+
+/// 別枠の文書を選ぶ。絞り込みは通常の結果と同じにし、AND で当たった文書は除く。
+/// 人日の多い順（同じならパス順）に最大 3 件。
+fn also_opened(
+    index: &Index,
+    scored: &[(&Doc, f64, Option<HitSignals>)],
+    query_opens: &std::collections::HashMap<String, f64>,
+    filters: &Filters,
+    labels: &[String],
+) -> Vec<AlsoOpened> {
+    let hit: std::collections::HashSet<&str> =
+        scored.iter().map(|(doc, _, _)| doc.path.as_str()).collect();
+    let mut picked: Vec<(&Doc, f64)> = index
+        .docs
+        .iter()
+        .filter(|doc| !hit.contains(doc.path.as_str()) && passes(doc, filters, labels))
+        .filter_map(|doc| {
+            let opens = *query_opens.get(&doc.path)?;
+            (opens >= ALSO_OPENED_MIN_PERSON_DAYS).then_some((doc, opens))
+        })
+        .collect();
+    picked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.path.cmp(&b.0.path)));
+    picked
+        .into_iter()
+        .take(ALSO_OPENED_MAX)
+        .map(|(doc, opens)| AlsoOpened {
+            path: doc.path.clone(),
+            title: doc.meta.title.clone(),
+            summary: doc.meta.summary.clone(),
+            query_opens: opens,
+        })
+        .collect()
 }
 
 /// 検索語なしの一覧。
@@ -576,6 +633,71 @@ mod tests {
         assert_eq!(paths(&r), ["a.md"]);
         let r = search_with(&idx, &q("デプロイ 無関係"), &s, NOW);
         assert!(r.hits.is_empty());
+    }
+
+    #[test]
+    fn also_opened_lists_docs_opened_with_the_query_but_not_matching() {
+        use crate::analytics::Actor;
+        let idx = index(vec![
+            doc_with("hit.md", "デプロイ", "", NOW),
+            doc_with("release.md", "リリース手順", "なし", NOW),
+            doc_with("once.md", "一度だけ", "なし", NOW),
+        ]);
+        // release.md は 2 人日（別の日）、once.md は 1 人日、hit.md は当たるので別枠に出さない。
+        let s = signals_of(&[
+            (0, Actor::Human, "デプロイ", "release.md"),
+            (1, Actor::Human, "デプロイ", "release.md"),
+            (0, Actor::Human, "デプロイ", "once.md"),
+            (0, Actor::Human, "デプロイ", "hit.md"),
+            (1, Actor::Human, "デプロイ", "hit.md"),
+            // 「本番反映」はどの文書のタイトル・タグ・要約・本文にも無い。
+            (0, Actor::Human, "本番反映", "release.md"),
+            (1, Actor::Human, "本番反映", "release.md"),
+        ]);
+        let r = search_with(&idx, &q("デプロイ"), &s, NOW);
+        assert_eq!(paths(&r), ["hit.md"]);
+        assert_eq!(
+            r.also_opened,
+            [AlsoOpened {
+                path: "release.md".into(),
+                title: "リリース手順".into(),
+                summary: "s".into(),
+                query_opens: 2.0,
+            }]
+        );
+        // 0 件の検索でも出せる。
+        let r = search_with(&idx, &q("本番反映"), &s, NOW);
+        assert!(r.hits.is_empty());
+        assert_eq!(
+            r.also_opened,
+            [AlsoOpened {
+                path: "release.md".into(),
+                title: "リリース手順".into(),
+                summary: "s".into(),
+                query_opens: 2.0,
+            }]
+        );
+        // 過去の検索語が今回の語をすべて含まなければ、0 件でも別枠は空。
+        let r = search_with(&idx, &q("デプロイ 無関係な語"), &s, NOW);
+        assert!(r.hits.is_empty());
+        assert!(
+            r.also_opened.is_empty(),
+            "検索語をすべて含む過去の検索だけを数える"
+        );
+        // 続きのページ・関連度だけの順位・記録なしでは付けない。
+        let mut page2 = q("デプロイ");
+        page2.filters.offset = Some(1);
+        assert!(search_with(&idx, &page2, &s, NOW).also_opened.is_empty());
+        let mut relevance = q("デプロイ");
+        relevance.rank = Rank::Relevance;
+        assert!(
+            search_with(&idx, &relevance, &s, NOW)
+                .also_opened
+                .is_empty()
+        );
+        assert!(search(&idx, &q("デプロイ")).also_opened.is_empty());
+        let json = serde_json::to_value(search(&idx, &q("デプロイ"))).unwrap();
+        assert!(json.get("also_opened").is_none());
     }
 
     #[test]
