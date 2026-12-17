@@ -147,7 +147,7 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     for seg in d.split('/') {
         if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
-                "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・\
+                "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・\
                  COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {shown}",
                 seg = escape_hidden(seg)
             )));
@@ -182,37 +182,28 @@ fn escape_hidden(s: &str) -> String {
 /// 制御文字（別の理由で断る）を除いたもの。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つ（そのまま渡す）が、git for Windows の扱えない予約名か。最初の `.` より前から
-/// 後ろの空白を落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・
-/// `COM¹`〜`COM³`・`LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
+/// パスの区切り 1 つ（そのまま渡す）が、Windows の予約名か。最初の `.` より前から後ろの空白を
+/// 落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`LPT0`〜`LPT9`・`COM¹`〜`COM³`・
+/// `LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
 /// Windows は名前の後ろの空白を無視するので、`con ` も `con .x` も `CON` に当たる。
-/// 範囲は git for Windows（2.55.0.windows.5）が index に入れるのを拒む名前と、index には入るが
-/// checkout でフォルダを作れない上付き数字（¹²³）に合わせた（`COM0` は index にも入り取り出せ、
-/// `LPT0` は拒まれる）。
+/// 範囲は #69（`paths.rs` の同名の関数）にそろえた。git for Windows（2.55.0.windows.5）が index に
+/// 入れるのを拒む名前に、Microsoft の文書が予約名とする `COM0` と、index には入るが checkout で
+/// フォルダを作れない上付き数字（¹²³）を足したもの。
 fn is_windows_reserved_part(part: &str) -> bool {
-    let base = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if let Some(n) = base
-        .strip_prefix("COM")
-        .or_else(|| base.strip_prefix("LPT"))
-        && matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
-    {
-        return true;
-    }
+    let base = part.split('.').next().unwrap_or_default();
+    // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
     matches!(
-        base.as_bytes(),
+        base.trim_end_matches(' ').to_ascii_uppercase().as_bytes(),
         b"CON"
             | b"PRN"
             | b"AUX"
             | b"NUL"
             | b"CONIN$"
             | b"CONOUT$"
-            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'C', b'O', b'M', b'0'..=b'9']
             | [b'L', b'P', b'T', b'0'..=b'9']
+            | [b'C', b'O', b'M', 0xC2, 0xB9 | 0xB2 | 0xB3]
+            | [b'L', b'P', b'T', 0xC2, 0xB9 | 0xB2 | 0xB3]
     )
 }
 
@@ -521,7 +512,7 @@ mod tests {
     /// 書き込みが git の `invalid path` で失敗し、main を取り出せなくもなる）。
     /// 弾くもの・通すものは、Windows 11・git 2.55.0.windows.5 の `git update-index` が
     /// 拒むか受け付けるかを確かめたもの。上付き数字（`COM¹` など）は index には入るが checkout で
-    /// フォルダを作れないこと、`com0`・`COM10` は checkout で取り出せることも確かめた
+    /// フォルダを作れないこと、`com10` は checkout で取り出せることも確かめた
     #[test]
     fn rejects_windows_invalid_docs_dir() {
         const RESERVED: &str = "Windows の予約名";
@@ -533,6 +524,10 @@ mod tests {
             ("CON", RESERVED),
             ("docs/aux", RESERVED),
             ("Nul.docs", RESERVED),
+            ("com0", RESERVED),
+            ("COM0", RESERVED),
+            ("docs/lpt0", RESERVED),
+            ("com0.v2", RESERVED),
             ("a/COM1/b", RESERVED),
             ("lpt0/", RESERVED),
             ("LPT9.x", RESERVED),
@@ -671,7 +666,7 @@ mod tests {
         for dir in [
             "documents",
             "console",
-            "com0",
+            "com",
             "COM10",
             "com\u{b9}0",
             "lpt10",
@@ -707,7 +702,7 @@ mod tests {
             assert_eq!(
                 e.message,
                 "リポジトリの .docs-plus/config.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません（`aux`。\
-                 CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、\
+                 CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、\
                  大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: aux"
             );
         }
@@ -724,7 +719,7 @@ mod tests {
         assert_eq!(
             e.message,
             "リポジトリの .docs-plus/config.local.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません\
-             （`con.\\u{202e}x`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・\
+             （`con.\\u{202e}x`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・\
              CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）\
              : docs/con.\\u{202e}x"
         );
@@ -739,12 +734,22 @@ mod tests {
             "con ",
             "con .x",
             "CON.txt",
+            "COM0",
+            "lpt0 .x",
             "COM\u{b9}",
             "lpt\u{b3}.md",
         ] {
             assert!(is_windows_reserved_part(part), "{part:?}");
         }
-        for part in ["console", " con", "com0", "COM10", "com\u{b9}0", "con_"] {
+        for part in [
+            "console",
+            " con",
+            "com",
+            "COM10",
+            "lpt10",
+            "com\u{b9}0",
+            "con_",
+        ] {
             assert!(!is_windows_reserved_part(part), "{part:?}");
         }
     }
