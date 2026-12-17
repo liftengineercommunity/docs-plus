@@ -685,7 +685,7 @@ impl DocsPlus {
     }
 
     /// fetch が origin に届いたら、origin の書き込みブランチの名前空間（`docs+/` の直下の名前）を
-    /// 状態のフォルダに覚えておく（#78）。
+    /// 状態のフォルダに覚えておく。
     ///
     /// 名前は FETCH_HEAD から取る。git は fetch のたびに FETCH_HEAD を書き直し、origin の ref の名前を
     /// そのままの綴りで書く（ref をローカルに書けずに失敗したときも書き、届かなかったときは空にする）。
@@ -713,7 +713,7 @@ impl DocsPlus {
     }
 
     /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
-    /// origin にあれば、書く前に止める（#78）。
+    /// origin にあれば、書く前に止める。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、git の loose ref の
     /// フォルダが同じになる。そのため相手のブランチを自分のブランチとして読んで積み増したり
@@ -1668,11 +1668,11 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
         .collect()
 }
 
-/// fetch で覚えた origin の名前空間を置くファイル（状態のフォルダの中。#78）
+/// fetch で覚えた origin の名前空間を置くファイル（状態のフォルダの中）
 const ORIGIN_NAMESPACES_FILE: &str = "origin-namespaces";
 
 /// FETCH_HEAD（`<oid>\t<not-for-merge>\tbranch '<名前>' of <URL>`）から、書き込みブランチの
-/// 名前空間（`docs+/` の直下の名前）を取り出す（#78）。
+/// 名前空間（`docs+/` の直下の名前）を取り出す。
 fn fetch_head_namespaces(fetch_head: &str) -> Vec<String> {
     let mut names: Vec<String> = fetch_head
         .lines()
@@ -1698,7 +1698,7 @@ fn namespace_list(names: &[String]) -> String {
 }
 
 /// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
-/// 大文字小文字だけが違うものを返す（#78）。利用者名の slug は `escape_ref_part` で ASCII だけに
+/// 大文字小文字だけが違うものを返す。利用者名の slug は `escape_ref_part` で ASCII だけに
 /// なるので、ASCII の大文字小文字で比べる。
 fn case_variant_namespaces<'a>(slug: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut found: Vec<String> = names
@@ -1929,7 +1929,7 @@ mod tests {
     }
 
     /// 自分のフォルダが先にあって、相手の ref がその綴りで見えても、fetch で覚えた origin の名前で
-    /// 気づく（後でオフラインで書くときも。#78）
+    /// 気づく（後でオフラインで書くときも）
     #[test]
     fn write_refuses_offline_using_names_remembered_at_fetch() {
         let repo = base_repo();
@@ -1962,7 +1962,7 @@ mod tests {
     }
 
     /// fetch で覚えた origin の名前があれば、ローカルの ref の一覧（フォルダの綴りに引きずられる）より
-    /// それを優先する。origin に無い綴りの ref がローカルに見えても止めない（#78）
+    /// それを優先する。origin に無い綴りの ref がローカルに見えても止めない
     #[test]
     fn remembered_origin_names_take_precedence_over_ref_listing() {
         let repo = base_repo();
@@ -1985,7 +1985,7 @@ mod tests {
         assert_eq!(dp.add_doc(a).unwrap().status, "written");
     }
 
-    /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る（#78）。
+    /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る。
     /// Windows・macOS では loose ref のフォルダが同じになり、相手のブランチを自分のブランチと取り違える
     #[test]
     fn write_refuses_when_origin_has_namespace_differing_only_in_case() {
@@ -2022,7 +2022,7 @@ mod tests {
         assert!(!heads.contains("refs/heads/docs+/Test-User/"), "{heads}");
     }
 
-    /// origin に届かないときも、前に fetch した ref に大文字小文字だけ違う名前空間があれば止める（#78）
+    /// origin に届かないときも、前に fetch した ref に大文字小文字だけ違う名前空間があれば止める
     #[test]
     fn write_refuses_offline_when_fetched_refs_have_namespace_differing_only_in_case() {
         let repo = base_repo();
