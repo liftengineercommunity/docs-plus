@@ -23,6 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -163,35 +164,26 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     Ok(d)
 }
 
-/// 表示できない文字（制御文字・書式文字（Unicode の Cf。文字の向きを変える文字・ゼロ幅の文字・
-/// ZWJ・タグ文字・ソフトハイフン・U+FEFF など）・行区切りと段落区切り）を `\u{..}` の見える形に
-/// する。共有の設定に書いた ESC などで読み込んだ人の端末を操作させず、U+202E などで実際と違う値に
-/// 見せないため、`clean_dir` がエラーに出す値に使う。濁点を分けた形（NFD）の日本語や異体字セレクタ
-/// などの結合文字は、断られた値を読めるよう、そのまま出す（`char::escape_debug` は結合文字も
-/// `\u{..}` にするので使わない）。`"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、
-/// そのまま出す（そのため、`\u{1b}` と文字で書いた値と ESC を含む値は同じに見える。どちらも断る値
-/// なので、読みやすさを選んだ）
+/// 表示できない文字を `\u{..}` の見える形にする。共有の設定に書いた ESC などで読み込んだ人の
+/// 端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` がエラーに出す値に使う。
+/// 対象は次のとおり。
+/// - 結合文字（一般カテゴリが Mn・Me）はそのまま出す。濁点を分けた形（NFD）の日本語や異体字
+///   セレクタなどを、断られた値として読めるようにするため
+/// - 書式文字（Cf。文字の向きを変える文字・ゼロ幅の文字・ZWJ・タグ文字・ソフトハイフン・U+FEFF など）は
+///   必ず `\u{..}` にする（`char::escape_debug` が `\u{..}` にしない文字も含む）
+/// - `"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、そのまま出す（そのため、`\u{1b}` と
+///   文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、読みやすさを選んだ）
+/// - それ以外は `char::escape_debug` と同じ（制御文字・全角空白・NBSP・私用領域・未割り当てなども
+///   `\u{..}` になる）
 fn escape_hidden(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            if is_hidden(c) {
-                c.escape_debug().to_string()
-            } else {
-                c.to_string()
-            }
+        .map(|c| match get_general_category(c) {
+            _ if matches!(c, '"' | '\'' | '\\') => c.to_string(),
+            GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark => c.to_string(),
+            GeneralCategory::Format => c.escape_unicode().to_string(),
+            _ => c.escape_debug().to_string(),
         })
         .collect()
-}
-
-/// `escape_hidden` が見える形にする文字か。Cf は標準ライブラリに判定が無いので、Unicode の
-/// 一覧（DerivedGeneralCategory）の範囲を書く。
-fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c as u32,
-            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
-            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-            | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
@@ -446,6 +438,64 @@ mod tests {
         .unwrap()
     }
 
+    /// 全文字で、`escape_hidden` と `char::escape_debug` の違いが 2 種類だけ（結合文字 Mn・Me をそのまま
+    /// 出す・Cf を必ず `\u{..}` にする）で、引用符とバックスラッシュはそのまま出すことを確かめる
+    #[test]
+    fn escape_hidden_differs_from_escape_debug_only_for_combining_and_format_chars() {
+        let mut combining = 0;
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let out = escape_hidden(&c.to_string());
+            let debug = c.escape_debug().to_string();
+            let raw = c.to_string();
+            let category = get_general_category(c);
+            if matches!(c, '"' | '\'' | '\\') {
+                assert_eq!(out, raw, "{c:?}");
+            } else if out == debug {
+                // `char::escape_debug` と同じ。そのまま出す文字に、Cf も結合文字も無い
+                assert!(
+                    debug != raw
+                        || !matches!(
+                            category,
+                            GeneralCategory::Format
+                                | GeneralCategory::NonspacingMark
+                                | GeneralCategory::EnclosingMark
+                        )
+                        || c.is_ascii(),
+                    "{c:?}"
+                );
+            } else if out == raw {
+                // 標準が `\u{..}` にするのにそのまま出す文字は、結合文字（Mn・Me）だけ
+                assert!(debug.starts_with("\\u{"), "{c:?}");
+                assert!(
+                    matches!(
+                        category,
+                        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+                    ),
+                    "{c:?}"
+                );
+                combining += 1;
+            } else {
+                // 標準がそのまま出すのに `\u{..}` にする文字は、Cf だけ（今の標準は Cf も `\u{..}` にするので
+                // 該当は無いが、標準の版が変わっても Cf は `\u{..}` のままにする）
+                assert_eq!(debug, raw, "{c:?}");
+                assert_eq!(out, c.escape_unicode().to_string(), "{c:?}");
+                assert_eq!(category, GeneralCategory::Format, "{c:?}");
+            }
+            // Cf は必ず `\u{..}`、全角空白・NBSP・私用領域・未割り当ては標準と同じに `\u{..}`
+            if category == GeneralCategory::Format {
+                assert!(out.starts_with("\\u{"), "{c:?}");
+            }
+        }
+        // 判定が空振りしていない
+        assert!(combining > 1000, "{combining}");
+        for c in [
+            '\u{3000}', '\u{a0}', '\u{3164}', '\u{115f}', '\u{1160}', '\u{ffa0}', '\u{e000}',
+            '\u{378}',
+        ] {
+            assert!(escape_hidden(&c.to_string()).starts_with("\\u{"), "{c:?}");
+        }
+    }
+
     #[test]
     fn detects_docs_dir_and_branch() {
         let repo = TestRepo::new();
@@ -578,6 +628,9 @@ mod tests {
             ("a:b\u{2028}c", CHARS),
             ("a:b\u{2060}c\u{e0061}\u{ad}", CHARS),
             ("a:b\u{200d}\u{feff}c", CHARS),
+            ("a:b\u{3164}", CHARS),
+            ("a:b\u{a0}", CHARS),
+            ("a:b\u{e000}", CHARS),
             ("設計/カ\u{3099}イト\u{3099}.", ENDS),
             ("a:メモ\u{fe0f}", CHARS),
             ("con.\u{202e}x", RESERVED),
@@ -612,7 +665,7 @@ mod tests {
             // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
             // 表示できない文字を見える形にして出す（設定に書いた ESC などで端末を操作させない・
             // 実際と違う値に見せない）
-            const HIDDEN: [(char, &str); 11] = [
+            const HIDDEN: [(char, &str); 14] = [
                 ('\u{1}', "\\u{1}"),
                 ('\t', "\\t"),
                 ('\u{1b}', "\\u{1b}"),
@@ -624,6 +677,9 @@ mod tests {
                 ('\u{ad}', "\\u{ad}"),
                 ('\u{200d}', "\\u{200d}"),
                 ('\u{feff}', "\\u{feff}"),
+                ('\u{3164}', "\\u{3164}"),
+                ('\u{a0}', "\\u{a0}"),
+                ('\u{e000}', "\\u{e000}"),
             ];
             assert!(
                 !e.message.contains(|c| HIDDEN.iter().any(|(h, _)| *h == c)),
