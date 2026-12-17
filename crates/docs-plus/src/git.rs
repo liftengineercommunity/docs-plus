@@ -70,10 +70,20 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// 時間切れのエラーの文言に入れる印。`is_timeout` で見分ける。
+const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
+
+/// `push`・`fetch_branch` が時間切れで止められたときのエラーか（同じ原因で続けて試しても、
+/// ロックを持ったまま待つ時間が増えるだけなので、呼び出し側はやり直さない）。
+pub fn is_timeout(e: &Error) -> bool {
+    e.message.contains(TIMED_OUT_MARK)
+}
+
 /// `child` が終わるのを `timeout` まで待つ。`poll` は `Child::try_wait`（テストで失敗を差し込める）。
 /// 時間切れのときと、`poll` が Err を返したときは、子を孫ごと止めてから Err を返す。
 fn wait_with_timeout(
     child: &mut Child,
+    what: &str,
     timeout: Duration,
     mut poll: impl FnMut(&mut Child) -> std::io::Result<Option<std::process::ExitStatus>>,
 ) -> Result<std::process::ExitStatus> {
@@ -86,7 +96,7 @@ fn wait_with_timeout(
                 kill_tree(child);
                 return Err(Error::new(
                     Code::Git,
-                    format!("git push の終了を確かめられなかったため止めました: {e}"),
+                    format!("{what} の終了を確かめられなかったため止めました: {e}"),
                 ));
             }
         }
@@ -95,7 +105,7 @@ fn wait_with_timeout(
             return Err(Error::new(
                 Code::Git,
                 format!(
-                    "git push が {} 秒以内に終わらなかったため止めました（認証の入力待ち・pre-push フック・ネットワークの可能性があります）",
+                    "{what} が {} {TIMED_OUT_MARK}ため止めました（認証の入力待ち・pre-push フック・ネットワークの可能性があります）",
                     timeout.as_secs_f32()
                 ),
             ));
@@ -179,7 +189,7 @@ fn batch_ssh_command(
 /// push の失敗の文言に、認証が通らなかったときの次の手順を足す（該当しなければそのまま）。
 fn with_auth_hint(message: String) -> String {
     let lower = message.to_lowercase();
-    let auth = lower.contains("permission denied (")
+    let auth = lower.contains("permission denied (publickey")
         || lower.contains("host key verification failed")
         || lower.contains("terminal prompts disabled")
         || lower.contains("could not read username")
@@ -557,8 +567,16 @@ impl Git {
         refspec: &str,
         timeout: Duration,
     ) -> Result<()> {
-        let args = ["push", "--quiet", remote, refspec];
+        self.run_network(&["push", "--quiet", remote, refspec], timeout)
+    }
+
+    /// ネットワークに出る git（push・fetch）を、対話させず、`timeout` までで動かす。
+    /// 起動するときは自分のプロセスグループの長にし、超えたら孫（フック・remote helper）ごと止める。
+    /// どれも書き込みのロックを持ったまま呼ばれるので、止まったままにしない。
+    fn run_network(&self, args: &[&str], timeout: Duration) -> Result<()> {
+        let what = format!("git {}", args[0]);
         let mut c = self.command();
+        // `credential.interactive` は Git Credential Manager の設定（素の git は `GIT_TERMINAL_PROMPT=0` で止まる）
         c.args(["-c", "credential.interactive=never"]);
         c.args(args);
         c.env("GCM_INTERACTIVE", "never");
@@ -589,18 +607,18 @@ impl Git {
             let mut sink = Vec::new();
             let _ = out_pipe.read_to_end(&mut sink);
         });
-        let status = wait_with_timeout(&mut child, timeout, Child::try_wait)?;
+        let status = wait_with_timeout(&mut child, &what, timeout, Child::try_wait)?;
         if !status.success() {
             let Ok(stderr) = rx.recv_timeout(PUSH_STDERR_WAIT) else {
                 return Err(Error::new(
                     Code::Git,
                     format!(
-                        "git push に失敗しました（{status}）。理由を受け取れませんでした（フックが起こしたプロセスが出力を持ったままの可能性があります）。\
-                         pre-push フックを確かめるか、git push を手で実行して理由を見てください"
+                        "{what} に失敗しました（{status}）。理由を受け取れませんでした（フックが起こしたプロセスが出力を持ったままの可能性があります）。\
+                         フックを確かめるか、{what} を手で実行して理由を見てください"
                     ),
                 ));
             };
-            let mut e = git_error(&args, &stderr);
+            let mut e = git_error(args, &stderr);
             e.message = with_auth_hint(e.message);
             return Err(e);
         }
@@ -619,14 +637,8 @@ impl Git {
     /// `remote` の `branch` だけを `refs/remotes/<remote>/<branch>` に取り込む。
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<()> {
         let spec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        // push のあとの取り込みも、パスフレーズを待たない（`push` と同じ）
-        let ssh = self.noninteractive_ssh_command();
-        let envs: Vec<(&str, &OsStr)> = ssh
-            .iter()
-            .map(|c| ("GIT_SSH_COMMAND", OsStr::new(c.as_str())))
-            .collect();
-        self.run_with(&["fetch", "--quiet", remote, &spec], None, &envs)?;
-        Ok(())
+        // push のあとの取り込み。push と同じ理由で、対話させず時間も区切る
+        self.run_network(&["fetch", "--quiet", remote, &spec], PUSH_TIMEOUT)
     }
 
     /// `remote` の URL。
@@ -859,6 +871,7 @@ mod tests {
             start.elapsed()
         );
         assert!(e.message.contains("終わらなかった"), "{}", e.message);
+        assert!(is_timeout(&e));
         // フックが無ければ普通に通る
         std::fs::remove_file(repo.clone.join(".git").join("hooks").join("pre-push")).unwrap();
         git.push_with_timeout("origin", "HEAD:refs/heads/fast", Duration::from_secs(30))
@@ -908,7 +921,7 @@ mod tests {
         spawn_in_own_group(&mut c);
         let mut child = c.spawn().unwrap();
         let start = Instant::now();
-        let e = wait_with_timeout(&mut child, Duration::from_secs(30), |_| {
+        let e = wait_with_timeout(&mut child, "git push", Duration::from_secs(30), |_| {
             Err(std::io::Error::other("try_wait が失敗した"))
         })
         .unwrap_err();
@@ -1297,6 +1310,9 @@ mod tests {
         let hinted = with_auth_hint("git@host: Permission denied (publickey).".to_string());
         assert!(hinted.contains("ssh-add"), "{hinted}");
         assert!(hinted.contains("ホストの鍵"), "{hinted}");
+        // フックやブランチ保護の「権限がない」は ssh の認証ではないので、案内を足さない
+        let protected = "remote: Permission denied (protected branch)".to_string();
+        assert_eq!(with_auth_hint(protected.clone()), protected);
         assert!(hinted.contains("Permission denied"), "{hinted}");
         let plain = "remote: hook declined".to_string();
         assert_eq!(with_auth_hint(plain.clone()), plain);

@@ -433,8 +433,11 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
                 });
             }
             Err(e) => {
+                // 時間切れのときは、やり直さない（やり直しても同じ理由で止まり、ロックを持つ時間が
+                // 60 秒ずつ増えて、ロックが古いとみなされる 5 分に近づくため）。次の機会に送り直す
+                let timed_out = crate::git::is_timeout(&e);
                 last_error = e.message;
-                if attempt == PUSH_ATTEMPTS {
+                if timed_out || attempt == PUSH_ATTEMPTS {
                     break;
                 }
                 if let Err(fe) = git.fetch_branch(REMOTE, public) {
