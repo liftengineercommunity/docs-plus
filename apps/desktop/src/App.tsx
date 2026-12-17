@@ -299,7 +299,7 @@ export default function App() {
               onChange={(event) => setFilters({ ...filters, tag: event.currentTarget.value })}>
               <option value="">すべて</option>
               {facets?.tags.map((tag) => {
-                // 選んだときに出る件数とそろえる
+                // 「archived も含める」の有無とそろえる（フォルダの絞り込みは件数に入れない）
                 const count = tag.count + (filters.include_archived ? tag.archived : 0);
                 return <option key={tag.name} value={tag.name}>{tag.name}（{count}）</option>;
               })}
