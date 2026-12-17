@@ -325,7 +325,7 @@ impl Config {
                 clean_dir(d).map_err(|e| {
                     Error::new(
                         e.code,
-                        format!("{dirs_file} の `[docs] dirs`: {}", e.message),
+                        format!("リポジトリの {dirs_file} の `[docs] dirs`: {}", e.message),
                     )
                 })
             })
@@ -547,6 +547,7 @@ mod tests {
             ("com\u{b3}.x", RESERVED),
             ("a:b", CHARS),
             ("docs/C:/x", CHARS),
+            ("C:docs", CHARS),
             ("docs/a<b", CHARS),
             ("a>b", CHARS),
             ("a\"b", CHARS),
@@ -591,7 +592,7 @@ mod tests {
             // どのファイルを直せばよいか分かるように、設定ファイルの名前を前に付ける
             assert!(
                 e.message
-                    .starts_with(&format!("{CONFIG_FILE} の `[docs] dirs`: ")),
+                    .starts_with(&format!("リポジトリの {CONFIG_FILE} の `[docs] dirs`: ")),
                 "{dir:?}: {e}"
             );
             // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
@@ -626,6 +627,9 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
+            // 引数の値なので、設定ファイルの名前は付けない
+            assert!(e.message.starts_with("文書フォルダ"), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
         }
         // ドライブ名付きの絶対パスとドライブそのもの（Windows で絶対パスを渡したとき）は、
         // `:` を消せではなく相対パスにするよう伝える。どの OS でも同じ理由で断る
@@ -702,7 +706,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 e.message,
-                ".docs-plus/config.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません（`aux`。\
+                "リポジトリの .docs-plus/config.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません（`aux`。\
                  CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、\
                  大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: aux"
             );
@@ -719,7 +723,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             e.message,
-            ".docs-plus/config.local.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません\
+            "リポジトリの .docs-plus/config.local.toml の `[docs] dirs`: 文書フォルダに Windows の予約名は使えません\
              （`con.\\u{202e}x`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・COM¹〜COM³・LPT¹〜LPT³・\
              CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）\
              : docs/con.\\u{202e}x"
