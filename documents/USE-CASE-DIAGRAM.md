@@ -28,7 +28,7 @@ Mermaid にはユースケース図の専用記法が無いため、flowchart �
 | 色 | 区分 |
 |---|---|
 | 白 | SPEC の Phase 1（ハッカソンで作る） |
-| 青 | モックの画面で追加したもの（SPEC_DIFF の A。採否は未定） |
+| 青 | 人間向けの画面で追加したもの（SPEC_DIFF の A。採否は SPEC_DIFF E で決定済み。採らなかった受け箱・通知は描かない） |
 | 灰・破線 | SPEC の Phase 2 |
 | 橙 | analytics（採用済み。OPEN_DECISIONS #9。SPEC 5.2 の関連度に行動の値の倍率を掛ける） |
 | 緑 | GitHub 上の操作（docs+ の機能ではない） |
@@ -67,7 +67,6 @@ flowchart LR
     U_status(["状態を確認する"])
     U_write(["文書を作成・更新・削除する"])
     U_detect(["変更を検知する"])
-    U_inbox(["受け箱・通知を確認する"])
     U_sync(["変更を取り込む"])
     U_audit(["作法を監査する"])
     U_health(["定期健診をする"])
@@ -83,7 +82,6 @@ flowchart LR
   USER -->|"CLI"| U_init
   USER -->|"検索コマンド・画面"| U_search
   USER -->|"画面"| U_status
-  USER -->|"画面"| U_inbox
   USER -->|"承認（AI クライアント上で）"| U_sync
   USER -->|"CLI・画面"| U_audit
   USER -->|"依頼"| U_health
@@ -93,7 +91,6 @@ flowchart LR
   AI -->|"search / list / get"| U_search
   AI -->|"status"| U_status
   AI -->|"add / update / delete"| U_write
-  AI -->|"list_changes"| U_inbox
   AI -->|"sync"| U_sync
   AI --> U_health
   TIMER --> U_detect
@@ -119,13 +116,12 @@ flowchart LR
   class USER,REVIEWER,CI,AI,GH actor
   class TIMER actor
   class U_init,U_search,U_status,U_write,U_detect,U_sync,U_audit uc
-  class U_inbox uc
   class U_health p2
   class U_analytics plan
   class G_pr ext
 ```
 
-- 「受け箱・通知を確認する」は、受け箱（SPEC）と通知（画面で追加）の両方を含むため白にしています。内訳の色分けは第5章を見てください。
+- 受け箱と通知はやめました（OPEN_DECISIONS #21・SPEC_DIFF A-3）。origin の先行や自分の変更の stage は、「状態を確認する」（`status`）でその場で伝えます。
 - 時間（`docs+ watch`）は Phase 2 の常駐役です。Phase 1 は lazy fetch だけで検知を成り立たせます（SPEC 5.4）。
 
 ---
@@ -323,13 +319,9 @@ flowchart LR
 
   subgraph SYS["docs+（各メンバーのローカル）"]
     D1(["変更を検知する（fetch）"])
-    D2(["受け箱に記録する<br/>（ブランチ＋先頭コミット）"])
+    D2(["origin の先行を数える<br/>（origin_ahead）"])
     D3(["マージ済みかを内容で判定する"])
-    D4(["未取り込みの変更と<br/>自分の変更の stage を一覧する"])
-    N1(["通知を見る・既読にする"])
-    N2(["受け箱を見る"])
-    N3(["受け箱の件を既読・無視にする"])
-    N4(["変更の内容を見る"])
+    D4(["origin の先行と<br/>自分の変更の stage を確かめる"])
     N5(["古くなっていないか<br/>確認が要る文書を見る"])
     N6(["取り込み待ちと事前チェックを見る"])
     Y1(["変更を取り込む（sync）"])
@@ -339,21 +331,18 @@ flowchart LR
   end
 
   AI -->|"lazy fetch"| D1
-  USER -->|"画面の起動時・今すぐ fetch"| D1
+  USER -->|"画面の起動時"| D1
   TIMER -->|"常駐"| D1
-  AI -->|"list_changes"| D4
-  USER -->|"画面"| N1
-  USER -->|"画面"| N2
+  AI -->|"status"| D4
+  USER -->|"画面"| D4
+  USER -->|"画面"| N5
   USER -->|"画面"| N6
   AI -->|"sync"| Y1
   USER -->|"承認（AI クライアント上で）"| Y1
 
-  D1 -.->|"«include»"| D2
-  D1 -.->|"«include»"| D3
-  N3 -.->|"«extend»"| N2
-  N4 -.->|"«extend»"| N1
-  N4 -.->|"«extend»"| N2
-  N5 -.->|"«extend»"| N4
+  D4 -.->|"«include»"| D2
+  D4 -.->|"«include»"| D3
+  N6 -.->|"«include»"| Y3
   Y1 -.->|"«include»"| Y2
   Y3 -.->|"«extend»"| Y1
   Y4 -.->|"«extend»"| Y1
@@ -368,13 +357,14 @@ flowchart LR
   class AI,USER,GH actor
   class TIMER p2
   class D1,D2,D3,D4,Y1,Y2,Y3,Y4 uc
-  class N1,N2,N3,N4,N5,N6 screen
+  class N5,N6 screen
 ```
 
-- 取り込みの流れ: AI が受け箱を見て概要を示す → 人間が承認する → AI が `sync` を実行する（SPEC 5.5）。画面の「取り込み」は見るだけで、取り込みの操作はできません（SPEC_DIFF A-7）。
-- 画面からの fetch（起動時・今すぐ）は SPEC_DIFF A-2 の追加です。受け箱の既読・無視、通知の既読は、ローカルの状態データを変えるだけで、文書と作業ツリーには触りません。
+- 取り込みの流れ: AI が `status` の `origin_ahead` で先行を伝える → 人間が承認する → AI が `sync` を実行する（SPEC 5.5）。画面の「取り込み」は事前チェック（dry_run）と変わった文書を見せるだけで、取り込みの操作はできません（SPEC_DIFF A-7）。
+- 変更の概要は記録しません。origin の先行は、呼ばれたときに git から数えます（DB_DESIGN の Fetch）。
+- 画面の起動時の fetch は SPEC_DIFF A-2 の追加です。ウィンドウに戻ったときは、読む操作と同じ lazy fetch です。
 - 「時間（docs+ watch）」は Phase 2 です（灰色の破線）。
-- 「受け箱を見る」は SPEC の受け箱を画面に出したもの、「通知」は画面で追加した出来事の履歴です（SPEC_DIFF A-3）。
+- 受け箱と通知はやめました（OPEN_DECISIONS #21・SPEC_DIFF A-3）。
 - 「古くなっていないか確認が要る文書」は、Phase 2 の健診の対象の絞り込みを、一覧を出すだけの形で前倒ししたものです（SPEC_DIFF A-5）。
 
 ---
@@ -503,7 +493,7 @@ flowchart LR
 | # | 論点 | 図での扱い |
 |---|---|---|
 | 1 | 定期健診（Phase 2）の起動方法が SPEC に無い | 人間が AI クライアントに依頼し、AI が MCP 経由で行う |
-| 2 | SPEC_DIFF は画面を「人間が見るだけ」としているが、モックでは受け箱の既読・無視、今すぐ fetch、監査の実行、通知の既読ができる | 「見るだけ」を「文書と作業ツリーを変えない」と解釈し、ローカルの状態だけを変えるこれらの操作もユースケースとして描く |
+| 2 | SPEC_DIFF は画面を「人間が見るだけ」としているが、画面からも監査の実行・取り込みの事前チェック（fetch する）ができ、スターと検索の記録はローカルに書く（SPEC_DIFF A-1） | 「見るだけ」を「文書・作業ツリー・公開ブランチを変えない」と解釈し、これらもユースケースとして描く |
 | 3 | analytics は検索の順位を変える（SPEC 5.2 の関連度に倍率を掛ける） | 採用済み（OPEN_DECISIONS #9）だが、出どころが分かるよう橙色で区別する |
 | 4 | レビュアーによる PR のレビュー・マージは docs+ の機能ではない | docs+ の境界の外に「GitHub 上の操作」として描く |
 | 5 | 人間と AI クライアントの会話（依頼・承認）は docs+ の外で起きる | 人間からユースケースへの線に「依頼」「承認（AI クライアント上で）」と書いて表す |
