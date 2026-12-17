@@ -23,9 +23,11 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
@@ -189,24 +191,28 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     Ok(d)
 }
 
-/// 表示できない文字（制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなど、std の
-/// `char::escape_debug` が `\u{..}` にする文字）を見える形にする。共有の設定に書いた ESC などで
-/// 読み込んだ人の端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` が
-/// エラーに出す値に使う。`"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、そのまま出す
-/// （そのため、`\u{1b}` と文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、
-/// 読みやすさを選んだ）
+/// 表示できない文字を `\u{..}` の見える形にする。共有の設定に書いた ESC などで読み込んだ人の
+/// 端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` がエラーに出す値に使う。
+/// 対象は次のとおり。
+/// - 結合文字（一般カテゴリが Mn・Me）はそのまま出す。濁点を分けた形（NFD）の日本語や異体字
+///   セレクタなどを、断られた値として読めるようにするため
+/// - 書式文字（Cf。文字の向きを変える文字・ゼロ幅の文字・ZWJ・タグ文字・ソフトハイフン・U+FEFF など）は
+///   `char::escape_debug` に任せず `escape_unicode` で必ず `\u{..}` にする（Rust の版が変わっても、Cf を
+///   必ず見える形にするため）
+/// - `"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、そのまま出す（そのため、`\u{1b}` と
+///   文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、読みやすさを選んだ）
+/// - それ以外は `char::escape_debug` と同じ（制御文字・全角空白・NBSP・私用領域・未割り当てなども
+///   `\u{..}` になる）
 fn escape_hidden(s: &str) -> String {
     s.chars()
-        .map(|c| match c {
-            '"' | '\'' | '\\' => c.to_string(),
+        .map(|c| match get_general_category(c) {
+            _ if matches!(c, '"' | '\'' | '\\') => c.to_string(),
+            GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark => c.to_string(),
+            GeneralCategory::Format => c.escape_unicode().to_string(),
             _ => c.escape_debug().to_string(),
         })
         .collect()
 }
-
-/// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
-/// 制御文字（別の理由で断る）を除いたもの。
-const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
 /// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
 /// （`.GIT`・`.git.` など）は `clean_dir` が `.` で始まる区切りとして断るので、それ以外の次の 2 つ。
@@ -235,31 +241,6 @@ const HFS_IGNORABLE_CHARS: [char; 16] = [
     '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
     '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
 ];
-
-/// パスの区切り 1 つ（そのまま渡す）が、Windows の予約名か。最初の `.` より前から後ろの空白を
-/// 落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`LPT0`〜`LPT9`・`COM¹`〜`COM³`・
-/// `LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
-/// Windows は名前の後ろの空白を無視するので、`con ` も `con .x` も `CON` に当たる。
-/// 範囲は #69（`paths.rs` の同名の関数）にそろえた。git for Windows（2.55.0.windows.5）が index に
-/// 入れるのを拒む名前に、Microsoft の文書が予約名とする `COM0` と、index には入るが checkout で
-/// フォルダを作れない上付き数字（¹²³）を足したもの。
-fn is_windows_reserved_part(part: &str) -> bool {
-    let base = part.split('.').next().unwrap_or_default();
-    // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
-    matches!(
-        base.trim_end_matches(' ').to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | b"CONIN$"
-            | b"CONOUT$"
-            | [b'C', b'O', b'M', b'0'..=b'9']
-            | [b'L', b'P', b'T', b'0'..=b'9']
-            | [b'C', b'O', b'M', 0xC2, 0xB9 | 0xB2 | 0xB3]
-            | [b'L', b'P', b'T', 0xC2, 0xB9 | 0xB2 | 0xB3]
-    )
-}
 
 /// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
 /// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
@@ -484,6 +465,64 @@ mod tests {
         .unwrap()
     }
 
+    /// 全文字で、`escape_hidden` と `char::escape_debug` の違いが 2 種類だけ（結合文字 Mn・Me をそのまま
+    /// 出す・Cf を必ず `\u{..}` にする）で、引用符とバックスラッシュはそのまま出すことを確かめる
+    #[test]
+    fn escape_hidden_differs_from_escape_debug_only_for_combining_and_format_chars() {
+        let mut combining = 0;
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let out = escape_hidden(&c.to_string());
+            let debug = c.escape_debug().to_string();
+            let raw = c.to_string();
+            let category = get_general_category(c);
+            if matches!(c, '"' | '\'' | '\\') {
+                assert_eq!(out, raw, "{c:?}");
+            } else if out == debug {
+                // `char::escape_debug` と同じ。そのまま出す文字に、Cf も結合文字も無い
+                assert!(
+                    debug != raw
+                        || !matches!(
+                            category,
+                            GeneralCategory::Format
+                                | GeneralCategory::NonspacingMark
+                                | GeneralCategory::EnclosingMark
+                        )
+                        || c.is_ascii(),
+                    "{c:?}"
+                );
+            } else if out == raw {
+                // 標準が `\u{..}` にするのにそのまま出す文字は、結合文字（Mn・Me）だけ
+                assert!(debug.starts_with("\\u{"), "{c:?}");
+                assert!(
+                    matches!(
+                        category,
+                        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+                    ),
+                    "{c:?}"
+                );
+                combining += 1;
+            } else {
+                // 標準がそのまま出す文字を `\u{..}` にするのは、Cf だけ（標準の版が変わって、標準が Cf を
+                // そのまま出すようになっても、`\u{..}` にする）
+                assert_eq!(debug, raw, "{c:?}");
+                assert_eq!(out, c.escape_unicode().to_string(), "{c:?}");
+                assert_eq!(category, GeneralCategory::Format, "{c:?}");
+            }
+            // Cf は必ず `\u{..}`、全角空白・NBSP・私用領域・未割り当ては標準と同じに `\u{..}`
+            if category == GeneralCategory::Format {
+                assert!(out.starts_with("\\u{"), "{c:?}");
+            }
+        }
+        // 判定が空振りしていない
+        assert!(combining > 1000, "{combining}");
+        for c in [
+            '\u{3000}', '\u{a0}', '\u{3164}', '\u{115f}', '\u{1160}', '\u{ffa0}', '\u{e000}',
+            '\u{378}',
+        ] {
+            assert!(escape_hidden(&c.to_string()).starts_with("\\u{"), "{c:?}");
+        }
+    }
+
     #[test]
     fn detects_docs_dir_and_branch() {
         let repo = TestRepo::new();
@@ -615,6 +654,12 @@ mod tests {
             ("a:b\u{200b}", CHARS),
             ("a:b\u{2028}c", CHARS),
             ("a:b\u{2060}c\u{e0061}\u{ad}", CHARS),
+            ("a:b\u{200d}\u{feff}c", CHARS),
+            ("a:b\u{3164}", CHARS),
+            ("a:b\u{a0}", CHARS),
+            ("a:b\u{e000}", CHARS),
+            ("設計/カ\u{3099}イト\u{3099}.", ENDS),
+            ("a:メモ\u{fe0f}", CHARS),
             ("con.\u{202e}x", RESERVED),
             ("a\u{202e}b./x", ENDS),
         ];
@@ -647,7 +692,7 @@ mod tests {
             // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
             // 表示できない文字を見える形にして出す（設定に書いた ESC などで端末を操作させない・
             // 実際と違う値に見せない）
-            const HIDDEN: [(char, &str); 9] = [
+            const HIDDEN: [(char, &str); 14] = [
                 ('\u{1}', "\\u{1}"),
                 ('\t', "\\t"),
                 ('\u{1b}', "\\u{1b}"),
@@ -657,6 +702,11 @@ mod tests {
                 ('\u{2060}', "\\u{2060}"),
                 ('\u{e0061}', "\\u{e0061}"),
                 ('\u{ad}', "\\u{ad}"),
+                ('\u{200d}', "\\u{200d}"),
+                ('\u{feff}', "\\u{feff}"),
+                ('\u{3164}', "\\u{3164}"),
+                ('\u{a0}', "\\u{a0}"),
+                ('\u{e000}', "\\u{e000}"),
             ];
             assert!(
                 !e.message.contains(|c| HIDDEN.iter().any(|(h, _)| *h == c)),
@@ -876,35 +926,6 @@ mod tests {
              CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）\
              : docs/con.\\u{202e}x"
         );
-    }
-
-    /// 予約名の判定は区切りをそのまま受け取り、`.` より前の後ろの空白も関数の中で落とす
-    /// （呼び出し側で切り出さなくても `con ` が `CON` に当たる）
-    #[test]
-    fn windows_reserved_part_ignores_trailing_spaces_and_extension() {
-        for part in [
-            "con",
-            "con ",
-            "con .x",
-            "CON.txt",
-            "COM0",
-            "lpt0 .x",
-            "COM\u{b9}",
-            "lpt\u{b3}.md",
-        ] {
-            assert!(is_windows_reserved_part(part), "{part:?}");
-        }
-        for part in [
-            "console",
-            " con",
-            "com",
-            "COM10",
-            "lpt10",
-            "com\u{b9}0",
-            "con_",
-        ] {
-            assert!(!is_windows_reserved_part(part), "{part:?}");
-        }
     }
 
     #[test]

@@ -1,3 +1,11 @@
+---
+title: docs+ 第3正規形の表
+tags: [docs+, 経緯, db]
+summary: 文書のデータを第3正規形にした初期の検討。今の論理モデルは DB_DESIGN.md。
+status: archived
+related: [DB_DESIGN.md]
+---
+
 # docs+ 第3正規形の表
 
 > **初期の検討です。今の正ではありません。** docs+ は利用者・ロールの表を持たず、文書は git から毎回索引を作ります。今の文書と索引の論理モデルは、[DB_DESIGN.md](DB_DESIGN.md) の「文書と索引の論理モデル」を見てください。

@@ -430,10 +430,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
-            // 閉じる前に、ロックが取れず保留になっていた記録を書く（best effort）
+            // 終わるとき、(1) 起動時の fetch のあとに別スレッドで始めた検索の記録の push を待ち
+            //     （DocsPlus は落とされないので、途中で切られると書き込みのロックのファイルが残るため）、
+            // (2) ロックが取れず保留になっていた記録を書く（best effort）。
+            // push を先に待つのは、push がロックを持っている間に (2) を始めると、ロックの待ち時間を使い切って書けないため
             if let tauri::RunEvent::Exit = event
                 && let Ok(core) = &app.state::<DesktopCore>().0
             {
+                core.wait_background_push();
                 flush_deferred_records(core, EXIT_RECORD_WAIT);
             }
         });

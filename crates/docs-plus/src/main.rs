@@ -337,6 +337,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // 結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
             // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
             // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
+            // lazy fetch が別スレッドで始めた記録の push がロックを持っていると、記録が保留になったまま
+            // 終わってしまうので、先に push が終わるのを待つ（結果はもう出してある）。
+            dp.wait_background_push();
             let now = docs_plus::state::now_ms();
             let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
             if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
