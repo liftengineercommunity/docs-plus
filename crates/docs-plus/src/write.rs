@@ -712,62 +712,45 @@ impl DocsPlus {
         Ok(())
     }
 
-    /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）があれば、
-    /// 書く前に止める（#78）。
+    /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
+    /// origin にあれば、書く前に止める（#78）。
     ///
     /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、git の loose ref の
     /// フォルダが同じになる。そのため相手のブランチを自分のブランチとして読んで積み増したり
-    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。origin の名前空間は、fetch で
-    /// 覚えたもの（`remember_origin_namespaces`）と、前に fetch した ref の一覧の両方で確かめる。
-    /// ローカルのブランチは、大文字小文字を区別しないファイルシステム（`core.ignorecase`）でだけ確かめる。
+    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。
+    ///
+    /// origin の名前空間は、fetch で覚えたもの（`remember_origin_namespaces`。綴りが正確）で確かめる。
+    /// まだ覚えていない（docs+ の fetch が一度も origin に届いていない）ときだけ、前に fetch した ref の
+    /// 一覧で確かめる。一覧の名前は先にできたフォルダの綴りに引きずられ、自分の ref が相手の綴りで
+    /// 見えることもあるので、覚えた名前があればそちらを優先する。
     fn check_namespace_case(&self) -> Result<()> {
         let git = &self.cfg.git;
         let slug = user_slug(&self.cfg.user);
-        let remote_prefix = format!("refs/remotes/{REMOTE}/docs+/");
-        let mut remote: Vec<String> = git
-            .text(&["for-each-ref", "--format=%(refname)", &remote_prefix])?
-            .lines()
-            .filter_map(|r| r.strip_prefix(&remote_prefix).map(str::to_string))
-            .collect();
-        if let Ok(saved) =
-            std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE))
-        {
-            remote.extend(saved.lines().map(str::to_string));
-        }
-        let found = case_variant_namespaces(&slug, remote.iter().map(String::as_str));
-        let reason = "Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします";
-        if !found.is_empty() {
-            return Err(Error::new(
-                Code::Git,
-                format!(
-                    "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。{reason}。\
-                     別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
-                     以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
-                    namespace_list(&found)
-                ),
-            ));
-        }
-        if git.config("core.ignorecase").as_deref() != Some("true") {
+        let names: Vec<String> =
+            match std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE)) {
+                Ok(saved) => saved.lines().map(str::to_string).collect(),
+                Err(_) => {
+                    let prefix = format!("refs/remotes/{REMOTE}/docs+/");
+                    git.text(&["for-each-ref", "--format=%(refname)", &prefix])?
+                        .lines()
+                        .filter_map(|r| r.strip_prefix(&prefix).map(str::to_string))
+                        .collect()
+                }
+            };
+        let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
+        if found.is_empty() {
             return Ok(());
         }
-        let local: Vec<String> = git
-            .text(&["for-each-ref", "--format=%(refname)", "refs/heads/docs+/"])?
-            .lines()
-            .filter_map(|r| r.strip_prefix("refs/heads/docs+/").map(str::to_string))
-            .collect();
-        let found = case_variant_namespaces(&slug, local.iter().map(String::as_str));
-        if !found.is_empty() {
-            return Err(Error::new(
-                Code::Git,
-                format!(
-                    "ローカルに、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} のブランチがあるので、書き込みを止めました。{reason}。\
-                     レビューのために checkout したものなど要らないブランチなら、git branch -D で消してください。\
-                     以前に自分が別の綴りで書いたものなら、.docs-plus/config.local.toml の [user] name をその綴りに戻してください",
-                    namespace_list(&found)
-                ),
-            ));
-        }
-        Ok(())
+        Err(Error::new(
+            Code::Git,
+            format!(
+                "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。\
+                 Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
+                 別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
+                 以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
+                namespace_list(&found)
+            ),
+        ))
     }
 
     /// ブランチの変更が、ローカルの公開ブランチか origin の公開ブランチのどちらかにすべて入っているか。
@@ -1978,30 +1961,28 @@ mod tests {
         assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
     }
 
-    /// 大文字小文字だけ違う名前空間のローカルのブランチは、大文字小文字を区別しないファイルシステムでだけ止め、
-    /// 消し方を添える（#78）
+    /// fetch で覚えた origin の名前があれば、ローカルの ref の一覧（フォルダの綴りに引きずられる）より
+    /// それを優先する。origin に無い綴りの ref がローカルに見えても止めない（#78）
     #[test]
-    fn local_branch_with_namespace_differing_only_in_case_blocks_only_case_insensitive_fs() {
+    fn remembered_origin_names_take_precedence_over_ref_listing() {
         let repo = base_repo();
+        let dp = open(&repo);
+        // origin には自分の綴りしか無い状態で fetch して覚える
+        dp.fetch_origin().unwrap();
+        // ローカルの一覧には、別の綴りの名前が見えている（フォルダの綴りに引きずられた自分の ref など）
         let main = git(&repo.clone, &["rev-parse", "main"]);
         git(
             &repo.clone,
-            &["update-ref", "refs/heads/docs+/test-user/review", &main],
+            &["update-ref", "refs/remotes/origin/docs+/test-user/x", &main],
         );
-        let dp = open(&repo);
-        let doc_args = || {
-            let mut a = add("spec/new.md", "決済の仕様");
-            a.tags = vec!["api".into()];
-            a.summary = "支払い".into();
-            a
-        };
-        git(&repo.clone, &["config", "core.ignorecase", "true"]);
-        let e = dp.add_doc(doc_args()).unwrap_err();
-        assert_eq!(e.code, Code::Git, "{e:?}");
-        assert!(e.message.contains("git branch -D"), "{}", e.message);
-        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
-        git(&repo.clone, &["config", "core.ignorecase", "false"]);
-        assert_eq!(dp.add_doc(doc_args()).unwrap().status, "written");
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
     }
 
     /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る（#78）。
