@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -13,10 +13,16 @@ export interface StarControl {
   setStar: (path: string, starred: boolean) => void;
 }
 
-export default function DocumentView({ path, openDocument, back, star }: {
-  path?: string; openDocument: OpenDocument; back?: () => void; star?: StarControl;
+export default function DocumentView({ path, fromQuery, openDocument, back, star }: {
+  path?: string;
+  /** 検索結果から開いたときの検索語（記録の結びつけに使う） */
+  fromQuery?: string;
+  openDocument: OpenDocument;
+  back?: () => void;
+  star?: StarControl;
 }) {
-  const response = useRequest(path ?? null, loadDocument);
+  const input = useMemo(() => (path ? { path, fromQuery } : null), [path, fromQuery]);
+  const response = useRequest(input, loadDocument);
   const result = response.status === "success" ? response.data : undefined;
   const doc = result?.docs[0];
 

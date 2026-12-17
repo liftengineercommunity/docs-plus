@@ -551,6 +551,41 @@ mark {
   align-self: auto;
 }
 
+/* 別枠: 通常の結果と区別するため、背景の面に載せる（類似と対比） */
+.also-opened {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-3) var(--space-4) var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--bg-sub);
+}
+
+.also-opened-title {
+  margin: 0;
+  font-size: var(--font-xs);
+  font-weight: 700;
+  color: var(--text-sub);
+}
+
+.also-opened ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.also-opened .pair-doc {
+  width: 100%;
+  background: var(--bg);
+}
+
+/* 行動の値で上がった文書には、何人日開かれたかを添える（なぜ上にいるかが分かるように） */
+.result-item .reads {
+  font-weight: 600;
+  color: var(--accent);
+}
+
 /* 結果の行の下段: パス・タグ・更新日を小さくまとめる */
 .result-item .doc-meta {
   color: var(--text-faint);

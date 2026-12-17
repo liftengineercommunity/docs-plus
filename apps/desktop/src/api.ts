@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type OpenDocument = (path: string) => void;
+/** 文書を右のペインで開く。検索結果から開いたなら、その検索語を渡す（検索語と結びつけて記録する） */
+export type OpenDocument = (path: string, fromQuery?: string) => void;
 
 export interface AsOf {
   commit: string | null;
@@ -67,7 +68,24 @@ export interface DocSummary {
   has_issues?: boolean;
 }
 
+/** 順位に使った行動の値（既定の順位で、記録を使ったときだけ来る） */
+export interface HitSignals {
+  /** 今回の検索語をすべて含む過去の検索から、この文書を開いた人日 */
+  query_opens: number;
+  /** 直近 30 日にこの文書を開いた人日 */
+  reads_30d: number;
+}
+
+/** 別枠: AND では当たらないが、同じ検索語で 2 人日以上開かれた文書 */
+export interface AlsoOpened {
+  path: string;
+  title: string;
+  summary: string;
+  query_opens: number;
+}
+
 export interface SearchHit extends DocSummary {
+  signals?: HitSignals;
   excerpt?: { text: string; hit: boolean }[];
 }
 
@@ -76,6 +94,8 @@ export interface SearchResult {
   has_more: boolean;
   /** 続きの位置。30 件に達したら、続きがあっても null */
   next_offset: number | null;
+  /** 別枠（最初のページだけ。無ければ来ない） */
+  also_opened?: AlsoOpened[];
 }
 
 interface ListResult {
@@ -105,6 +125,8 @@ export interface Facets {
 /** 結果の 1 ページ。検索結果も一覧も、この形にそろえて左のペインに出す */
 export interface Page {
   items: SearchHit[];
+  /** 検索の最初のページの別枠。一覧と続きのページでは空 */
+  alsoOpened: AlsoOpened[];
   hasMore: boolean;
   nextOffset: number | null;
 }
@@ -231,7 +253,12 @@ export async function searchDocuments(
   const [result] = await invoke<[SearchResult, AsOf]>("search", {
     query, filters: screenFilters(filters), offset,
   });
-  return { items: result.hits, hasMore: result.has_more, nextOffset: result.next_offset };
+  return {
+    items: result.hits,
+    alsoOpened: result.also_opened ?? [],
+    hasMore: result.has_more,
+    nextOffset: result.next_offset,
+  };
 }
 
 export async function listDocuments(
@@ -241,15 +268,16 @@ export async function listDocuments(
   const [result] = await invoke<[ListResult, AsOf]>("list_documents", {
     filters: screenFilters(filters), sort, offset,
   });
-  return { items: result.docs, hasMore: result.has_more, nextOffset: result.next_offset };
+  return { items: result.docs, alsoOpened: [], hasMore: result.has_more, nextOffset: result.next_offset };
 }
 
 export function loadFacets() {
   return invoke<Facets>("search_facets");
 }
 
-export function loadDocument(path: string) {
-  return invoke<GetResult>("get_document", { path });
+/** 文書を読む。開いた文書は閲覧として記録され、fromQuery があればその検索語と結びつく */
+export function loadDocument({ path, fromQuery }: { path: string; fromQuery?: string }) {
+  return invoke<GetResult>("get_document", { path, fromQuery: fromQuery ?? null });
 }
 
 export function loadReviewDocuments() {

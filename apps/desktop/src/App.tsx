@@ -44,9 +44,10 @@ export default function App() {
   const listing = usePaged(listingInput, listDocuments);
   const search = usePaged(searchInput, searchDocuments);
   const [listView, setListView] = useState<ListView>("results");
-  /** 右のペインで開いた文書の履歴。末尾が今開いている文書 */
-  const [docHistory, setDocHistory] = useState<string[]>([]);
-  const docPath = docHistory[docHistory.length - 1] as string | undefined;
+  /** 右のペインで開いた文書の履歴。末尾が今開いている文書。検索結果から開いたものは検索語を持つ */
+  const [docHistory, setDocHistory] = useState<{ path: string; fromQuery?: string }[]>([]);
+  const currentDoc = docHistory[docHistory.length - 1] as { path: string; fromQuery?: string } | undefined;
+  const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
 
   // 古い応答で新しい結果を上書きしないための連番
@@ -141,9 +142,9 @@ export default function App() {
     docPane.current?.scrollTo(0, 0);
   }, [docPath]);
 
-  function openDocument(path: string) {
+  function openDocument(path: string, fromQuery?: string) {
     if (path === docPath) return;
-    setDocHistory((previous) => [...previous, path]);
+    setDocHistory((previous) => [...previous, { path, fromQuery }]);
   }
 
   function goBack() {
@@ -332,7 +333,7 @@ export default function App() {
             {/* 一覧から戻ってきたときも、直前の検索結果を表示する。 */}
             <div hidden={listView !== "results"}>
               {query ? (
-                <SearchView mode="search" state={search.state} loadMore={search.loadMore}
+                <SearchView mode="search" query={query} state={search.state} loadMore={search.loadMore}
                   selectedPath={docPath} openDocument={openDocument} />
               ) : (
                 <SearchView mode="listing" state={listing.state} loadMore={listing.loadMore}
@@ -374,6 +375,7 @@ export default function App() {
             <DocumentView
               key={docPath ?? ""}
               path={docPath}
+              fromQuery={currentDoc?.fromQuery}
               openDocument={openDocument}
               back={docHistory.length > 1 ? goBack : undefined}
               star={starControl}

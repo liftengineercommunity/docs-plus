@@ -59,6 +59,8 @@ export function usePaged<Input>(
             loadingMore: false,
             page: {
               items: [...previous.page.items, ...next.items.filter((item) => !shown.has(item.path))],
+              // 別枠は最初のページのものを残す
+              alsoOpened: previous.page.alsoOpened,
               hasMore: next.hasMore,
               nextOffset: next.nextOffset,
             },

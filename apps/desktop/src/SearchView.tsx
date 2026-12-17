@@ -1,11 +1,13 @@
 import { Fragment, useEffect, useRef } from "react";
-import type { OpenDocument } from "./api";
+import type { AlsoOpened, OpenDocument } from "./api";
 import { DocBadges, formatDate } from "./presentation";
 import type { PagedState } from "./usePaged";
 
 interface SearchViewProps {
   /** search: 検索結果、listing: 検索語が空のときの一覧 */
   mode: "search" | "listing";
+  /** 検索の語。検索結果から開いた文書を、この語と結びつけて記録する */
+  query?: string;
   state: PagedState;
   loadMore: () => void;
   selectedPath?: string;
@@ -13,7 +15,8 @@ interface SearchViewProps {
 }
 
 /** 左のペインの結果一覧。末尾が見えたら続きを読み込む */
-export default function SearchView({ mode, state, loadMore, selectedPath, openDocument }: SearchViewProps) {
+export default function SearchView({ mode, query, state, loadMore, selectedPath, openDocument }: SearchViewProps) {
+  const fromQuery = mode === "search" ? query : undefined;
   const sentinel = useRef<HTMLLIElement>(null);
   const latestLoadMore = useRef(loadMore);
   useEffect(() => {
@@ -49,14 +52,21 @@ export default function SearchView({ mode, state, loadMore, selectedPath, openDo
   }
 
   const { page, loadingMore, moreError } = state;
+  const alsoOpened = (
+    <AlsoOpenedList docs={page.alsoOpened} selectedPath={selectedPath}
+      open={(path) => openDocument(path, fromQuery)} />
+  );
   if (page.items.length === 0) {
     return (
-      <div className="placeholder" role="status">
-        <p>{mode === "search" ? "一致する文書がありません。" : "表示できる文書がありません。"}</p>
-        <p className="hint">
-          {mode === "search" ? "検索語を短くするか、" : ""}絞り込みの条件を外してみてください。
-        </p>
-      </div>
+      <>
+        <div className="placeholder" role="status">
+          <p>{mode === "search" ? "一致する文書がありません。" : "表示できる文書がありません。"}</p>
+          <p className="hint">
+            {mode === "search" ? "検索語を短くするか、" : ""}絞り込みの条件を外してみてください。
+          </p>
+        </div>
+        {alsoOpened}
+      </>
     );
   }
 
@@ -76,7 +86,7 @@ export default function SearchView({ mode, state, loadMore, selectedPath, openDo
               type="button"
               className="result-item"
               aria-current={item.path === selectedPath ? "true" : undefined}
-              onClick={() => openDocument(item.path)}
+              onClick={() => openDocument(item.path, fromQuery)}
             >
               <span className="result-title">{item.title}</span>
               {item.excerpt?.length ? (
@@ -92,6 +102,11 @@ export default function SearchView({ mode, state, loadMore, selectedPath, openDo
                 {item.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
                 {item.updated_at !== undefined && (
                   <span className="meta-date">{formatDate(item.updated_at * 1_000)}</span>
+                )}
+                {item.signals && item.signals.reads_30d > 0 && (
+                  <span className="reads" title="直近 30 日にこの文書を開いた人日（順位に使っています）">
+                    ★ {personDays(item.signals.reads_30d)} 人日
+                  </span>
                 )}
               </span>
             </button>
@@ -110,6 +125,39 @@ export default function SearchView({ mode, state, loadMore, selectedPath, openDo
           </li>
         )}
       </ul>
+      {alsoOpened}
     </>
+  );
+}
+
+/** 人日は AI が 0.5 なので小数になりうる。小数第 1 位まで出す */
+function personDays(value: number) {
+  return String(Math.round(value * 10) / 10);
+}
+
+/** 検索語には一致しないが、同じ語で探した人が開いた文書（言い換えの補い。SEARCH_ANALYTICS 6.3） */
+function AlsoOpenedList({ docs, selectedPath, open }: {
+  docs: AlsoOpened[]; selectedPath?: string; open: (path: string) => void;
+}) {
+  if (docs.length === 0) return null;
+  return (
+    <section className="also-opened" aria-label="この語で探した人が開いた文書">
+      <h2 className="also-opened-title">この語で探した人が開いた文書</h2>
+      <ul>
+        {docs.map((doc) => (
+          <li key={doc.path}>
+            <button
+              type="button"
+              className="pair-doc"
+              aria-current={doc.path === selectedPath ? "true" : undefined}
+              onClick={() => open(doc.path)}
+            >
+              <span className="result-title">{doc.title}</span>
+              <span className="result-path">{doc.path} ・ {personDays(doc.query_opens)} 人日</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
