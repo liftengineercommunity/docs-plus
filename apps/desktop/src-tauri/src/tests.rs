@@ -78,10 +78,18 @@ fn searches_up_to_thirty_and_reads_related_documents() {
     commit(root);
     let core = open_core(Some(root.into())).unwrap();
 
-    let (search, _) = search_docs(&core, "[api] 決済".into()).unwrap();
-    assert_eq!(search.hits.len(), 30);
-    assert!(search.has_more);
+    let all = ScreenFilters::default();
+    let (search, _) = search_docs(&core, "[api] 決済".into(), &all, 0).unwrap();
+    assert_eq!(search.hits.len(), 10);
+    assert_eq!(search.next_offset, Some(10));
     assert_eq!(search.hits[0].doc.path, "a.md");
+    // 続きは 30 件で止める。32 件当たっても、3 ページ目で続きを読まなくなる。
+    let (second, _) = search_docs(&core, "[api] 決済".into(), &all, 10).unwrap();
+    assert_eq!(second.next_offset, Some(20));
+    let (third, _) = search_docs(&core, "[api] 決済".into(), &all, 20).unwrap();
+    assert_eq!(third.hits.len(), 10);
+    assert!(third.has_more);
+    assert_eq!(third.next_offset, None);
     assert!(
         search.hits[0]
             .excerpt
@@ -89,7 +97,7 @@ fn searches_up_to_thirty_and_reads_related_documents() {
             .any(|part| part.hit && part.text == "決済")
     );
     assert!(
-        search_docs(&core, "存在しない語".into())
+        search_docs(&core, "存在しない語".into(), &all, 0)
             .unwrap()
             .0
             .hits
@@ -155,4 +163,126 @@ fn refreshed_status_keeps_reporting_the_recorded_fetch_failure() {
     assert_eq!(status.docs.total, 2);
     assert_eq!(as_of.fetch_status, "failed");
     assert!(as_of.fetch_error.is_some());
+}
+
+fn commit_at(repo: &Path, date: &str) {
+    git(repo, &["add", "-A"]);
+    let result = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .args([
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// タグ ops の文書が 2 件（片方は ops/ の下）、ops の無い文書が 1 件、archived が 1 件。
+/// 更新は old.md → ops/deploy.md → note.md → archived.md の順。
+fn filter_fixture() -> (tempfile::TempDir, DocsPlus) {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-qb", "main"]);
+    let folder = root.join("documents");
+    fs::create_dir_all(folder.join("ops/runbook")).unwrap();
+    fs::write(
+        folder.join("old.md"),
+        "---\ntitle: 古いデプロイ\ntags: [ops]\n---\nデプロイ\n",
+    )
+    .unwrap();
+    commit_at(root, "2026-01-01T00:00:00Z");
+    fs::write(
+        folder.join("ops/runbook/deploy.md"),
+        "---\ntitle: デプロイ手順\ntags: [ops, api]\n---\nデプロイ\n",
+    )
+    .unwrap();
+    commit_at(root, "2026-02-01T00:00:00Z");
+    fs::write(
+        folder.join("note.md"),
+        "---\ntitle: メモ\ntags: [memo]\n---\nデプロイの話\n",
+    )
+    .unwrap();
+    commit_at(root, "2026-03-01T00:00:00Z");
+    fs::write(
+        folder.join("archived.md"),
+        "---\ntitle: 昔の手順\ntags: [ops]\nstatus: archived\n---\nデプロイ\n",
+    )
+    .unwrap();
+    commit_at(root, "2026-04-01T00:00:00Z");
+    let core = open_core(Some(root.into())).unwrap();
+    (repo, core)
+}
+
+fn paths(docs: &[docs_plus::index::DocSummary]) -> Vec<&str> {
+    docs.iter().map(|doc| doc.path.as_str()).collect()
+}
+
+#[test]
+fn lists_newest_first_when_the_query_is_empty() {
+    let (_repo, core) = filter_fixture();
+    let (list, _) = list_docs(&core, &ScreenFilters::default(), Sort::Newest, 0).unwrap();
+    assert_eq!(
+        paths(&list.docs),
+        ["note.md", "ops/runbook/deploy.md", "old.md"]
+    );
+    assert!(!list.has_more);
+
+    let with_archived = ScreenFilters {
+        include_archived: true,
+        ..ScreenFilters::default()
+    };
+    let (list, _) = list_docs(&core, &with_archived, Sort::Newest, 0).unwrap();
+    assert_eq!(list.docs[0].path, "archived.md");
+}
+
+#[test]
+fn narrows_search_and_list_by_tag_and_folder() {
+    let (_repo, core) = filter_fixture();
+    let ops = ScreenFilters {
+        tag: Some("ops".into()),
+        ..ScreenFilters::default()
+    };
+    let (search, _) = search_docs(&core, "デプロイ".into(), &ops, 0).unwrap();
+    let mut hits: Vec<_> = search
+        .hits
+        .iter()
+        .map(|hit| hit.doc.path.as_str())
+        .collect();
+    hits.sort();
+    assert_eq!(hits, ["old.md", "ops/runbook/deploy.md"]);
+    let (list, _) = list_docs(&core, &ops, Sort::Path, 0).unwrap();
+    assert_eq!(paths(&list.docs), ["old.md", "ops/runbook/deploy.md"]);
+
+    let folder = ScreenFilters {
+        folder: Some("ops".into()),
+        ..ScreenFilters::default()
+    };
+    let (list, _) = list_docs(&core, &folder, Sort::Path, 0).unwrap();
+    assert_eq!(paths(&list.docs), ["ops/runbook/deploy.md"]);
+}
+
+#[test]
+fn collects_tag_and_folder_choices_from_all_documents() {
+    let (_repo, core) = filter_fixture();
+    assert_eq!(
+        facets(&core).unwrap(),
+        Facets {
+            tags: vec![("api".into(), 1), ("memo".into(), 1), ("ops".into(), 3)],
+            folders: vec!["ops".into(), "ops/runbook".into()],
+        }
+    );
 }

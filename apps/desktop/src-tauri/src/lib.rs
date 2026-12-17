@@ -6,8 +6,9 @@ use docs_plus::app::{AsOf, DocsPlus, Status};
 use docs_plus::config::Overrides;
 use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
-use docs_plus::search::{Filters, SearchParams, SearchResult};
+use docs_plus::search::{Filters, ListParams, ListResult, SearchParams, SearchResult, Sort};
 use docs_plus::sync::ReviewDocument;
+use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 struct DesktopCore(Result<Arc<DocsPlus>, String>);
@@ -60,14 +61,96 @@ fn refreshed_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
     core.status()
 }
 
-fn search_docs(core: &DocsPlus, query: String) -> CoreResult<(SearchResult, AsOf)> {
-    core.search(&SearchParams {
+/// 画面の検索結果は 30 件まで（SPEC_DIFF B・OPEN_DECISIONS）。MCP の上限とは別の、画面側の値。
+const SCREEN_SEARCH_MAX: usize = 30;
+/// 一度に読み込む件数。続きはスクロールで読み込む
+const PAGE_SIZE: usize = 10;
+/// 検索語が空のときの一覧（新しい順など）は検索ではないので 30 件で止めず、この件数ずつ読み込む
+const LIST_PAGE_SIZE: usize = 30;
+
+/// 画面の絞り込み。タグは 1 つだけ選べる
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ScreenFilters {
+    tag: Option<String>,
+    folder: Option<String>,
+    include_archived: bool,
+}
+
+impl ScreenFilters {
+    fn to_core(&self, limit: usize, offset: usize) -> Filters {
+        Filters {
+            tags: self.tag.iter().cloned().collect(),
+            folder: self.folder.clone().filter(|folder| !folder.is_empty()),
+            include_archived: self.include_archived,
+            limit: Some(limit),
+            offset: Some(offset),
+        }
+    }
+}
+
+/// 検索結果の 1 ページ。30 件に達したら、続きがあっても `next_offset` を空にして止める
+fn search_docs(
+    core: &DocsPlus,
+    query: String,
+    filters: &ScreenFilters,
+    offset: usize,
+) -> CoreResult<(SearchResult, AsOf)> {
+    let offset = offset.min(SCREEN_SEARCH_MAX);
+    let limit = PAGE_SIZE.min(SCREEN_SEARCH_MAX - offset).max(1);
+    let (mut result, as_of) = core.search(&SearchParams {
         query,
-        filters: Filters {
-            limit: Some(30),
-            ..Filters::default()
-        },
+        filters: filters.to_core(limit, offset),
         ..SearchParams::default()
+    })?;
+    if result
+        .next_offset
+        .is_some_and(|next| next >= SCREEN_SEARCH_MAX)
+    {
+        result.next_offset = None;
+    }
+    Ok((result, as_of))
+}
+
+/// 検索語が空のときの一覧の 1 ページ
+fn list_docs(
+    core: &DocsPlus,
+    filters: &ScreenFilters,
+    sort: Sort,
+    offset: usize,
+) -> CoreResult<(ListResult, AsOf)> {
+    core.list(&ListParams {
+        filters: filters.to_core(LIST_PAGE_SIZE, offset),
+        sort,
+    })
+}
+
+/// 絞り込みの選択肢。core に無いので、索引の全文書（archived を含む）から集める
+#[derive(Debug, Default, Serialize, PartialEq)]
+struct Facets {
+    /// （タグ, 文書数）。タグの名前順
+    tags: Vec<(String, usize)>,
+    /// 文書のあるフォルダ（途中のフォルダも含む）。名前順
+    folders: Vec<String>,
+}
+
+fn facets(core: &DocsPlus) -> CoreResult<Facets> {
+    let index = core.index()?;
+    let mut tags = std::collections::BTreeMap::<String, usize>::new();
+    let mut folders = std::collections::BTreeSet::new();
+    for doc in &index.docs {
+        for tag in &doc.meta.tags {
+            *tags.entry(tag.clone()).or_default() += 1;
+        }
+        let mut folder = doc.path.as_str();
+        while let Some((parent, _)) = folder.rsplit_once('/') {
+            folders.insert(parent.to_owned());
+            folder = parent;
+        }
+    }
+    Ok(Facets {
+        tags: tags.into_iter().collect(),
+        folders: folders.into_iter().collect(),
     })
 }
 
@@ -93,8 +176,27 @@ async fn refresh_status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), 
 async fn search(
     core: State<'_, DesktopCore>,
     query: String,
+    filters: ScreenFilters,
+    offset: usize,
 ) -> Result<(SearchResult, AsOf), String> {
-    core.query(move |core| search_docs(core, query)).await
+    core.query(move |core| search_docs(core, query, &filters, offset))
+        .await
+}
+
+#[tauri::command]
+async fn list_documents(
+    core: State<'_, DesktopCore>,
+    filters: ScreenFilters,
+    sort: Sort,
+    offset: usize,
+) -> Result<(ListResult, AsOf), String> {
+    core.query(move |core| list_docs(core, &filters, sort, offset))
+        .await
+}
+
+#[tauri::command]
+async fn search_facets(core: State<'_, DesktopCore>) -> Result<Facets, String> {
+    core.query(facets).await
 }
 
 #[tauri::command]
@@ -122,6 +224,8 @@ pub fn run() {
             status,
             refresh_status,
             search,
+            list_documents,
+            search_facets,
             get_document,
             review_documents
         ])
