@@ -582,7 +582,11 @@ impl Git {
         c.env("GCM_INTERACTIVE", "never");
         // push は別のプロセスグループで動くので、ssh の鍵のパスフレーズの入力は端末から受け取れず、
         // 待ったまま `timeout` まで止まる。待たずにすぐ失敗させる（記録はローカルに残り、次に回る）
-        if let Some(cmd) = self.noninteractive_ssh_command() {
+        if let Some(cmd) = batch_ssh_command(
+            std::env::var("GIT_SSH_COMMAND").ok().as_deref(),
+            self.config("core.sshCommand").as_deref(),
+            std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty()),
+        ) {
             c.env("GIT_SSH_COMMAND", cmd);
         }
         c.stdin(Stdio::null())
@@ -623,15 +627,6 @@ impl Git {
             return Err(e);
         }
         Ok(())
-    }
-
-    /// push と同じ理由で、対話しない ssh のコマンド（`batch_ssh_command`）。
-    fn noninteractive_ssh_command(&self) -> Option<String> {
-        batch_ssh_command(
-            std::env::var("GIT_SSH_COMMAND").ok().as_deref(),
-            self.config("core.sshCommand").as_deref(),
-            std::env::var_os("GIT_SSH").is_some_and(|v| !v.is_empty()),
-        )
     }
 
     /// `remote` の `branch` だけを `refs/remotes/<remote>/<branch>` に取り込む。
