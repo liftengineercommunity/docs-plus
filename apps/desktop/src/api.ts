@@ -161,6 +161,25 @@ export function setDocumentStar(path: string, starred: boolean) {
   return invoke<StarredDoc[]>("set_document_star", { path, starred });
 }
 
+export interface AuditFinding {
+  /** 対象の文書。タグの表記ゆれのように文書をまたぐものは空 */
+  path: string;
+  kind: "issue" | "skipped" | "related" | "link" | "tag_variant";
+  message: string;
+}
+
+export interface AuditReport {
+  /** 調べたコミット */
+  commit: string | null;
+  doc_count: number;
+  findings: AuditFinding[];
+}
+
+/** ローカルの公開ブランチの文書を監査する（MCP の audit と同じ） */
+export function auditDocuments() {
+  return invoke<AuditReport>("audit_documents");
+}
+
 let startupStatus: Promise<Repository> | undefined;
 
 export function loadStartupStatus() {

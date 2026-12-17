@@ -4,6 +4,7 @@ import {
   searchDocuments, setDocumentStar,
 } from "./api";
 import type { Facets, Filters, Repository, ReviewDocument, Sort, StarredDoc } from "./api";
+import AuditView from "./AuditView";
 import BranchView from "./BranchView";
 import ConflictView from "./ConflictView";
 import DocumentView from "./DocumentView";
@@ -18,7 +19,7 @@ import type { RequestState } from "./useRequest";
 import "./App.css";
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
-type ListView = "results" | "conflicts" | "review" | "stars" | "branches";
+type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit";
 
 export default function App() {
   const [startup, setStartup] = useState<RequestState<Repository>>({ status: "loading" });
@@ -211,6 +212,14 @@ export default function App() {
               >
                 自分のブランチ <span className="attention-count">{repository.status.my_branches.branches.length}</span>
               </button>
+              <button
+                type="button"
+                className="attention-button"
+                aria-pressed={listView === "audit"}
+                onClick={() => toggleList("audit")}
+              >
+                監査
+              </button>
             </nav>
             {zoom.maximized && (
               <p className="zoom-status" role="status">
@@ -326,6 +335,9 @@ export default function App() {
                 selectedPath={docPath}
                 back={showResults}
               />
+            )}
+            {listView === "audit" && (
+              <AuditView openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
             {listView === "branches" && (
               <BranchView branches={repository.status.my_branches.branches} back={showResults} />

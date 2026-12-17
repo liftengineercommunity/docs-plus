@@ -655,6 +655,21 @@ mark {
   color: var(--issue-text);
 }
 
+/* 監査の結果は種類ごとにまとめ、種類の見出しをそろえる（リズム） */
+.audit-kind {
+  margin: 0;
+  padding: var(--space-3) var(--space-4) 0;
+  font-size: var(--font-xs);
+  font-weight: 700;
+  color: var(--text-sub);
+}
+
+.audit-message {
+  font-size: var(--font-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
 /* ブランチの stage。手が要るもの（未 push・マージ済みで未取り込み）だけ色を付ける */
 .badge.stage-local_only,
 .badge.stage-merged_on_origin {
