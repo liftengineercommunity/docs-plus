@@ -293,7 +293,11 @@ export default function App() {
             <select value={filters.tag} disabled={!repository}
               onChange={(event) => setFilters({ ...filters, tag: event.currentTarget.value })}>
               <option value="">すべて</option>
-              {facets?.tags.map(([tag, count]) => <option key={tag} value={tag}>{tag}（{count}）</option>)}
+              {facets?.tags.map((tag) => {
+                // 選んだときに出る件数とそろえる
+                const count = tag.count + (filters.include_archived ? tag.archived : 0);
+                return <option key={tag.name} value={tag.name}>{tag.name}（{count}）</option>;
+              })}
             </select>
           </label>
           <label>

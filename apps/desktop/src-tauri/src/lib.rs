@@ -135,19 +135,37 @@ fn list_docs(
 /// 絞り込みの選択肢。core に無いので、索引の全文書（archived を含む）から集める
 #[derive(Debug, Default, Serialize, PartialEq)]
 struct Facets {
-    /// （タグ, 文書数）。タグの名前順
-    tags: Vec<(String, usize)>,
+    /// タグの名前順
+    tags: Vec<TagChoice>,
     /// 文書のあるフォルダ（途中のフォルダも含む）。名前順
     folders: Vec<String>,
 }
 
+/// タグの選択肢。件数は「archived も含める」の有無で変わるので、分けて数える
+#[derive(Debug, Default, Serialize, PartialEq)]
+struct TagChoice {
+    name: String,
+    /// archived でない文書の数（既定の絞り込みで出る数）
+    count: usize,
+    /// archived の文書の数
+    archived: usize,
+}
+
 fn facets(core: &DocsPlus) -> CoreResult<Facets> {
     let index = core.index()?;
-    let mut tags = std::collections::BTreeMap::<String, usize>::new();
+    let mut tags = std::collections::BTreeMap::<String, TagChoice>::new();
     let mut folders = std::collections::BTreeSet::new();
     for doc in &index.docs {
         for tag in &doc.meta.tags {
-            *tags.entry(tag.clone()).or_default() += 1;
+            let choice = tags.entry(tag.clone()).or_insert_with(|| TagChoice {
+                name: tag.clone(),
+                ..TagChoice::default()
+            });
+            if doc.meta.archived() {
+                choice.archived += 1;
+            } else {
+                choice.count += 1;
+            }
         }
         let mut folder = doc.path.as_str();
         while let Some((parent, _)) = folder.rsplit_once('/') {
@@ -156,7 +174,7 @@ fn facets(core: &DocsPlus) -> CoreResult<Facets> {
         }
     }
     Ok(Facets {
-        tags: tags.into_iter().collect(),
+        tags: tags.into_values().collect(),
         folders: folders.into_iter().collect(),
     })
 }

@@ -280,13 +280,21 @@ fn narrows_search_and_list_by_tag_and_folder() {
     assert_eq!(paths(&list.docs), ["ops/runbook/deploy.md"]);
 }
 
+fn tag(name: &str, count: usize, archived: usize) -> TagChoice {
+    TagChoice {
+        name: name.into(),
+        count,
+        archived,
+    }
+}
+
 #[test]
 fn collects_tag_and_folder_choices_from_all_documents() {
     let (_repo, core) = filter_fixture();
     assert_eq!(
         facets(&core).unwrap(),
         Facets {
-            tags: vec![("api".into(), 1), ("memo".into(), 1), ("ops".into(), 3)],
+            tags: vec![tag("api", 1, 0), tag("memo", 1, 0), tag("ops", 2, 1)],
             folders: vec!["ops".into(), "ops/runbook".into()],
         }
     );

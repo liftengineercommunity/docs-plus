@@ -117,8 +117,8 @@ export const NO_FILTERS: Filters = { tag: "", folder: "", include_archived: fals
 export type Sort = "newest" | "path";
 
 export interface Facets {
-  /** （タグ, 文書数） */
-  tags: [string, number][];
+  /** count は archived でない文書の数、archived は archived の文書の数 */
+  tags: { name: string; count: number; archived: number }[];
   folders: string[];
 }
 
