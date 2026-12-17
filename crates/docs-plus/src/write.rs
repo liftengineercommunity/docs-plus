@@ -1537,6 +1537,7 @@ impl DocsPlus {
         }
         // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
         let public_now = newer.unwrap_or(&prep.public);
+        let mut own_deleted: HashSet<String> = HashSet::new();
         for (name, tip, refs) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
@@ -1550,10 +1551,15 @@ impl DocsPlus {
             ) {
                 continue;
             }
-            // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）
-            let Ok(added) = self.diff_names(public_now, &tip, "A") else {
+            // ブランチで追加したファイルだけを見る（変えただけのファイルは、同じ綴りが公開ブランチにある）。
+            // 消したファイルは、綴りを変える改名のために公開ブランチの分から除く（下）
+            let (Ok(added), Ok(deleted)) = (
+                self.diff_names(public_now, &tip, "A"),
+                self.diff_names(public_now, &tip, "D"),
+            ) else {
                 continue;
             };
+            own_deleted.extend(deleted.iter().filter_map(|p| doc_path(p)));
             existing.extend(added.iter().filter_map(|p| doc_path(p)).map(|p| {
                 (
                     p,
@@ -1564,6 +1570,11 @@ impl DocsPlus {
                 )
             }));
         }
+        // 自分のほかのブランチが綴りを変える改名（古い綴りを消して新しい綴りを追加）をしているなら、
+        // 公開ブランチの古い綴りは除く。除かないと、新しい綴りは公開ブランチの古い綴りと、古い綴りは
+        // そのブランチの新しい綴りと重なって、どちらの綴りでも書けなくなる
+        existing
+            .retain(|(p, s)| matches!(s, NameSource::OwnBranch { .. }) || !own_deleted.contains(p));
         let Some(hit) = case_collision(path, &existing) else {
             return Ok(());
         };
@@ -1903,9 +1914,10 @@ fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseC
             .iter()
             .filter(|(n, _, _)| *n != name)
             .collect();
-        let own = others
-            .iter()
-            .find(|(_, _, s)| matches!(s, NameSource::OwnBranch { .. }));
+        // 自分のブランチの綴りでも、公開ブランチに既にある綴りなら新しくは入らない
+        let own = others.iter().find(|(n, _, s)| {
+            matches!(s, NameSource::OwnBranch { .. }) && !public_exact.contains(n)
+        });
         let (found, folder, source) = match own {
             Some(o) => *o,
             None if public_exact.contains(name) => return None,
@@ -2164,8 +2176,15 @@ mod tests {
         let hit = case_collision("ops/new.md", &existing).unwrap();
         assert_eq!(
             (hit.existing.as_str(), hit.folder, hit.source),
-            ("Ops", true, renamed)
+            ("Ops", true, renamed.clone())
         );
+        // 自分のブランチの綴りが既に公開ブランチにあるなら、新しくは入らないので重ならない
+        let existing = vec![
+            ("Ops/a.md".to_string(), NameSource::Base),
+            ("ops/b.md".to_string(), NameSource::Base),
+            ("Ops/c.md".to_string(), renamed.clone()),
+        ];
+        assert_eq!(case_collision("ops/d.md", &existing), None);
         // 見つけた場所を返す
         let own = NameSource::OwnBranch {
             name: "docs+/u/spec-new-1".into(),
@@ -2554,6 +2573,30 @@ mod tests {
 
         let mut a = add("ops/Oncall.md", "当番の手順");
         a.group = Some("rename".into());
+        let r = dp.add_doc(a);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// 自分のほかのブランチがフォルダの綴りを変える改名をしていれば、新しい綴りの add は通し、古い綴りは断る
+    /// （どちらの綴りでも断られて行き詰まらない。#77）
+    #[test]
+    fn add_follows_folder_case_rename_on_own_branch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let group = branch_name("Test User", "", Some("rename"));
+        git(&repo.clone, &["switch", "-q", "-c", "tmp-own"]);
+        git(&repo.clone, &["mv", "documents/ops", "documents/Ops-tmp"]);
+        git(&repo.clone, &["mv", "documents/Ops-tmp", "documents/Ops"]);
+        git(&repo.clone, &["commit", "-qm", "rename"]);
+        git(&repo.clone, &["branch", "-q", "-m", &group]);
+        git(&repo.clone, &["switch", "-q", "main"]);
+
+        let e = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains(&group), "{}", e.message);
+        let mut a = add("Ops/new.md", "新しい手順");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
         let r = dp.add_doc(a);
         assert!(r.is_ok(), "{r:?}");
     }
