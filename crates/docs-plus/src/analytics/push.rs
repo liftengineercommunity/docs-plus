@@ -311,8 +311,7 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
     }
     let slug = crate::write::user_slug(user);
     let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
-    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）。
-    // 予約名の利用者（`con` など）も `con_.json` として push する。この前提は store.rs のテストで守っている
+    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）ので、ここでは調べない。
     let today = day_index(now_ms);
     let mut local = match read_local(git, user) {
         Ok(l) => l.log,

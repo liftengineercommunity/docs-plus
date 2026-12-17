@@ -322,7 +322,7 @@ pub(crate) mod tests {
         assert_eq!(user_file("Aux.Team"), "Aux_.Team.json");
         assert_eq!(user_file("com1"), "com1_.json");
         assert_eq!(user_file("NUL"), "NUL_.json");
-        // git for Windows が拒まない名前はそのまま。push.rs はこの結果が予約名にならないことを前提にしている
+        // git for Windows が拒まない名前はそのまま。`push_inner` はこの結果が予約名にならないことを前提にしている
         assert_eq!(user_file("com0"), "com0.json");
     }
 }
