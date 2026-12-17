@@ -8,6 +8,7 @@ pub mod conflict;
 pub mod docs;
 pub mod error;
 pub mod frontmatter;
+pub(crate) mod fsutil;
 pub mod git;
 pub mod index;
 pub mod init;

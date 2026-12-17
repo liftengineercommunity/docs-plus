@@ -42,20 +42,145 @@ fn git_error(args: &[&str], stderr: &[u8]) -> Error {
     )
 }
 
+/// git の出力（複数行のことがある）を、空行を除いて 1 行につなげる。
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// git が sh 向けに引用したパス（`'C:/My Repo'`・`'it'\''s'`）を元に戻す。
+/// 引用が要らないパスは git がそのまま出すので、`'` で始まらなければそのまま返す。形が崩れていれば None。
+fn sq_dequote(s: &str) -> Option<String> {
+    if !s.starts_with('\'') {
+        return Some(s.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        rest = rest.strip_prefix('\'')?;
+        let end = rest.find('\'')?;
+        out.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        if rest.is_empty() {
+            return Some(out);
+        }
+        // 引用の外の `\'` や `\!`（git は `'` と `!` をこう書く）
+        let mut chars = rest.strip_prefix('\\')?.chars();
+        out.push(chars.next()?);
+        rest = chars.as_str();
+    }
+}
+
+/// dubious ownership のときに git が案内する `safe.directory` の値（リポジトリのルート）を取り出す。
+/// git の案内の行は `git config --global --add safe.directory <パス>`（パスは必要なら sh 向けに引用される）。
+/// 見つからない・形が崩れていれば None。
+fn safe_directory_from(stderr: &str) -> Option<String> {
+    const MARK: &str = "--add safe.directory ";
+    stderr.lines().find_map(|l| {
+        let (_, path) = l.split_once(MARK)?;
+        sq_dequote(path.trim()).filter(|p| !p.is_empty())
+    })
+}
+
+/// `git rev-parse --show-toplevel` が失敗したときのエラー。git の理由（stderr）で分ける。
+/// stderr は `LC_ALL=C` で英語にそろえたものを渡す（判定が利用者の言語設定に左右されないように）。
+///
+/// - リポジトリの外（`not a git repository (or any ...)`）: `InvalidArgument`。`--repo` で直せる
+/// - 所有者違い（`detected dubious ownership`・古い git の `unsafe repository`）: `Git`。`safe.directory` の追加を案内する
+/// - それ以外（壊れた `.git` など）: `Git`。git の理由を 1 行にして伝える
+fn discover_error(start: &Path, stderr: &[u8], exit_code: Option<i32>) -> Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    // git 2.36 より前（2.35.2 や、修正を取り込んだ古い版）は `unsafe repository ('...' is owned by someone else)`
+    if stderr.contains("detected dubious ownership") || stderr.contains("unsafe repository (") {
+        // 所有者を確かめるのは git が見つけたリポジトリのルート（`.git`）で、start（`--repo` やサブフォルダ）ではない。
+        // 案内からルートが取れたときだけ、そのルートを主語にする
+        let (subject, command) = match safe_directory_from(&stderr) {
+            // `"…"` で囲んで出す。git の引用（`'…'`）をそのまま出すと、`'\''` を読めない PowerShell・cmd で動かない。
+            // スペースを含むパスは 1 つの引数として渡る。ただし `$`・`` ` ``・`!`・`%` を含むパスは、貼り付けたシェルが
+            // 展開することがある（例: 対話モードの Git Bash は `"…"` の中の `!` を history 展開する）。まれなので対応しない。
+            // macOS・Linux では `"` や `\` もパスに入りうるが、この案内は主に Windows 向け
+            Some(path) => (
+                format!("{path} はフォルダの所有者が今のユーザーと違う"),
+                format!("git config --global --add safe.directory \"{path}\""),
+            ),
+            None => (
+                format!(
+                    "{} を含むリポジトリのルートのフォルダは、所有者が今のユーザーと違う",
+                    start.display()
+                ),
+                format!(
+                    "git config --global --add safe.directory \"<リポジトリのルートのパス>\"（git の出力: {}）",
+                    one_line(&stderr)
+                ),
+            ),
+        };
+        return Error::new(
+            Code::Git,
+            format!(
+                "git がリポジトリを開きません: {subject}ため、git が安全のために拒否しました（dubious ownership）。信頼できるリポジトリなら、次を実行してからやり直してください: {command}"
+            ),
+        );
+    }
+    if stderr
+        .to_ascii_lowercase()
+        .contains("not a git repository (or any")
+    {
+        return Error::invalid(format!(
+            "git のリポジトリではありません: {}（--repo でリポジトリを指定してください）",
+            start.display()
+        ));
+    }
+    let reason = one_line(&stderr);
+    let reason = if reason.is_empty() {
+        let status = exit_code.map_or("シグナルで終了".to_string(), |c| {
+            format!("終了コード {c}")
+        });
+        format!("git rev-parse が失敗しました（{status}。理由は出力されませんでした）")
+    } else {
+        reason
+    };
+    Error::new(
+        Code::Git,
+        format!(
+            "git のリポジトリを開けません: {}: {reason}",
+            start.display()
+        ),
+    )
+}
+
 impl Git {
     /// `start` を含むリポジトリを開く（`git rev-parse --show-toplevel`）。
+    /// 開けなければ、理由ごとに直し方が分かるエラーにする（`discover_error`）。
     pub fn discover(start: &Path) -> Result<Self> {
+        // 無い・ファイルのときは、git を呼ぶ前に言い分ける。それ以外の読めない理由（権限など）は git に任せる
+        match std::fs::metadata(start) {
+            Ok(m) if !m.is_dir() => {
+                return Err(Error::invalid(format!(
+                    "フォルダではありません: {}（--repo でリポジトリの中のフォルダを指定してください）",
+                    start.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::invalid(format!(
+                    "フォルダが見つかりません: {}（--repo でリポジトリの中のフォルダを指定してください）",
+                    start.display()
+                )));
+            }
+            _ => {}
+        }
         let out = Command::new("git")
             .arg("-C")
             .arg(start)
             .args(["rev-parse", "--show-toplevel"])
+            // 失敗の理由を英語のメッセージで判定する（`command()` と同じ）
+            .env("LC_ALL", "C")
             .output()
             .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
         if !out.status.success() {
-            return Err(Error::invalid(format!(
-                "git のリポジトリではありません: {}（--repo でリポジトリを指定してください）",
-                start.display()
-            )));
+            return Err(discover_error(start, &out.stderr, out.status.code()));
         }
         let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Ok(Self {
@@ -598,6 +723,139 @@ mod tests {
         let head = git.text(&["rev-parse", "HEAD"]).unwrap();
         assert_eq!(head.len(), 64);
         plumbing_roundtrip(&repo);
+    }
+
+    // 以下の stderr は git 2.55（Windows）の実際の出力の形。古い git の書き方も含める
+    fn dubious_stderr(quoted_path: &str) -> String {
+        format!(
+            "fatal: detected dubious ownership in repository at 'x'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory {quoted_path}\n"
+        )
+    }
+
+    #[test]
+    fn discover_error_suggests_safe_directory_for_dubious_ownership() {
+        let start = Path::new("C:/My Repo/sub");
+        for (quoted, path) in [
+            ("C:/repo", "C:/repo"),
+            ("'C:/My Repo'", "C:/My Repo"),
+            ("'C:/it'\\''s'", "C:/it's"),
+        ] {
+            let e = discover_error(start, dubious_stderr(quoted).as_bytes(), Some(128));
+            assert_eq!(e.code, Code::Git);
+            // 主語は git の案内のルートで、start ではない
+            assert!(
+                e.message.contains(&format!("{path} はフォルダの所有者が")),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains("My Repo/sub"), "{}", e.message);
+            assert!(
+                e.message.contains(&format!(
+                    "git config --global --add safe.directory \"{path}\""
+                )),
+                "{}",
+                e.message
+            );
+            assert!(
+                !e.message.contains("リポジトリではありません"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains('\n'), "{}", e.message);
+        }
+
+        // 古い git（2.35.2）の書き方。パスは引用されない
+        let e = discover_error(
+            start,
+            b"fatal: unsafe repository ('C:/My Repo' is owned by someone else)\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory C:/My Repo\n",
+            Some(128),
+        );
+        assert_eq!(e.code, Code::Git);
+        assert!(
+            e.message
+                .contains("git config --global --add safe.directory \"C:/My Repo\""),
+            "{}",
+            e.message
+        );
+
+        // 案内の行が見つからなければ、git の出力を 1 行で添える
+        let e = discover_error(
+            start,
+            b"fatal: detected dubious ownership in repository at 'C:/x'\n",
+            Some(128),
+        );
+        assert_eq!(e.code, Code::Git);
+        // 取れなかったときは、start が所有者違いのフォルダだとは言わない
+        assert!(
+            e.message
+                .contains("C:/My Repo/sub を含むリポジトリのルートのフォルダは"),
+            "{}",
+            e.message
+        );
+        assert!(
+            !e.message.contains("C:/My Repo/sub はフォルダの所有者"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("<リポジトリのルートのパス>"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("detected dubious ownership"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn sq_dequote_restores_the_paths_git_quotes_for_sh() {
+        // git は `'` と `!` を引用の外の `\'`・`\!` で書く。ここで確かめるのは引用を戻すことだけで、
+        // 戻したパスを `"…"` に貼り付けたシェルでの展開（`!` の history 展開など）は対象外
+        assert_eq!(sq_dequote("C:/repo").as_deref(), Some("C:/repo"));
+        assert_eq!(sq_dequote("'C:/My Repo'").as_deref(), Some("C:/My Repo"));
+        assert_eq!(sq_dequote("'C:/it'\\''s'").as_deref(), Some("C:/it's"));
+        assert_eq!(sq_dequote("'C:/a'\\!'b'").as_deref(), Some("C:/a!b"));
+        assert_eq!(sq_dequote("'C:/broken"), None);
+    }
+
+    #[test]
+    fn discover_error_keeps_not_a_repository_as_invalid_argument() {
+        let start = Path::new("C:/plain");
+        for stderr in [
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+            "fatal: Not a git repository (or any of the parent directories): .git\n",
+            "fatal: not a git repository (or any parent up to mount point /mnt)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+        ] {
+            let e = discover_error(start, stderr.as_bytes(), Some(128));
+            assert_eq!(e.code, Code::InvalidArgument, "{stderr}");
+            assert!(
+                e.message
+                    .contains("git のリポジトリではありません: C:/plain"),
+                "{}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
+    fn discover_error_passes_other_reasons_in_one_line() {
+        let start = Path::new("C:/broken");
+        let e = discover_error(
+            start,
+            b"fatal: not a git repository: C:/broken/missing\n\nsecond line\n",
+            Some(128),
+        );
+        assert_eq!(e.code, Code::Git);
+        assert_eq!(
+            e.message,
+            "git のリポジトリを開けません: C:/broken: fatal: not a git repository: C:/broken/missing second line"
+        );
+
+        let e = discover_error(start, b"  \n", Some(128));
+        assert_eq!(e.code, Code::Git);
+        assert!(e.message.contains("終了コード 128"), "{}", e.message);
     }
 
     #[test]

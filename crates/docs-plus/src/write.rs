@@ -2039,6 +2039,33 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, Code::InvalidArgument, "{e}");
         assert!(!e.message.contains("delete"), "{e}");
+        // 絶対パス（`/` 始まり・ドライブ付き）は、使えない文字を含んでいても「相対パスに」で断り、
+        // delete は勧めない（delete もできないパスなので）
+        for path in ["/tmp/a:b.md", "/tmp/a?b.md", "C:\\x\\a.md", "C:/x/a.md"] {
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(
+                e.message.contains("文書フォルダからの相対パス"),
+                "{path}: {e}"
+            );
+            assert!(!e.message.contains("delete"), "{path}: {e}");
+            // add_doc は先頭の `/` を取ってから検証する（今までの挙動）ので、`/` 始まりは
+            // paths.rs のテストで確かめる
+            if !path.starts_with('/') {
+                let e = dp.add_doc(add(path, "本文")).unwrap_err();
+                assert!(
+                    e.message.contains("文書フォルダからの相対パス"),
+                    "{path}: {e}"
+                );
+            }
+        }
         // ブランチも作らない
         for dir in [&repo.clone, &repo.origin] {
             assert_eq!(
