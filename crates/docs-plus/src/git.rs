@@ -552,6 +552,10 @@ impl Git {
             Ok(String::from_utf8_lossy(&out).trim().to_string())
         })();
         let _ = std::fs::remove_file(tmp_index);
+        // git が途中で失敗すると、index のロックのファイルが残ることがある（名前は毎回変わるので溜まる）
+        let mut lock = tmp_index.as_os_str().to_owned();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
         result
     }
 
@@ -611,8 +615,7 @@ impl Git {
             let _ = tx.send(buf);
         });
         std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = out_pipe.read_to_end(&mut sink);
+            let _ = std::io::copy(&mut out_pipe, &mut std::io::sink());
         });
         let status = wait_with_timeout(&mut child, &what, timeout, Child::try_wait)?;
         if !status.success() {
