@@ -720,21 +720,17 @@ impl DocsPlus {
             (Some(e), _) => state::record_fetch(c, Err(e)),
         })?;
         // allow_push が false のときは「fetch していない」扱いにする（保留分の書き込みだけ行い、push しない）
-        match self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms) {
-            crate::analytics::push::PushOutcome::Failed(e) => {
-                tracing::warn!(
-                    "検索の行動の記録を送れませんでした: {}",
-                    crate::analytics::push::redact_url_credentials(&e)
-                );
-            }
-            // push で origin の公開ブランチが進んだので、上で記録した先頭（push の前の値）を直す
-            crate::analytics::push::PushOutcome::Pushed { .. } => {
-                self.note_origin_head_after_push();
-            }
-            other => tracing::debug!("検索の行動の記録の push: {other:?}"),
-        }
+        // 失敗は push の側で（資格情報を伏せて）ログに出し、保存してある
+        let outcome = self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms);
+        tracing::debug!("検索の行動の記録の push: {outcome:?}");
         // push で origin の公開ブランチが進んだかもしれないので、取り直す（呼び出し元に最新を返す）
         let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        // 進んだときは、上で記録した先頭（push の前の値）も直す
+        if let (crate::analytics::push::PushOutcome::Pushed { .. }, Some(head)) =
+            (&outcome, &origin_public)
+        {
+            self.note_origin_head_after_push(head);
+        }
         Ok((fetch_error, origin_public))
     }
 

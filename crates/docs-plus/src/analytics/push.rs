@@ -1,4 +1,4 @@
-//! main への push（#31）。
+//! 検索の行動の記録の、main への push。
 //!
 //! push の結果を残すファイル（PushState）の読み書きと、main の自分のファイルへの push を置く。
 //! 置き場所は `.git\docs-plus\analytics-push.json`（FetchState と同じ state_dir）。
@@ -77,8 +77,10 @@ pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, json)?;
-    if let Err(e) = std::fs::rename(&tmp, state_dir.join(PUSH_STATE_FILE)) {
+    // 書き込みの途中で失敗しても（ディスクが一杯など）、作りかけの一時ファイルを残さない
+    let result = std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, state_dir.join(PUSH_STATE_FILE)));
+    if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -110,7 +112,7 @@ pub fn redact_url_credentials(raw: &str) -> String {
 /// `LPT0`〜`LPT9`。最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが
 /// main に入ると、Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
 /// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず取り出せる。`LPT0` は拒まれる。
-/// #66（PR #67）で `user_slug` が避ける名前とも同じ）。
+/// `user_slug` が避ける名前とも同じ）。
 fn is_windows_reserved_name(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or_default();
     matches!(
@@ -144,8 +146,8 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
     Some(s)
 }
 
-/// 読み取りの fetch（lazy fetch・画面の起動時の fetch）のあとに、別スレッドで行う push（D78・D81 の手当て）。
-/// 読み取りの応答を push で遅らせないため。`DocsPlus` が持ち、落とすときに終わるまで待つ
+/// 読み取りの fetch（lazy fetch・画面の起動時の fetch）のあとに、別スレッドで行う push。
+/// 読み取りの応答を push（最大で `PUSH_TIMEOUT` × 回数）で遅らせないため。`DocsPlus` が持ち、落とすときに終わるまで待つ
 /// （CLI がすぐ終わっても、push の途中でスレッドが切られてロックのファイルが残らないように）。
 #[derive(Default)]
 pub struct BackgroundPush {
@@ -241,22 +243,24 @@ impl DocsPlus {
         let mut slot = self.background_push().handle.lock().ok()?;
         let handle = slot.take()?;
         let outcome = handle.join().unwrap_or_else(|_| {
-            PushOutcome::Failed("検索の行動の記録を送るスレッドが異常終了しました".to_string())
+            // 結果は保存されていない（次の読み取りの fetch でやり直す）ので、ログにだけ残す
+            let msg = "検索の行動の記録を送るスレッドが異常終了しました".to_string();
+            tracing::warn!("{msg}");
+            PushOutcome::Failed(msg)
         });
         drop(slot);
-        if matches!(outcome, PushOutcome::Pushed { .. }) {
-            self.note_origin_head_after_push();
+        if matches!(outcome, PushOutcome::Pushed { .. })
+            && let Some(head) = self.cfg.git.resolve_commit(&self.cfg.origin_public_ref())
+        {
+            self.note_origin_head_after_push(&head);
         }
         Some(outcome)
     }
 
-    /// push で origin の公開ブランチが進んだあとに呼ぶ。fetch の状態に残す「origin の先頭」を今の先頭にする
-    /// （fetch の直後に記録した値は、push の前の先頭のため）。
-    pub(crate) fn note_origin_head_after_push(&self) {
-        let Some(head) = self.cfg.git.resolve_commit(&self.cfg.origin_public_ref()) else {
-            return;
-        };
-        if let Err(e) = self.with_conn(|c| crate::state::update_origin_head(c, &head)) {
+    /// push で origin の公開ブランチが `head` まで進んだあとに呼ぶ。fetch の状態に残す「origin の先頭」を
+    /// `head` にする（fetch の直後に記録した値は、push の前の先頭のため）。
+    pub(crate) fn note_origin_head_after_push(&self, head: &str) {
+        if let Err(e) = self.with_conn(|c| crate::state::update_origin_head(c, head)) {
             tracing::warn!("fetch の状態を更新できませんでした: {e}");
         }
     }
@@ -306,9 +310,9 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
 fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
     let git = &cfg.git;
     let user = &cfg.user;
-    // D18: 名前が決まらない人（unknown・エスケープで空）は共有のファイルに書かない。
+    // 名前が決まらない人（unknown・エスケープで空）は共有のファイルに書かない（同じファイルに混ざるため）。
     // 理由は分けて出す（日本語だけの名前は既定値ではない）。文頭は固定の文言にし、利用者名は後ろに置く
-    // （#33 の分類が文頭で見分けられるように。名前に何が入っていても分類がずれないように）
+    // （status で理由を分類するときに文頭で見分けられ、名前に何が入っていても分類がずれないように）
     if user == "unknown" {
         return Ok(PushOutcome::Failed(
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
@@ -342,10 +346,12 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
              （Windows で main を取り出せなくなるため）。config.local.toml の [user] name を別の名前にしてください。記録はローカルに残っています"
         )));
     }
-    let local = match read_local(git, user) {
+    let today = day_index(now_ms);
+    let mut local = match read_local(git, user) {
         Ok(l) => l.log,
         Err(e) => return Ok(PushOutcome::Failed(e.to_string())),
     };
+    local.prune(today, KEEP_DAYS);
     let public = &cfg.public_branch;
     let origin_ref = cfg.origin_public_ref();
     let state_dir = cfg.state_dir()?;
@@ -383,7 +389,8 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
                 let blobs = git.read_blobs(std::slice::from_ref(oid))?;
                 let Some(bytes) = blobs.get(oid) else {
                     return Ok(PushOutcome::Failed(format!(
-                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません"
+                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません。\
+                         記録はローカルに残っており、次の fetch のあとで送り直します"
                     )));
                 };
                 match UserLog::parse(bytes) {
@@ -398,10 +405,7 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
         };
         // 2. 古い日を落としてから和集合をとる（足されるものが無ければ送るものは無い。
         //    90 日より古い日だけがローカルに残っていても、updated_at だけのコミットは作らない）
-        let today = day_index(now_ms);
         merged.prune(today, KEEP_DAYS);
-        let mut local = local.clone();
-        local.prune(today, KEEP_DAYS);
         if !merged.union_with(&local) {
             return Ok(PushOutcome::NothingToPush);
         }
@@ -418,10 +422,7 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
             crate::state::now_ms()
         ));
         let tree = git.tree_with_file(&base, &file, &blob, &tmp_index)?;
-        let message = format!(
-            "analytics: {slug} の記録を更新 ({})",
-            day_key(day_index(now_ms))
-        );
+        let message = format!("analytics: {slug} の記録を更新 ({})", day_key(today));
         let commit = git.commit_tree(&tree, &[&base], &message, false)?;
         // 4. push。拒否されたら、origin/main が進んでいたときだけ作り直す
         match git.push(REMOTE, &format!("{commit}:refs/heads/{public}")) {
@@ -438,7 +439,7 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
                 }
                 if let Err(fe) = git.fetch_branch(REMOTE, public) {
                     return Ok(PushOutcome::Failed(format!(
-                        "push に失敗し（{last_error}）、取り込みも失敗しました（{}）",
+                        "push に失敗し（{last_error}）、取り込みも失敗しました（{}）。記録はローカルに残っており、次回に送り直します",
                         fe.message
                     )));
                 }
@@ -877,7 +878,7 @@ mod push_tests {
 
     #[test]
     fn skips_push_for_name_without_file_name_chars() {
-        // 日本語だけ・記号だけの名前は既定値ではない。ファイル名が作れないことを理由にする（D18）
+        // 日本語だけ・記号だけの名前は既定値ではない。ファイル名が作れないことを理由にする
         for name in ["山田太郎", "寺", "...", "！？"] {
             let m = skipped_push_reason(name);
             assert!(m.starts_with("利用者名からファイル名を作れない"), "{m}");
@@ -894,6 +895,13 @@ mod push_tests {
             assert!(m.starts_with("利用者名に ASCII 以外の文字"), "{m}");
             assert!(m.contains(&format!("{name:?}")), "{m}");
         }
+        // 文の全体（次の手順まで出ること）
+        assert_eq!(
+            skipped_push_reason("山田 taro"),
+            "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
+             main には push しません（別の人の記録が混ざらないように）。利用者名: \"山田 taro\"。\
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
+        );
         // ASCII だけの名前は、これまでどおり送る
         let repo = repo();
         git(&repo.clone, &["config", "user.name", "taro"]);
@@ -970,9 +978,7 @@ mod push_tests {
         let logs = capture_warnings(|| {
             dp.fetch_origin_with(&l, NOW, true).unwrap();
         });
-        // push.rs と write.rs の両方の warn
         assert!(logs.contains("main に push できませんでした"), "{logs}");
-        assert!(logs.contains("記録を送れませんでした"), "{logs}");
         assert!(logs.contains("https://example.com/r.git"), "{logs}");
         assert!(!logs.contains("ghp_SECRET"), "{logs}");
         assert!(!logs.contains("bot:"), "{logs}");
@@ -1142,7 +1148,7 @@ mod after_fetch_tests {
         );
         assert_eq!(s.last_attempt_at_ms, Some(NOW));
         assert_eq!(s.last_success_at_ms, None);
-        // 失敗でも 1 時間は NotDue（D15）
+        // 失敗でも 1 時間は NotDue（前回の試みから数える）
         assert_eq!(
             dp.analytics_after_fetch(&l, true, NOW + HOUR - 1),
             PushOutcome::NotDue
@@ -1388,14 +1394,7 @@ mod fetch_origin_tests {
 
     /// clone の pre-push フックで、push を `secs` 秒遅らせる。
     fn slow_down_push(repo: &crate::git::testutil::TestRepo, secs: u32) {
-        let hook = repo.clone.join(".git").join("hooks").join("pre-push");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        repo.set_pre_push_hook(&format!("#!/bin/sh\nsleep {secs}\n"));
     }
 
     fn own_log_on_main(repo: &crate::git::testutil::TestRepo) -> bool {
@@ -1412,7 +1411,7 @@ mod fetch_origin_tests {
 
     #[test]
     fn lazy_fetch_pushes_to_main() {
-        // issue #31 の完了条件・SEARCH_ANALYTICS 4.6: lazy fetch のついでに記録が main に入る
+        // lazy fetch のついでに、記録が main に入る
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
@@ -1445,7 +1444,7 @@ mod fetch_origin_tests {
 
     #[test]
     fn startup_fetch_pushes_to_main() {
-        // D81: DocsPlus::fetch（画面の起動時に呼ぶ）でも送る（SEARCH_ANALYTICS 4.6「行ってよい」）
+        // DocsPlus::fetch（画面の起動時に呼ぶ）でも送る
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
@@ -1461,11 +1460,12 @@ mod fetch_origin_tests {
 
     #[test]
     fn read_fetch_does_not_wait_for_push() {
-        // 読み取りの応答を push で遅らせない（D78 の手当て）。push は別スレッドで行い、ロックもそこで持つ
+        // 読み取りの応答を push で遅らせない。push は別スレッドで行い、ロックもそこで持つ
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
         make_lazy_fetch_due(&dp);
+        // push は 4 秒かかる。読み取りがそれを待てば 3 秒の上限を超える
         slow_down_push(&repo, 4);
         let start = std::time::Instant::now();
         dp.lazy_fetch().unwrap();
@@ -1560,6 +1560,7 @@ mod fetch_origin_tests {
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
+        // ロックの待ち（10 秒）より長い push
         slow_down_push(&repo, 12);
         let start = std::time::Instant::now();
         let dp = &dp;
@@ -1584,6 +1585,7 @@ mod fetch_origin_tests {
         let repo = repo();
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
+        // ロックの待ち（10 秒）より長い push
         slow_down_push(&repo, 12);
         let start = std::time::Instant::now();
         let dp = &dp;

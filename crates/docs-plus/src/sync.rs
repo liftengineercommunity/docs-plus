@@ -64,8 +64,8 @@ impl DocsPlus {
     pub fn fetch(&self) -> Result<()> {
         // 別スレッドの push がロックを持っていれば、終わるのを待ってから取る（write.rs の prepare と同じ）
         let lock = self.acquire_write_lock()?;
-        // 検索の記録の push も行う（SEARCH_ANALYTICS 4.6）。読み取りのための fetch なので、lazy fetch と同じく
-        // push は別スレッドで行い、ここでは待たない（D78・D81）
+        // 検索の記録の push も行う。読み取りのための fetch なので、lazy fetch と同じく
+        // push は別スレッドで行い、ここでは待たない
         let now = crate::state::now_ms();
         let (fetch_error, _) = self.fetch_origin_with(&lock, now, false)?;
         self.push_analytics_in_background(lock, fetch_error.is_none(), now);

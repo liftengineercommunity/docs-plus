@@ -58,8 +58,8 @@ impl DocsPlus {
         if !is_due(&self.with_conn(state::fetch_state)?, now) {
             return Ok(LazyFetch::Fresh);
         }
-        // 検索の記録の push も行う（SEARCH_ANALYTICS 4.6）。ただし読み取りの応答を遅らせないよう、
-        // push は別スレッドで行い、ここでは待たない（D78 の手当て。ロックはそのスレッドに渡す）
+        // 検索の記録の push も行う。ただし読み取りの応答を遅らせないよう、push は別スレッドで行い、
+        // ここでは待たない（ロックはそのスレッドに渡す）
         let (fetch_error, _) = self.fetch_origin_with(&lock, now, false)?;
         self.push_analytics_in_background(lock, fetch_error.is_none(), now);
         Ok(LazyFetch::Fetched)

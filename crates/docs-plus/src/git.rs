@@ -15,7 +15,7 @@ use crate::error::{Code, Error, Result};
 
 /// `push` の上限時間。push はロックを持ったまま行うので、そのあいだ書き込みを待たせてよい上限として決めた。
 /// ふつうの push は数秒で終わり、重めの pre-push フックや遅いネットワークにも足りる一方、ログイン画面の
-/// 入力待ちなどで止まったときにロックを持ち続けない長さ（D57）。
+/// 入力待ちなどで止まったときにロックを持ち続けない長さ。
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// push が終わったかを確かめる間隔。push は数秒かかるので、終わってから気づくまでの遅れ（最大でこの値）は
@@ -509,7 +509,6 @@ impl Git {
         c.args(["-c", "credential.interactive=never"]);
         c.args(args);
         c.env("GCM_INTERACTIVE", "never");
-        c.env("GIT_TERMINAL_PROMPT", "0");
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -517,8 +516,9 @@ impl Git {
         let mut child = c
             .spawn()
             .map_err(|e| Error::new(Code::Git, format!("git を実行できません: {e}")))?;
-        // パイプが詰まらないよう、出力は別スレッドで読む。孫プロセスがパイプを持っている間は終わらないが、
-        // タイムアウトのときは孫ごと止めるので、パイプが閉じて終わる
+        // パイプが詰まらないよう、出力は別スレッドで読む。孫プロセスがパイプを持っている間は終わらない。
+        // タイムアウトのときは孫ごと止めるので、パイプが閉じて終わる。git が自分で終わったときは孫を止めない
+        // （フックが意図して残したプロセスかもしれない）ので、その孫が終わるまでスレッドは残る
         let mut err_pipe = child.stderr.take().expect("stderr を piped にした");
         let mut out_pipe = child.stdout.take().expect("stdout を piped にした");
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -537,7 +537,8 @@ impl Git {
                 return Err(Error::new(
                     Code::Git,
                     format!(
-                        "git push に失敗しました（{status}）。理由を受け取れませんでした（フックが起こしたプロセスが出力を持ったままの可能性があります）"
+                        "git push に失敗しました（{status}）。理由を受け取れませんでした（フックが起こしたプロセスが出力を持ったままの可能性があります）。\
+                         pre-push フックを確かめるか、git push を手で実行して理由を見てください"
                     ),
                 ));
             };
@@ -704,13 +705,24 @@ pub(crate) mod testutil {
             let hooks = self.origin.join("hooks");
             std::fs::create_dir_all(&hooks).unwrap();
             let hook = hooks.join("pre-receive");
-            let body = format!("#!/bin/sh\necho \"{msg}\" >&2\nexit 1\n");
-            std::fs::write(&hook, body).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            write_hook(&hook, &format!("#!/bin/sh\necho \"{msg}\" >&2\nexit 1\n"));
+        }
+
+        /// clone（`clone`）の pre-push フックを `body` にする。
+        pub fn set_pre_push_hook(&self, body: &str) {
+            let hook = self.clone.join(".git").join("hooks").join("pre-push");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            write_hook(&hook, body);
+        }
+    }
+
+    /// フックのファイルを書き、Unix では実行できるようにする。
+    fn write_hook(hook: &Path, body: &str) {
+        std::fs::write(hook, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 }
@@ -760,14 +772,7 @@ mod tests {
     #[test]
     fn push_times_out_with_err() {
         let repo = TestRepo::new();
-        let hook = repo.clone.join(".git").join("hooks").join("pre-push");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\nsleep 20\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 20\n");
         let git = Git::discover(&repo.clone).unwrap();
         let start = Instant::now();
         let e = git
@@ -780,7 +785,7 @@ mod tests {
         );
         assert!(e.message.contains("終わらなかった"), "{}", e.message);
         // フックが無ければ普通に通る
-        std::fs::remove_file(&hook).unwrap();
+        std::fs::remove_file(repo.clone.join(".git").join("hooks").join("pre-push")).unwrap();
         git.push_with_timeout("origin", "HEAD:refs/heads/fast", Duration::from_secs(30))
             .unwrap();
         let heads = std::process::Command::new("git")
@@ -792,23 +797,11 @@ mod tests {
         assert!(heads.success());
     }
 
-    /// pre-push フックを `body` で置く。
-    fn put_pre_push_hook(repo: &TestRepo, body: &str) {
-        let hook = repo.clone.join(".git").join("hooks").join("pre-push");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
     #[test]
     fn push_failure_says_when_stderr_was_not_received() {
         // フックが起こしたプロセスが stderr を持ったまま残ると、git が失敗で終わっても stderr を読み終えられない
         let repo = TestRepo::new();
-        put_pre_push_hook(&repo, "#!/bin/sh\nsleep 8 >&2 &\nexit 1\n");
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 8 >&2 &\nexit 1\n");
         let git = Git::discover(&repo.clone).unwrap();
         let start = Instant::now();
         let e = git
@@ -830,7 +823,7 @@ mod tests {
     fn wait_failure_still_stops_the_child() {
         // try_wait が Err を返しても、子プロセスを残さない
         let repo = TestRepo::new();
-        put_pre_push_hook(&repo, "#!/bin/sh\nsleep 20\n");
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 20\n");
         let git = Git::discover(&repo.clone).unwrap();
         let mut c = git.command();
         c.args(["push", "--quiet", "origin", "HEAD:refs/heads/y"])
@@ -873,13 +866,10 @@ mod tests {
         // フックのシェル（git の子）と、その子の sleep（孫）の両方が終わっていること
         let repo = TestRepo::new();
         let pids = repo.clone.join("hook-pids");
-        put_pre_push_hook(
-            &repo,
-            &format!(
-                "#!/bin/sh\nsleep 20 &\necho \"$$ $!\" > '{}'\nwait\n",
-                pids.display()
-            ),
-        );
+        repo.set_pre_push_hook(&format!(
+            "#!/bin/sh\nsleep 20 &\necho \"$$ $!\" > '{}'\nwait\n",
+            pids.display()
+        ));
         let git = Git::discover(&repo.clone).unwrap();
         let e = git
             .push_with_timeout(

@@ -1,4 +1,4 @@
-//! CLI の読み取り（`docs+ get`）の lazy fetch で、検索の記録を main に push する（issue #31・SEARCH_ANALYTICS 4.6）。
+//! CLI の読み取り（`docs+ get`）の lazy fetch で、検索の記録を main に push する。
 //! push は別スレッドで行うので、CLI がすぐ終わっても、記録・ロック・push の結果が壊れないこと。
 
 use std::path::Path;
