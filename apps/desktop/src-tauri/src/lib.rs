@@ -9,7 +9,7 @@ use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
 use docs_plus::search::{Filters, ListParams, ListResult, SearchParams, SearchResult, Sort};
 use docs_plus::star::{StarredDoc, StarsResult};
-use docs_plus::sync::ReviewDocument;
+use docs_plus::sync::{ReviewDocument, SyncResult};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
@@ -226,6 +226,50 @@ async fn review_documents(core: State<'_, DesktopCore>) -> Result<Vec<ReviewDocu
     core.query(DocsPlus::documents_to_review).await
 }
 
+/// 取り込みの画面（SPEC_DIFF A-7）。取り込みの操作はせず、取り込み待ちの文書と事前チェックの結果だけを返す
+#[derive(Debug, Serialize)]
+struct SyncPreview {
+    /// 事前チェック（sync の dry_run）を通ったときの結果
+    check: Option<SyncResult>,
+    /// 取り込めないときの理由と復旧手順（core のメッセージのまま）
+    blocked: Option<String>,
+    /// origin の公開ブランチ側で変わった文書。手元に無い文書は title が null
+    incoming: Vec<IncomingDoc>,
+}
+
+#[derive(Debug, Serialize)]
+struct IncomingDoc {
+    path: String,
+    title: Option<String>,
+}
+
+/// dry_run は fetch するので、呼ぶのは画面で取り込みの一覧を開いたときだけにする
+fn sync_preview(core: &DocsPlus) -> CoreResult<SyncPreview> {
+    let (check, blocked) = match core.sync(true) {
+        Ok(result) => (Some(result), None),
+        Err(error) => (None, Some(error.message)),
+    };
+    let index = core.index()?;
+    let incoming = core
+        .changed_doc_paths()?
+        .into_iter()
+        .map(|path| IncomingDoc {
+            title: index.get(&path).map(|doc| doc.summary().title),
+            path,
+        })
+        .collect();
+    Ok(SyncPreview {
+        check,
+        blocked,
+        incoming,
+    })
+}
+
+#[tauri::command]
+async fn preview_sync(core: State<'_, DesktopCore>) -> Result<SyncPreview, String> {
+    core.query(sync_preview).await
+}
+
 /// 監査の画面。MCP の audit と同じく、ローカルの公開ブランチの文書を調べる
 fn audit_docs(core: &DocsPlus) -> CoreResult<AuditReport> {
     let (report, _) = core.audit(None)?;
@@ -272,7 +316,8 @@ pub fn run() {
             review_documents,
             stars,
             set_document_star,
-            audit_documents
+            audit_documents,
+            preview_sync
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

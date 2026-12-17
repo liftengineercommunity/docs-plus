@@ -328,3 +328,53 @@ fn audits_the_local_public_branch() {
         report.findings
     );
 }
+
+/// origin（src）と、それを clone した手元（work）。手元の main はチェックアウトしている。
+fn cloned_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let work = dir.path().join("work");
+    fs::create_dir_all(src.join("documents")).unwrap();
+    git(&src, &["init", "-qb", "main"]);
+    fs::write(src.join("documents/a.md"), "---\ntitle: A\n---\n").unwrap();
+    commit(&src);
+    git(
+        dir.path(),
+        &["clone", "-q", src.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    (dir, src, work)
+}
+
+#[test]
+fn previews_sync_without_moving_the_local_branch() {
+    let (_dir, src, work) = cloned_fixture();
+    fs::write(src.join("documents/b.md"), "---\ntitle: B\n---\n").unwrap();
+    commit(&src);
+    let core = open_core(Some(work.clone())).unwrap();
+    let before = core.cfg.read_ref().unwrap().1;
+
+    let preview = sync_preview(&core).unwrap();
+
+    assert_eq!(preview.check.as_ref().unwrap().status, "dry_run");
+    assert!(preview.blocked.is_none());
+    assert_eq!(preview.incoming.len(), 1);
+    assert_eq!(preview.incoming[0].path, "b.md");
+    // 手元にまだ無い文書なので title は無い
+    assert!(preview.incoming[0].title.is_none());
+    assert_eq!(core.cfg.read_ref().unwrap().1, before);
+}
+
+#[test]
+fn previews_why_sync_is_blocked() {
+    let (_dir, src, work) = cloned_fixture();
+    fs::write(src.join("documents/b.md"), "---\ntitle: B\n---\n").unwrap();
+    commit(&src);
+    fs::write(work.join("documents/c.md"), "---\ntitle: C\n---\n").unwrap();
+    commit(&work);
+    let core = open_core(Some(work)).unwrap();
+
+    let preview = sync_preview(&core).unwrap();
+
+    assert!(preview.check.is_none());
+    assert!(preview.blocked.unwrap().contains("ff-only"));
+}
