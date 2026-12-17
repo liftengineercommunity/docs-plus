@@ -6,7 +6,6 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
@@ -67,26 +66,15 @@ pub fn load_push_state(state_dir: &Path) -> PushState {
     serde_json::from_slice(body).unwrap_or_default()
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 一時ファイルに書いてから rename で置き換える。既存のファイルがあっても上書きできる。
+/// `fsutil::write_replace`（一時ファイルに書いてから、やり直し付きで rename）で置き換える。
+/// 既存のファイルがあっても上書きできる。残った一時ファイル（`.tmp`）は `load_push_state` が
+/// `PUSH_STATE_FILE` だけを読むので拾わない。
 pub fn save_push_state(state_dir: &Path, s: &PushState) -> Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let mut json = serde_json::to_string_pretty(s)
         .map_err(|e| Error::internal(format!("push の結果を JSON にできません: {e}")))?;
     json.push('\n');
-    let tmp = state_dir.join(format!(
-        ".{PUSH_STATE_FILE}.{}-{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    // 書き込みの途中で失敗しても（ディスクが一杯など）、作りかけの一時ファイルを残さない
-    let result = std::fs::write(&tmp, json)
-        .and_then(|()| std::fs::rename(&tmp, state_dir.join(PUSH_STATE_FILE)));
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    crate::fsutil::write_replace(&state_dir.join(PUSH_STATE_FILE), json.as_bytes())?;
     Ok(())
 }
 
