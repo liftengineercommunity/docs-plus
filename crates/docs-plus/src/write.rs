@@ -1559,7 +1559,15 @@ impl DocsPlus {
             ) else {
                 continue;
             };
-            own_deleted.extend(deleted.iter().filter_map(|p| doc_path(p)));
+            // 綴りを変える改名（消したファイルと、畳むと同じになるファイルを同じブランチで追加した）だけを数える。
+            // ただ消しただけのブランチは、マージされないこともあるので、公開ブランチの綴りは比べたままにする
+            let renamed_to: HashSet<String> = added.iter().map(|p| fs_fold(p)).collect();
+            own_deleted.extend(
+                deleted
+                    .iter()
+                    .filter(|p| renamed_to.contains(&fs_fold(p)))
+                    .filter_map(|p| doc_path(p)),
+            );
             existing.extend(added.iter().filter_map(|p| doc_path(p)).map(|p| {
                 (
                     p,
@@ -2599,6 +2607,42 @@ mod tests {
         a.summary = "支払い".into();
         let r = dp.add_doc(a);
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// 自分のほかのブランチが文書を消しただけ（改名ではない）なら、公開ブランチの綴りとは比べたままにする
+    /// （そのブランチがマージされないこともある。#77）
+    #[test]
+    fn own_branch_that_only_deletes_does_not_hide_public_spelling() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let del = DeleteArgs {
+            path: "ops/oncall.md".into(),
+            base: blob,
+            ..Default::default()
+        };
+        let mut r = dp.delete_doc(del.clone()).unwrap();
+        if r.status == "needs_review" {
+            r = dp
+                .delete_doc(DeleteArgs {
+                    check_token: r.check_token.clone(),
+                    review: ok_all(&r),
+                    ..del
+                })
+                .unwrap();
+        }
+        assert_eq!(r.status, "written", "{r:#?}");
+
+        let e = dp.add_doc(add("OPS/ONCALL.md", "別の文書")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        let e = dp.add_doc(add("OPS/new.md", "別の文書")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
     }
 
     /// 同じ group（同じブランチ）の中の文書とも比べる（#77）
