@@ -113,6 +113,18 @@ pub struct Config {
 /// 書き込みの検証（#69 の `paths::validate_writable_doc_path`）と同じ。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
+    // エラーには設定した値を出すが、制御文字は `\u{1b}` のような見える形にする
+    // （共有の設定に書いた ESC などで、読み込んだ人の端末を操作させない）
+    let shown: String = dir
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
     // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
     // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）。
     // 末尾の `/` を落とす前の値で見る（`C:/` は `C:` になるので、落とした後では見分けられない）
@@ -124,7 +136,7 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     // `is_absolute` も偽になるので、下の相対パスの検証を通ってしまう
     if !drive_absolute && let Some(c) = d.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
         return Err(Error::invalid(format!(
-            "文書フォルダに Windows で使えない文字は使えません（`{c}`。< > : \" | ? * を含まない名前にしてください）: {dir}"
+            "文書フォルダに Windows で使えない文字は使えません（`{c}`。< > : \" | ? * を含まない名前にしてください）: {shown}"
         )));
     }
     if drive_absolute
@@ -133,25 +145,25 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         || d.contains('\\')
     {
         return Err(Error::invalid(format!(
-            "文書フォルダはリポジトリのルートからの相対パスにしてください: {dir}"
+            "文書フォルダはリポジトリのルートからの相対パスにしてください: {shown}"
         )));
     }
     if d.chars().any(char::is_control) {
         return Err(Error::invalid(format!(
-            "文書フォルダに制御文字は使えません: {dir}"
+            "文書フォルダに制御文字は使えません: {shown}"
         )));
     }
     for seg in d.split('/') {
         if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・\
-                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {dir}"
+                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {shown}"
             )));
         }
         if seg.ends_with(['.', ' ']) {
             return Err(Error::invalid(format!(
                 "文書フォルダに `.` か空白で終わる名前は使えません（`{seg}`。Windows で使えないので、\
-                 フォルダ名の最後の `.` と空白を取ってください）: {dir}"
+                 フォルダ名の最後の `.` と空白を取ってください）: {shown}"
             )));
         }
     }
@@ -526,6 +538,8 @@ mod tests {
             ("a/b./", ENDS),
             ("do\u{1}cs", CONTROL),
             ("do\tcs", CONTROL),
+            ("do\u{1b}[2Jcs", CONTROL),
+            ("a:b\u{1b}[2J", CHARS),
         ];
         for (dir, why) in bad {
             // config.toml の dirs（先頭でなくても断る）
@@ -547,7 +561,13 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
-            assert!(e.message.ends_with(&format!(": {dir}")), "{dir:?}: {e}");
+            // 値は制御文字を見える形にして出す（設定に書いた ESC などで端末を操作させない）
+            assert!(!e.message.contains(char::is_control), "{dir:?}: {e:?}");
+            let shown = dir
+                .replace('\u{1}', "\\u{1}")
+                .replace('\t', "\\t")
+                .replace('\u{1b}', "\\u{1b}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
 
             // --docs-dir
             let repo = TestRepo::new();
@@ -568,6 +588,7 @@ mod tests {
             "C:/",
             "C:\\",
             "/C:/docs",
+            "../\u{1b}[2J",
         ] {
             let repo = TestRepo::new();
             let e = Config::load(&Overrides {
@@ -577,6 +598,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains("相対パスにしてください"), "{dir:?}: {e}");
+            assert!(!e.message.contains(char::is_control), "{dir:?}: {e:?}");
         }
         // 近いが git for Windows が受け付け、取り出せる名前は使える
         let repo = TestRepo::new();
