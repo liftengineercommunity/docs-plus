@@ -27,7 +27,7 @@ SPEC は主に裏側（索引・MCP・git の扱い）を定めていて、人�
 - **技術選定**。Tauri + React + TypeScript + Vite（SPEC 第7章に追記）
 - **画面がローカルに書くもの**（#80）。見るだけの画面の例外として、次の 2 つだけはローカルに書く。どちらも git の公開ブランチ・文書・作業ブランチには書かず、push もしない
   - スター（状態 DB の `star`。OPEN_DECISIONS #18）
-  - 検索結果から開いた文書の、検索の行動の記録（ローカルの orphan ブランチ `docs-plus-analytics`。SEARCH_ANALYTICS 3 章の「人間（画面）」の経路）。`[user] analytics = false` で止まる
+  - 検索の行動の記録（ローカルの orphan ブランチ `docs-plus-analytics`。SEARCH_ANALYTICS 3 章の「人間（画面）」の経路）。画面で開いたすべての文書の閲覧（検索結果・一覧・スター・関連文書・取り込みの一覧など、どこから開いても）と、検索結果から開いたときの検索語との組。`[user] analytics = false` で止まる
 
 ### A-2. 起動時の fetch
 
