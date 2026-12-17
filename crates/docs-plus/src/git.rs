@@ -46,11 +46,13 @@ struct RawTreeEntry {
     name: Vec<u8>,
 }
 
-/// git が `.git` とみなす名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する。
+/// `.git` の別名として断る名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する。
 /// HFS の別名として、見えない文字（U+200C〜U+200F・U+202A〜U+202E・U+206A〜U+206F・U+FEFF）も無視する）か。
 /// 一時 index を使っていたときに git が拒んでいたもの（`core.protectNTFS` はどの OS でも、`core.protectHFS` は
 /// macOS で既定で有効）で、`git fsck` も `hasDotgit` として扱う。HFS の別名も OS を問わず断る（`git fsck` は
 /// OS を問わず `hasDotgit` とし、受け取る側が fsck していると push が断られ、macOS では取り出せないため）。
+/// 見えない文字を消した後で NTFS の判定もするので、git が `.git` とみなす名前より少し広く断る
+/// （`git\u{200c}~1`・`.git\u{200c}.` なども断る。断りすぎる向きで壊れるものは無い）。
 fn is_dotgit_name(part: &str) -> bool {
     let visible: String = part
         .chars()

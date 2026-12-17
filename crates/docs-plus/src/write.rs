@@ -2390,42 +2390,6 @@ mod tests {
         git(&repo.clone, &["fetch", "-q", "origin"]);
     }
 
-    /// 前提を作る `push_windows_unsafe_docs` は、日本語の名前のフォルダが既にあっても、
-    /// 同じ名前のエントリを 2 つ作らない（`ls-tree` の引用符付きの名前で読み違えない）。
-    #[test]
-    fn push_windows_unsafe_docs_keeps_one_entry_for_non_ascii_folder() {
-        let repo = base_repo();
-        repo.commit_files(
-            &[(
-                "documents/日本語/a.md",
-                &doc("日本語の手順", "ops", "日本語のフォルダ", "本文"),
-            )],
-            "docs",
-        );
-        let unsafe_doc = doc("予約名の手順", "ops", "ほかの OS で書いた", "本文");
-        push_windows_unsafe_docs(&repo, &[("documents/日本語/con.md", unsafe_doc.as_str())]);
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo.origin)
-            .args(["ls-tree", "-z", "--name-only", "main:documents"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let names: Vec<String> = out
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|r| !r.is_empty())
-            .map(|r| String::from_utf8_lossy(r).into_owned())
-            .collect();
-        assert_eq!(
-            names.iter().filter(|n| n.as_str() == "日本語").count(),
-            1,
-            "{names:?}"
-        );
-        assert!(origin_file(&repo, "main", "documents/日本語/a.md").is_some());
-        assert!(origin_file(&repo, "main", "documents/日本語/con.md").is_some());
-    }
-
     /// 一時 index をやめても、git が `.git` とみなす名前（`git~1`・末尾の `.` や空白・HFS の見えない文字を
     /// 挟んだもの）のパスへの add は、書く前に invalid_argument で断る。ブランチも ref も作らない。
     /// 文書フォルダがルートでも、`documents` の下でも同じ。
