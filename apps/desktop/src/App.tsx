@@ -1,94 +1,119 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadStartupStatus } from "./api";
 import DocumentView from "./DocumentView";
 import ReviewView from "./ReviewView";
 import SearchView from "./SearchView";
-import StatusView from "./StatusView";
-import { Freshness, Notice } from "./presentation";
+import { FetchFailure, Freshness } from "./presentation";
 import { useRequest } from "./useRequest";
 import "./App.css";
 
-type Page = "status" | "search" | "document" | "review";
-type View = { page: Exclude<Page, "document"> } | { page: "document"; path?: string };
-
-const tabs: { page: Page; label: string }[] = [
-  { page: "status", label: "状態" },
-  { page: "search", label: "検索" },
-  { page: "document", label: "文書" },
-  { page: "review", label: "確認が要る文書" },
-];
+/** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
+type ListView = "results" | "review";
 
 export default function App() {
   const startup = useRequest("startup", loadStartupStatus);
-  const [history, setHistory] = useState<View[]>([{ page: "status" }]);
-  const view = history[history.length - 1];
   const repository = startup.status === "success" ? startup.data : undefined;
+  const [draft, setDraft] = useState("");
+  /** 確定した検索語（Enter・検索ボタンで確定したもの） */
+  const [query, setQuery] = useState("");
+  const [listView, setListView] = useState<ListView>("results");
+  /** 右のペインで開いた文書の履歴。末尾が今開いている文書 */
+  const [docHistory, setDocHistory] = useState<string[]>([]);
+  const docPath = docHistory[docHistory.length - 1] as string | undefined;
+  const docPane = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    window.scrollTo(0, 0);
-  }, [view]);
+    docPane.current?.scrollTo(0, 0);
+  }, [docPath]);
 
   function openDocument(path: string) {
-    if (view.page === "document" && view.path === path) return;
-    setHistory((previous) => [...previous, { page: "document", path }]);
+    if (path === docPath) return;
+    setDocHistory((previous) => [...previous, path]);
   }
 
   function goBack() {
-    setHistory((previous) => previous.slice(0, -1));
+    setDocHistory((previous) => previous.slice(0, -1));
   }
 
   return (
-    <>
-      <header className="top">
-        <div className="frame">
-          <h1>docs+</h1>
-          {repository && (
-            <>
-              <p className="repo">{repository.status.repo}</p>
-              <nav aria-label="画面">
-                {tabs.map(({ page, label }) => (
-                  <button
-                    key={page}
-                    type="button"
-                    aria-current={view.page === page ? "page" : undefined}
-                    onClick={() => setHistory([{ page }])}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </nav>
-            </>
-          )}
-        </div>
-      </header>
-
-      <main className="frame">
-        {startup.status === "loading" && (
-          <p role="status">リポジトリを開き、origin を確認しています…</p>
-        )}
-        {startup.status === "error" && (
-          <Notice error={"リポジトリを読み込めませんでした。\n" + startup.message} />
-        )}
+    <div className="app">
+      <header className="app-header">
+        <h1>
+          docs+
+          {repository && <span className="app-sub">{repository.status.repo}</span>}
+        </h1>
         {repository && (
           <>
-            {view.page !== "search" && <Freshness asOf={repository.asOf} />}
-            {view.page === "status" && <StatusView status={repository.status} asOf={repository.asOf} />}
-            {/* 文書詳細から戻ってきたときも、直前の検索結果を表示する。 */}
-            <section aria-label="検索" hidden={view.page !== "search"}>
-              <SearchView asOf={repository.asOf} openDocument={openDocument} />
-            </section>
-            {view.page === "document" && (
-              <DocumentView
-                key={view.path ?? ""}
-                path={view.path}
-                openDocument={openDocument}
-                back={history.length > 1 ? goBack : undefined}
-              />
-            )}
-            {view.page === "review" && <ReviewView openDocument={openDocument} />}
+            <Freshness asOf={repository.asOf} />
+            <nav className="attention-nav" aria-label="気にかけること">
+              <button
+                type="button"
+                className="attention-button"
+                aria-pressed={listView === "review"}
+                onClick={() => setListView(listView === "review" ? "results" : "review")}
+              >
+                確認が要る文書
+              </button>
+            </nav>
           </>
         )}
-      </main>
-    </>
+      </header>
+
+      {repository && <FetchFailure asOf={repository.asOf} />}
+
+      <form className="search-form" role="search" onSubmit={(event) => {
+        event.preventDefault();
+        setQuery(draft.trim());
+        setListView("results");
+      }}>
+        <label htmlFor="query" className="visually-hidden">検索語・タグ</label>
+        <div className="search-row">
+          <input
+            id="query"
+            type="search"
+            placeholder="検索語・タグ（例 [api] 決済）"
+            value={draft}
+            disabled={!repository}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+          />
+          <button type="submit" disabled={!repository || !draft.trim()}>検索</button>
+        </div>
+      </form>
+
+      {startup.status === "loading" && (
+        <div className="placeholder" role="status">リポジトリを開き、origin を確認しています…</div>
+      )}
+      {startup.status === "error" && (
+        <div className="placeholder" role="alert">
+          <p>リポジトリを読み込めませんでした。</p>
+          <p className="hint">{startup.message}</p>
+        </div>
+      )}
+      {repository && (
+        <div className="panes">
+          <section className="pane pane-results" aria-label="一覧">
+            {/* 一覧から戻ってきたときも、直前の検索結果を表示する。 */}
+            <div hidden={listView !== "results"}>
+              <SearchView query={query} selectedPath={docPath} openDocument={openDocument} />
+            </div>
+            {listView === "review" && (
+              <ReviewView
+                openDocument={openDocument}
+                selectedPath={docPath}
+                back={() => setListView("results")}
+              />
+            )}
+          </section>
+          <section className="pane pane-doc" aria-label="文書" ref={docPane}>
+            <DocumentView
+              key={docPath ?? ""}
+              path={docPath}
+              openDocument={openDocument}
+              back={docHistory.length > 1 ? goBack : undefined}
+            />
+          </section>
+        </div>
+      )}
+    </div>
   );
 }

@@ -4,56 +4,83 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { loadDocument } from "./api";
 import type { DocDetail, DocRef, OpenDocument } from "./api";
-import { Notice, Tags, formatDate } from "./presentation";
+import { Notice, formatDate } from "./presentation";
 import { errorMessage, useRequest } from "./useRequest";
 
 export default function DocumentView({ path, openDocument, back }: {
   path?: string; openDocument: OpenDocument; back?: () => void;
 }) {
-  const [text, setText] = useState(path ?? "");
   const response = useRequest(path ?? null, loadDocument);
   const result = response.status === "success" ? response.data : undefined;
   const doc = result?.docs[0];
+
+  if (!path) return <OpenByPath openDocument={openDocument} />;
   return (
     <section aria-label="文書詳細">
-      {back && <button type="button" className="text-button back" onClick={back}>← 戻る</button>}
-      {!doc && <h2>文書を開く</h2>}
-      <form className="field" onSubmit={(event) => {
+      {response.status === "loading" && <div className="placeholder" role="status">読み込み中…</div>}
+      {response.status === "error" && <Failure path={path} message={response.message} back={back} />}
+      {result?.missing?.length ? <Failure path={path} message="見つかりませんでした。" back={back} /> : null}
+      {result?.not_fetched?.length
+        ? <Failure path={path} message="サイズの上限を超えています。" back={back} />
+        : null}
+      {doc && <DocumentBody doc={doc} openDocument={openDocument} back={back} />}
+    </section>
+  );
+}
+
+function BackButton({ back }: { back?: () => void }) {
+  return back ? <button type="button" className="link-button back" onClick={back}>← 前の文書に戻る</button> : null;
+}
+
+function Failure({ path, message, back }: { path: string; message: string; back?: () => void }) {
+  return (
+    <div className="placeholder" role="alert">
+      <BackButton back={back} />
+      <p>文書を開けませんでした: {path}</p>
+      <p className="hint">{message}</p>
+    </div>
+  );
+}
+
+/** まだ何も開いていないときの案内。パスを直接入れて開くこともできる */
+function OpenByPath({ openDocument }: { openDocument: OpenDocument }) {
+  const [text, setText] = useState("");
+  return (
+    <div className="placeholder">
+      <p>結果から文書を選ぶと、ここに本文を表示します。</p>
+      <form className="open-by-path" onSubmit={(event) => {
         event.preventDefault();
         if (text.trim()) openDocument(text.trim());
       }}>
-        <label htmlFor="doc-path">文書フォルダ内のパス</label>
-        <div>
+        <label htmlFor="doc-path" className="hint">文書フォルダ内のパスで開く</label>
+        <div className="search-row">
           <input id="doc-path" required placeholder="例 guide/intro.md" value={text}
             onChange={(event) => setText(event.currentTarget.value)} />
           <button type="submit" disabled={!text.trim()}>開く</button>
         </div>
       </form>
-      {response.status === "loading" && <p role="status">文書を読み込み中…</p>}
-      {response.status === "error" && <Notice error={response.message} />}
-      {result?.missing?.length ? <Notice error={path + " は見つかりませんでした。"} /> : null}
-      {result?.not_fetched?.length ? <Notice error={path + " はサイズの上限を超えています。"} /> : null}
-      {doc && <DocumentBody doc={doc} openDocument={openDocument} />}
-    </section>
+    </div>
   );
 }
 
-function Related({ title, docs, openDocument }: {
-  title: string; docs: DocRef[]; openDocument: OpenDocument;
+function Related({ id, title, docs, openDocument }: {
+  id: string; title: string; docs: DocRef[]; openDocument: OpenDocument;
 }) {
   return (
-    <section className="relations">
+    <section className="doc-links" id={id}>
       <h3>{title}</h3>
-      {docs.length === 0 ? <p>ありません</p> : (
-        <ul className="entries">
+      {docs.length === 0 ? <p className="hint">ありません</p> : (
+        <ul>
           {docs.map((doc) => (
             <li key={doc.path}>
-              {doc.title === null ? <span>見つかりません</span> : (
-                <button className="text-button" type="button" onClick={() => openDocument(doc.path)}>
+              {doc.title === null ? (
+                <span className="broken" title="この文書は見つかりません">{doc.path}（リンク切れ）</span>
+              ) : (
+                <button className="link" type="button" onClick={() => openDocument(doc.path)}>
                   {doc.title}
+                  <span className="link-path">{doc.path}</span>
                 </button>
               )}
-              <code className="path">{doc.path}</code>
             </li>
           ))}
         </ul>
@@ -62,19 +89,27 @@ function Related({ title, docs, openDocument }: {
   );
 }
 
-function DocumentBody({ doc, openDocument }: { doc: DocDetail; openDocument: OpenDocument }) {
+function DocumentBody({ doc, openDocument, back }: {
+  doc: DocDetail; openDocument: OpenDocument; back?: () => void;
+}) {
   const [linkError, setLinkError] = useState<string>();
+  const linkCount = doc.related.length + doc.backlinks.length;
   return (
-    <article>
-      <h2>{doc.title}</h2>
-      <code className="path">{doc.path}</code>
-      <p>{doc.summary}</p>
-      <Tags tags={doc.tags} />
-      {doc.updated_at !== undefined && (
-        <p className="freshness">更新 {formatDate(doc.updated_at * 1_000)}</p>
-      )}
+    <article className="doc">
+      <BackButton back={back} />
+      <header className="doc-header">
+        <h2>{doc.title}</h2>
+        <p className="doc-path">{doc.path}</p>
+        <div className="doc-meta">
+          {doc.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
+          {doc.updated_at !== undefined && (
+            <span className="meta-date">更新 {formatDate(doc.updated_at * 1_000)}</span>
+          )}
+        </div>
+        {doc.summary && <p className="doc-summary">{doc.summary}</p>}
+      </header>
       {linkError && <Notice error={linkError} />}
-      <div className="markdown">
+      <div className="doc-body">
         <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
           a: ({ href, children }) => {
             if (href && /^https?:\/\//i.test(href)) {
@@ -87,14 +122,20 @@ function DocumentBody({ doc, openDocument }: { doc: DocDetail; openDocument: Ope
             }
             const path = href ? markdownDocPath(doc.path, href) : undefined;
             return path
-              ? <button type="button" className="text-button" onClick={() => openDocument(path)}>{children}</button>
+              ? <button type="button" className="link" onClick={() => openDocument(path)}>{children}</button>
               : <>{children}</>;
           },
           img: ({ alt }) => <>{alt}</>,
         }}>{doc.body}</Markdown>
       </div>
-      <Related title="関連文書" docs={doc.related} openDocument={openDocument} />
-      <Related title="この文書を参照している文書" docs={doc.backlinks} openDocument={openDocument} />
+      <details className="doc-footer" open>
+        <summary>関連文書と参照元 <span className="doc-footer-count">{linkCount}</span></summary>
+        <div className="doc-footer-body">
+          <Related id="doc-related" title="関連文書" docs={doc.related} openDocument={openDocument} />
+          <Related id="doc-backlinks" title="この文書を参照している文書" docs={doc.backlinks}
+            openDocument={openDocument} />
+        </div>
+      </details>
     </article>
   );
 }
