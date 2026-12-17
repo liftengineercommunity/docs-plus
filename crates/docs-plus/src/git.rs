@@ -95,19 +95,32 @@ fn discover_error(start: &Path, stderr: &[u8], exit_code: Option<i32>) -> Error 
     let stderr = String::from_utf8_lossy(stderr);
     // git 2.36 より前（2.35.2 や、修正を取り込んだ古い版）は `unsafe repository ('...' is owned by someone else)`
     if stderr.contains("detected dubious ownership") || stderr.contains("unsafe repository (") {
-        let command = match safe_directory_from(&stderr) {
-            // Windows のパスは `"` を含まないので、そのまま囲めばスペースを含むパスでも貼り付けて動く
-            Some(path) => format!("git config --global --add safe.directory \"{path}\""),
-            None => format!(
-                "git config --global --add safe.directory \"<リポジトリのルートのパス>\"（git の出力: {}）",
-                one_line(&stderr)
+        // 所有者を確かめるのは git が見つけたリポジトリのルート（`.git`）で、start（`--repo` やサブフォルダ）ではない。
+        // 案内からルートが取れたときだけ、そのルートを主語にする
+        let (subject, command) = match safe_directory_from(&stderr) {
+            // `"…"` で囲んで出す。git の引用（`'…'`）をそのまま出すと、`'\''` を読めない PowerShell・cmd で動かない。
+            // スペースを含むパスは 1 つの引数として渡る。ただし `$`・`` ` ``・`!`・`%` を含むパスは、貼り付けたシェルが
+            // 展開することがある（例: 対話モードの Git Bash は `"…"` の中の `!` を history 展開する）。まれなので対応しない。
+            // macOS・Linux では `"` や `\` もパスに入りうるが、この案内は主に Windows 向け
+            Some(path) => (
+                format!("{path} はフォルダの所有者が今のユーザーと違う"),
+                format!("git config --global --add safe.directory \"{path}\""),
+            ),
+            None => (
+                format!(
+                    "{} を含むリポジトリのルートのフォルダは、所有者が今のユーザーと違う",
+                    start.display()
+                ),
+                format!(
+                    "git config --global --add safe.directory \"<リポジトリのルートのパス>\"（git の出力: {}）",
+                    one_line(&stderr)
+                ),
             ),
         };
         return Error::new(
             Code::Git,
             format!(
-                "git がリポジトリを開きません: {} はフォルダの所有者が今のユーザーと違うため、git が安全のために拒否しました（dubious ownership）。信頼できるリポジトリなら、次を実行してからやり直してください: {command}",
-                start.display()
+                "git がリポジトリを開きません: {subject}ため、git が安全のために拒否しました（dubious ownership）。信頼できるリポジトリなら、次を実行してからやり直してください: {command}"
             ),
         );
     }
@@ -707,10 +720,16 @@ mod tests {
             ("C:/repo", "C:/repo"),
             ("'C:/My Repo'", "C:/My Repo"),
             ("'C:/it'\\''s'", "C:/it's"),
-            ("'C:/a'\\!'b'", "C:/a!b"),
         ] {
             let e = discover_error(start, dubious_stderr(quoted).as_bytes(), Some(128));
             assert_eq!(e.code, Code::Git);
+            // 主語は git の案内のルートで、start ではない
+            assert!(
+                e.message.contains(&format!("{path} はフォルダの所有者が")),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains("My Repo/sub"), "{}", e.message);
             assert!(
                 e.message.contains(&format!(
                     "git config --global --add safe.directory \"{path}\""
@@ -747,6 +766,18 @@ mod tests {
             Some(128),
         );
         assert_eq!(e.code, Code::Git);
+        // 取れなかったときは、start が所有者違いのフォルダだとは言わない
+        assert!(
+            e.message
+                .contains("C:/My Repo/sub を含むリポジトリのルートのフォルダは"),
+            "{}",
+            e.message
+        );
+        assert!(
+            !e.message.contains("C:/My Repo/sub はフォルダの所有者"),
+            "{}",
+            e.message
+        );
         assert!(
             e.message.contains("<リポジトリのルートのパス>"),
             "{}",
@@ -757,6 +788,17 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn sq_dequote_restores_the_paths_git_quotes_for_sh() {
+        // git は `'` と `!` を引用の外の `\'`・`\!` で書く。ここで確かめるのは引用を戻すことだけで、
+        // 戻したパスを `"…"` に貼り付けたシェルでの展開（`!` の history 展開など）は対象外
+        assert_eq!(sq_dequote("C:/repo").as_deref(), Some("C:/repo"));
+        assert_eq!(sq_dequote("'C:/My Repo'").as_deref(), Some("C:/My Repo"));
+        assert_eq!(sq_dequote("'C:/it'\\''s'").as_deref(), Some("C:/it's"));
+        assert_eq!(sq_dequote("'C:/a'\\!'b'").as_deref(), Some("C:/a!b"));
+        assert_eq!(sq_dequote("'C:/broken"), None);
     }
 
     #[test]

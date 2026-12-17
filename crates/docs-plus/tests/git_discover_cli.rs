@@ -19,9 +19,21 @@ fn dubious_ownership_suggests_safe_directory() {
         // ならば: 終了コード 2 で、safe.directory の追加を案内し、「リポジトリではない」とは言わない
         let msg = describe(&r);
         assert_eq!(r.code, Some(2), "{args:?}\n{msg}");
+        // git の案内から取れたリポジトリのルートが入る（取れなかったときの代わりの文言は入らない）
+        let root = sb.work.canonicalize().expect("canonicalize");
+        let root = root.to_string_lossy();
+        let root = root
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&root)
+            .replace('\\', "/");
         assert!(
-            r.stderr
-                .contains("git config --global --add safe.directory \""),
+            r.stderr.contains(&format!(
+                "git config --global --add safe.directory \"{root}\""
+            )),
+            "{args:?}\nexpected root: {root}\n{msg}"
+        );
+        assert!(
+            !r.stderr.contains("<リポジトリのルートのパス>"),
             "{args:?}\n{msg}"
         );
         assert!(
@@ -30,6 +42,38 @@ fn dubious_ownership_suggests_safe_directory() {
         );
         assert!(!sb.work.join(".docs-plus").exists(), "{args:?}\n{msg}");
     }
+}
+
+#[test]
+fn dubious_ownership_names_the_repository_root_not_the_start_folder() {
+    // 前提: 所有者違いのリポジトリの、サブフォルダを --repo に指定する
+    let sb = Sandbox::repo("main");
+    sb.write("sub/.keep", "");
+    let sub = sb.work.join("sub");
+
+    // もし: docs-plus status --repo <サブフォルダ> を実行する
+    let r = sb.docs_plus_with_env(
+        &["status", "--repo", sub.to_str().expect("utf-8 path")],
+        &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")],
+    );
+
+    // ならば: 所有者が違うのはリポジトリのルートであって、指定したサブフォルダではないと読める
+    let msg = describe(&r);
+    assert_eq!(r.code, Some(2), "{msg}");
+    assert!(
+        !r.stderr.contains(&format!("{} は", sub.display())),
+        "{msg}"
+    );
+    let root = sb.work.canonicalize().expect("canonicalize");
+    let root = root.to_string_lossy();
+    let root = root
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&root)
+        .replace('\\', "/");
+    assert!(
+        r.stderr.contains(&format!("{root} はフォルダの所有者が")),
+        "expected root: {root}\n{msg}"
+    );
 }
 
 #[test]
