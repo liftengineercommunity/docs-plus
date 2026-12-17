@@ -181,7 +181,7 @@ fn batch_ssh_command(
     let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = file.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    if stem != "ssh" || base.to_ascii_lowercase().contains("batchmode") {
+    if stem != "ssh" || base.to_ascii_lowercase().contains("batchmode=") {
         return None;
     }
     Some(format!("{base} {SSH_BATCH_OPTION}"))
@@ -1282,6 +1282,11 @@ mod tests {
             )
             .as_deref(),
             Some("\"C:\\Program Files\\Git\\usr\\bin\\ssh.exe\" -v -o BatchMode=yes")
+        );
+        // 鍵のパスなどに語が入っているだけなら、オプションは足す
+        assert_eq!(
+            batch_ssh_command(None, Some("ssh -i ~/.ssh/batchmode_key"), false).as_deref(),
+            Some("ssh -i ~/.ssh/batchmode_key -o BatchMode=yes")
         );
     }
 
