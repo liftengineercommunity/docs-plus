@@ -742,6 +742,8 @@ impl DocsPlus {
         allow_push: bool,
     ) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
+        // docs+ の外の fetch が入れた名前を、fetch が失敗して FETCH_HEAD が空になる前に足しておく
+        let _ = self.add_outside_fetch_namespaces();
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
         // 確認のための記録なので、覚えられなくても fetch の結果は変えない
         let _ = self.remember_origin_namespaces();
@@ -773,31 +775,88 @@ impl DocsPlus {
     }
 
     /// fetch が origin に届いたら、origin の書き込みブランチの名前空間（`docs+/` の直下の名前）を
-    /// 状態のフォルダに覚えておく。
+    /// 状態のフォルダに覚えておく（前に覚えた名前は置き換える）。
     ///
     /// 名前は FETCH_HEAD から取る。git は fetch のたびに FETCH_HEAD を書き直し、origin の ref の名前を
     /// そのままの綴りで書く（ref をローカルに書けずに失敗したときも書き、届かなかったときは空にする）。
     /// ローカルの ref の一覧と違って、先にできたフォルダの綴りに引きずられない。lazy fetch・sync の
     /// fetch でも覚えるので、後でオフラインで書くときにも使える。
     fn remember_origin_namespaces(&self) -> Result<()> {
+        let fetch_head = self.read_fetch_head()?;
+        if fetch_head.trim().is_empty() {
+            return Ok(());
+        }
+        self.save_origin_namespaces(&namespaces_of(&fetch_head_branches(&fetch_head)))
+    }
+
+    /// docs+ の fetch の前に、いまの FETCH_HEAD（前の fetch が書いたもの。手や VS Code の
+    /// `git fetch` など docs+ の外のもの）の名前空間を、覚えた名前に足す（置き換えない）。
+    /// docs+ の fetch が失敗すると FETCH_HEAD が空になり、外の fetch で入った名前を見逃すため。
+    ///
+    /// 前の FETCH_HEAD は `git fetch origin main` のような一部だけのものかもしれないので和集合にする。
+    /// まだ覚えていないとき（`origin-namespaces` が無いとき）は何もしない。書くと、`check_namespace_case` の
+    /// ref の一覧への切り替えが効かなくなる。別のリモート（`git fetch upstream`）や、別の worktree の
+    /// 古い FETCH_HEAD に残った prune 済みの名前を足さないよう、`refs/remotes/origin/docs+/` の
+    /// ref の一覧にあるブランチ（大文字小文字は無視。一覧の名前は先にできたフォルダの綴りに引きずられる）の
+    /// 名前空間だけを足す。足すものが無ければ書き直さない。
+    fn add_outside_fetch_namespaces(&self) -> Result<()> {
+        let Some(mut saved) = self.saved_origin_namespaces()? else {
+            return Ok(());
+        };
+        let listed: Vec<String> = self
+            .origin_listed_branches()?
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        let outside: Vec<String> = fetch_head_branches(&self.read_fetch_head()?)
+            .into_iter()
+            .filter(|b| listed.contains(&b.to_ascii_lowercase()))
+            .collect();
+        let before = saved.len();
+        saved.extend(namespaces_of(&outside));
+        saved.sort();
+        saved.dedup();
+        if saved.len() == before {
+            return Ok(());
+        }
+        self.save_origin_namespaces(&saved)
+    }
+
+    /// FETCH_HEAD の中身。無い・読めないときは空。
+    fn read_fetch_head(&self) -> Result<String> {
         let path = self
             .cfg
             .git
             .text(&["rev-parse", "--git-path", "FETCH_HEAD"])?;
-        let path = self.cfg.git.root().join(path);
-        let Ok(fetch_head) = std::fs::read_to_string(&path) else {
-            return Ok(());
-        };
-        if fetch_head.trim().is_empty() {
-            return Ok(());
-        }
-        let names = fetch_head_namespaces(&fetch_head);
-        std::fs::create_dir_all(self.cfg.state_dir()?)?;
-        std::fs::write(
-            self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE),
-            names.join("\n"),
-        )?;
+        Ok(std::fs::read_to_string(self.cfg.git.root().join(path)).unwrap_or_default())
+    }
+
+    /// fetch で覚えた名前空間。まだ覚えていなければ None。
+    fn saved_origin_namespaces(&self) -> Result<Option<Vec<String>>> {
+        Ok(
+            std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE))
+                .ok()
+                .map(|saved| saved.lines().map(str::to_string).collect()),
+        )
+    }
+
+    fn save_origin_namespaces(&self, names: &[String]) -> Result<()> {
+        let dir = self.cfg.state_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(ORIGIN_NAMESPACES_FILE), names.join("\n"))?;
         Ok(())
+    }
+
+    /// 前に fetch した ref の一覧（`refs/remotes/origin/docs+/` より後ろのブランチ名）。
+    fn origin_listed_branches(&self) -> Result<Vec<String>> {
+        let prefix = format!("refs/remotes/{REMOTE}/docs+/");
+        Ok(self
+            .cfg
+            .git
+            .text(&["for-each-ref", "--format=%(refname)", &prefix])?
+            .lines()
+            .filter_map(|r| r.strip_prefix(&prefix).map(str::to_string))
+            .collect())
     }
 
     /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
@@ -808,23 +867,16 @@ impl DocsPlus {
     /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。
     ///
     /// origin の名前空間は、fetch で覚えたもの（`remember_origin_namespaces`。綴りが正確）で確かめる。
+    /// 覚えた名前には、docs+ の外の fetch で入ったもの（`add_outside_fetch_namespaces`）も入る。
     /// まだ覚えていない（docs+ の fetch が一度も origin に届いていない）ときだけ、前に fetch した ref の
     /// 一覧で確かめる。一覧の名前は先にできたフォルダの綴りに引きずられ、自分の ref が相手の綴りで
     /// 見えることもあるので、覚えた名前があればそちらを優先する。
     fn check_namespace_case(&self) -> Result<()> {
-        let git = &self.cfg.git;
         let slug = user_slug(&self.cfg.user);
-        let names: Vec<String> =
-            match std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE)) {
-                Ok(saved) => saved.lines().map(str::to_string).collect(),
-                Err(_) => {
-                    let prefix = format!("refs/remotes/{REMOTE}/docs+/");
-                    git.text(&["for-each-ref", "--format=%(refname)", &prefix])?
-                        .lines()
-                        .filter_map(|r| r.strip_prefix(&prefix).map(str::to_string))
-                        .collect()
-                }
-            };
+        let names = match self.saved_origin_namespaces()? {
+            Some(saved) => saved,
+            None => self.origin_listed_branches()?,
+        };
         let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
         if found.is_empty() {
             return Ok(());
@@ -1760,15 +1812,23 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
 const ORIGIN_NAMESPACES_FILE: &str = "origin-namespaces";
 
 /// FETCH_HEAD（`<oid>\t<not-for-merge>\tbranch '<名前>' of <URL>`）から、書き込みブランチの
-/// 名前空間（`docs+/` の直下の名前）を取り出す。
-fn fetch_head_namespaces(fetch_head: &str) -> Vec<String> {
-    let mut names: Vec<String> = fetch_head
+/// 名前（`docs+/` より後ろ。`Moto/x` など）を取り出す。
+fn fetch_head_branches(fetch_head: &str) -> Vec<String> {
+    fetch_head
         .lines()
         .filter_map(|l| l.splitn(3, '\t').nth(2))
         .filter_map(|d| d.strip_prefix("branch '"))
         .filter_map(|d| d.rsplit_once("' of ").map(|(name, _)| name))
         .filter_map(|name| name.strip_prefix("docs+/"))
-        .filter_map(|rest| rest.split('/').next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 書き込みブランチの名前（`Moto/x`）から名前空間（`Moto`）を取り出す。並べて重複を除く。
+fn namespaces_of(branches: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = branches
+        .iter()
+        .filter_map(|b| b.split('/').next())
         .map(str::to_string)
         .collect();
     names.sort();
@@ -2105,15 +2165,17 @@ mod tests {
     }
 
     #[test]
-    fn fetch_head_namespaces_reads_exact_remote_names() {
+    fn fetch_head_branches_reads_exact_remote_names() {
         let fetch_head = "a\t\tbranch 'main' of https://example.com/r\n\
                           b\tnot-for-merge\tbranch 'docs+/Moto/a' of https://example.com/r\n\
                           c\tnot-for-merge\tbranch 'docs+/moto/b' of https://example.com/r\n\
                           d\tnot-for-merge\tbranch 'docs+/moto/c' of https://example.com/r\n\
                           e\tnot-for-merge\ttag 'docs+/x/v1' of https://example.com/r\n\
                           f\tnot-for-merge\tbranch 'feat/docs+/y' of https://example.com/r\n";
-        assert_eq!(fetch_head_namespaces(fetch_head), ["Moto", "moto"]);
-        assert_eq!(fetch_head_namespaces(""), Vec::<String>::new());
+        let branches = fetch_head_branches(fetch_head);
+        assert_eq!(branches, ["Moto/a", "moto/b", "moto/c"]);
+        assert_eq!(namespaces_of(&branches), ["Moto", "moto"]);
+        assert_eq!(fetch_head_branches(""), Vec::<String>::new());
     }
 
     /// 自分のフォルダが先にあって、相手の ref がその綴りで見えても、fetch で覚えた origin の名前で
@@ -2149,6 +2211,107 @@ mod tests {
         let e = dp.add_doc(a).unwrap_err();
         assert_eq!(e.code, Code::Git, "{e:?}");
         assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+    }
+
+    /// docs+ の fetch で覚えた後、docs+ の外の fetch（手や VS Code の `git fetch origin`）で入った名前も、
+    /// 次の docs+ の fetch が失敗して FETCH_HEAD が空になったあとに見逃さない
+    #[test]
+    fn write_refuses_offline_using_names_from_fetch_outside_docs_plus() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        remember_by_docs_plus_fetch(&dp);
+        // 相手（test-user）が push し、docs+ を通さない fetch で入った
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{main}:refs/heads/docs+/test-user/x"),
+            ],
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        go_offline(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+    }
+
+    /// docs+ の外の fetch が別のリモートのもので、origin には無い名前なら止めない
+    #[test]
+    fn write_ignores_names_from_fetch_of_other_remote() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        remember_by_docs_plus_fetch(&dp);
+        // origin とは別のリモート（upstream）にだけ、test-user の名前空間がある
+        let upstream = tempfile::tempdir().unwrap();
+        let up = upstream.path().join("up.git");
+        git(
+            upstream.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                repo.origin.to_str().unwrap(),
+                "up.git",
+            ],
+        );
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(&up, &["update-ref", "refs/heads/docs+/test-user/x", &main]);
+        git(
+            &repo.clone,
+            &["remote", "add", "upstream", up.to_str().unwrap()],
+        );
+        git(&repo.clone, &["fetch", "-q", "upstream"]);
+        let fetch_head = std::fs::read_to_string(repo.clone.join(".git/FETCH_HEAD")).unwrap();
+        assert!(fetch_head.contains("docs+/test-user/x"), "{fetch_head}");
+        go_offline(&repo);
+        assert_eq!(dp.add_doc(new_spec()).unwrap().status, "written");
+    }
+
+    /// 覚えた名前は、外の一部だけの fetch（`git fetch origin main`）のあとに docs+ の fetch が失敗しても消えない
+    #[test]
+    fn remembered_names_survive_partial_outside_fetch_and_failed_fetch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{main}:refs/heads/docs+/other/x"),
+            ],
+        );
+        remember_by_docs_plus_fetch(&dp);
+        let file = dp.cfg.state_dir().unwrap().join(ORIGIN_NAMESPACES_FILE);
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(before.lines().any(|l| l == "other"), "{before}");
+        git(&repo.clone, &["fetch", "-q", "origin", "main"]);
+        go_offline(&repo);
+        remember_by_docs_plus_fetch(&dp);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    fn remember_by_docs_plus_fetch(dp: &DocsPlus) {
+        let lock = dp.acquire_write_lock().unwrap();
+        dp.fetch_origin(&lock).unwrap();
+    }
+
+    fn go_offline(repo: &TestRepo) {
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+    }
+
+    fn new_spec() -> AddArgs {
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a
     }
 
     /// fetch で覚えた origin の名前があれば、ローカルの ref の一覧（フォルダの綴りに引きずられる）より
