@@ -101,6 +101,16 @@ pub struct DocsPlus {
     conflicts: ConflictStore,
     index: Mutex<Arc<Index>>,
     analytics: crate::analytics::Analytics,
+    background_push: crate::analytics::push::BackgroundPush,
+}
+
+impl Drop for DocsPlus {
+    /// 読み取りの fetch のあとに別スレッドで始めた push を、終わるまで待つ。CLI はすぐ終わるので、
+    /// 待たないと push の途中でスレッドが切られ、ロックのファイルが残る（古いとみなされる 5 分のあいだ
+    /// 書き込めない）。push 自体は `PUSH_TIMEOUT` で止まる。
+    fn drop(&mut self) {
+        let _ = self.wait_background_push();
+    }
 }
 
 impl DocsPlus {
@@ -118,6 +128,7 @@ impl DocsPlus {
             conn: Mutex::new(conn),
             index: Mutex::new(Arc::new(Index::default())),
             analytics: crate::analytics::Analytics::default(),
+            background_push: Default::default(),
         })
     }
 
@@ -129,6 +140,10 @@ impl DocsPlus {
     /// 検索の行動の記録まわりの状態（保留分など）。
     pub(crate) fn analytics(&self) -> &crate::analytics::Analytics {
         &self.analytics
+    }
+
+    pub(crate) fn background_push(&self) -> &crate::analytics::push::BackgroundPush {
+        &self.background_push
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

@@ -119,7 +119,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             "search",
-            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも公開ブランチにある全員分の記録（最後の fetch の時点）と自分のまだ push していない記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
+            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも公開ブランチにある全員分の記録（最後の fetch の時点）と自分のまだ push していない記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。既定の順位の最初のページには、AND では当たらないが同じ検索語で 2 人日以上開かれた文書が also_opened（最大 3 件、概要と query_opens）として別枠で付くことがある（言い換えの補い。通常の結果とは別に扱う）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
             json!({ "type": "object", "properties": search_props }),
             read_only(),
         ),
@@ -383,7 +383,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限や利用者名の設定が原因のときは、メンバーに伝えてください",
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
                     crate::analytics::push::classify_push_error(
                         s.analytics.last_push_error.as_deref().unwrap_or("")
                     )
@@ -649,8 +649,10 @@ pub fn serve(overrides: Overrides) -> Result<()> {
             .waiting()
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーが止まりました: {e}")))?;
-        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。
+        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。読み取りの fetch のあとに
+        // 別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ（保留を書けずに終わらないように）。
         let _ = tokio::task::spawn_blocking(move || {
+            dp_end.wait_background_push();
             dp_end.flush_pending(std::time::Duration::from_secs(10), crate::state::now_ms())
         })
         .await;
@@ -748,20 +750,24 @@ mod tests {
         (repo, dp)
     }
 
-    fn push_now(dp: &DocsPlus) {
+    /// 今の時刻で push する（status の lazy fetch が始める push が、1 時間の判定で重ならないように、
+    /// 固定の昔の時刻は使わない）。使った時刻を返す。
+    fn push_now(dp: &DocsPlus) -> i64 {
+        let now = crate::state::now_ms();
         let lock = crate::write::WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
-        dp.push_analytics(&lock, 1_796_990_400_000);
+        dp.push_analytics(&lock, now);
+        now
     }
 
     #[test]
     fn status_shows_analytics_ok_after_push() {
         let (_repo, dp) = analytics_repo();
-        push_now(&dp);
+        let now = push_now(&dp);
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         let a = &v["result"]["analytics"];
         assert_eq!(a["enabled"], true);
         assert_eq!(a["last_push_status"], "ok");
-        assert_eq!(a["last_push_at"], "2026-12-11T12:00:00Z");
+        assert_eq!(a["last_push_at"], crate::app::iso8601(now).as_str());
         assert_eq!(a["unpushed"], 0);
         let next = v["next_step"].as_str().unwrap_or("");
         assert!(!next.contains("main に push できていません"), "{next}");
