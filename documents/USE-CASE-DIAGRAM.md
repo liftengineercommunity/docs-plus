@@ -1,11 +1,11 @@
 # docs+ ユースケース図
 
 docs+ を「誰が・何のために使うか」を、ユースケース図にまとめたものです。
-範囲は SPEC の Phase 1・Phase 2 に加えて、モックの画面（SPEC_DIFF）と analytics 案まで含みます。
+範囲は SPEC の Phase 1・Phase 2 に加えて、人間向けの画面（SPEC_DIFF）と analytics（SEARCH_ANALYTICS）まで含みます。
 
 - 仕様の正本: [SPEC.md](SPEC.md)
 - モックと SPEC の違い（画面の追加など）: [SPEC_DIFF.md](SPEC_DIFF.md)
-- analytics 案: [SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)
+- analytics: [SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)
 
 ---
 
@@ -30,7 +30,7 @@ Mermaid にはユースケース図の専用記法が無いため、flowchart �
 | 白 | SPEC の Phase 1（ハッカソンで作る） |
 | 青 | モックの画面で追加したもの（SPEC_DIFF の A。採否は未定） |
 | 灰・破線 | SPEC の Phase 2 |
-| 橙 | analytics 案（SPEC 未反映の提案。SPEC 5.2 のスコア定義を変える） |
+| 橙 | analytics（採用済み。OPEN_DECISIONS #9。SPEC 5.2 の関連度に行動の値の倍率を掛ける） |
 | 緑 | GitHub 上の操作（docs+ の機能ではない） |
 
 ### アクター
@@ -71,7 +71,7 @@ flowchart LR
     U_sync(["変更を取り込む"])
     U_audit(["作法を監査する"])
     U_health(["定期健診をする"])
-    U_analytics(["検索の行動を順位に生かす（案）"])
+    U_analytics(["検索の行動を順位に生かす"])
   end
 
   subgraph GHOPS["GitHub 上の操作（docs+ の外）"]
@@ -145,7 +145,7 @@ flowchart LR
     I5(["PR で audit を走らせる<br/>GitHub Actions のサンプルを出力する"])
     I6(["初期コミットを提案する<br/>（空のリポジトリのとき）"])
     I7(["導入の案内を画面で見る"])
-    I8(["analytics の利用者名を確認する（案）"])
+    I8(["analytics の利用者名を確認する"])
   end
 
   USER -->|"CLI"| I1
@@ -194,9 +194,9 @@ flowchart LR
     R9(["複数の文書をまとめて読む"])
     R10(["必要なら lazy fetch する"])
     S1(["最近追加・更新された文書を<br/>タイムラインで見る"])
-    A1(["検索の行動を記録する（案）"])
-    A2(["行動の値で順位を補正する（案）"])
-    A3(["この語で探した人が開いた文書を見る（案）"])
+    A1(["検索の行動を記録する"])
+    A2(["行動の値で順位を補正する"])
+    A3(["この語で探した人が開いた文書を見る"])
     A4(["最近よく読まれている文書を見る（案）"])
   end
 
@@ -238,7 +238,7 @@ flowchart LR
 - MCP のツールはどれも、必要なら lazy fetch を行い、応答に鮮度情報 `as_of` を載せます（SPEC 5.4・5.7）。図では「文書を検索する」にだけ線を引き、ほかは省略しています。
 - 人間も AI と同じ索引を、同じ「概要 → 本文」の流れで探します（SPEC 5.2）。
 - 「文書を検索する」の検索は、スペース区切りの AND です（モックの仮決め。SPEC_DIFF B）。
-- analytics 案では、検索の順位は「関連度 × 行動の値による倍率」になります（SEARCH_ANALYTICS 6.1）。AI 向けの `search` も同じ順位です。
+- analytics では、検索の順位は「関連度 × 行動の値による倍率」になります（SEARCH_ANALYTICS 6.1）。「最近よく読まれている文書を見る」は、検索欄が空のときのタイムライン（SPEC_DIFF A-6）を入れる場合だけの案です。AI 向けの `search` も同じ順位です。
 
 ---
 
@@ -397,7 +397,7 @@ flowchart LR
     H2(["対象を差分で絞る<br/>（変わった文書・related・逆引き）"])
     H3(["意味的な矛盾・古さを検出する<br/>（similar の取りこぼしも拾う）"])
     H4(["修正案を PR にする（update）"])
-    Z1(["0 件だった語から<br/>書くべき文書を見つける（案）"])
+    Z1(["0 件だった語から<br/>書くべき文書を見つける"])
   end
 
   USER -->|"CLI"| M1
@@ -430,17 +430,17 @@ flowchart LR
 - 矛盾対策の中心は「書く瞬間のチェック」（第4章の `similar` と秘密情報の検出）です。監査と健診はその安全網です（SPEC 5.6）。
 - 秘密情報の検出は、書き込み（第4章）と監査で同じ仕組みを使います。
 - 定期健診は Phase 2 です。起動は「人間が AI クライアントに依頼し、AI が MCP 経由で行う」と仮定しています（第8章）。修正案の PR 化は「文書を更新する（update）」の経路を使います。
-- 「0 件だった語から書くべき文書を見つける」は analytics 案です（SEARCH_ANALYTICS 6.5）。見つけた後は、第4章の経路で書きます。
+- 「0 件だった語から書くべき文書を見つける」は analytics の機能です（SEARCH_ANALYTICS 6.5）。見つけた後は、第4章の経路で書きます。
 
 ---
 
-## 7. analytics（案）
+## 7. analytics
 
 ```mermaid
 flowchart LR
   USER["利用者"]
   AI["AI クライアント<br/>（MCP）"]
-  GH["GitHub<br/>（集計ブランチ<br/>docs-plus-analytics）"]
+  GH["GitHub<br/>（main の<br/>.docs-plus/analytics/）"]
 
   subgraph SYS["docs+（各メンバーのローカル）"]
     R1(["文書を検索する"])
@@ -449,7 +449,7 @@ flowchart LR
     D1(["変更を検知する（fetch）"])
     A1(["検索の行動を記録する<br/>（検索→開いた・開いた・0 件の語）"])
     A1s(["検索語の秘密情報を検出する"])
-    A5(["自分の値を集計ブランチへ push する"])
+    A5(["自分の記録を main へ push する"])
     A6(["全員の値を読み込んで合算する"])
     A2(["行動の値で順位を補正する"])
     A3(["この語で探した人が開いた文書を見る"])
@@ -490,8 +490,8 @@ flowchart LR
 ```
 
 - 白のユースケース（検索・本文・状態・検知）は、第3章・第5章と同じものです。analytics がどこに差し込まれるかを示すために再掲しています。
-- 記録は検索・閲覧のたびにローカルの SQLite へ入れるだけで、push は fetch のついでに最短 1 時間おきに行います（SEARCH_ANALYTICS 4.6）。
-- AI の `get` が検索から来たかは、直前の `search` の結果に含まれるパスを 10 分以内に読んだかで推定します（SEARCH_ANALYTICS 第3章）。
+- 記録は検索・閲覧のたびにローカルの orphan ブランチ `docs-plus-analytics` に足すだけで（push しない）、main の `.docs-plus/analytics/<利用者名>.json` への push は fetch のついでに最短 1 時間おきに行います（SEARCH_ANALYTICS 4.5・4.6）。
+- 画面は、検索結果から開いた文書に検索語を引き継ぐので確実に結びつきます。AI の `get` が検索から来たかは、直前の `search` の結果に含まれるパスを 10 分以内に読んだかで推定します（SEARCH_ANALYTICS 第3章）。
 - opt-out しても、ほかの人の値を使った順位の補正は使えます（SEARCH_ANALYTICS 第7章）。
 
 ---
@@ -504,6 +504,6 @@ flowchart LR
 |---|---|---|
 | 1 | 定期健診（Phase 2）の起動方法が SPEC に無い | 人間が AI クライアントに依頼し、AI が MCP 経由で行う |
 | 2 | SPEC_DIFF は画面を「人間が見るだけ」としているが、モックでは受け箱の既読・無視、今すぐ fetch、監査の実行、通知の既読ができる | 「見るだけ」を「文書と作業ツリーを変えない」と解釈し、ローカルの状態だけを変えるこれらの操作もユースケースとして描く |
-| 3 | analytics 案は検索の順位を変え、SPEC 5.2 のスコア定義と食い違う | SPEC 未反映の「案」として橙色で区別する |
+| 3 | analytics は検索の順位を変える（SPEC 5.2 の関連度に倍率を掛ける） | 採用済み（OPEN_DECISIONS #9）だが、出どころが分かるよう橙色で区別する |
 | 4 | レビュアーによる PR のレビュー・マージは docs+ の機能ではない | docs+ の境界の外に「GitHub 上の操作」として描く |
 | 5 | 人間と AI クライアントの会話（依頼・承認）は docs+ の外で起きる | 人間からユースケースへの線に「依頼」「承認（AI クライアント上で）」と書いて表す |
