@@ -63,11 +63,17 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
             "文書パスが不正です（{why}{hint}）: {path}"
         )))
     };
-    // Windows のドライブ付き絶対パス（`C:/...`・`C:\...`）は、どの OS でも「相対パスに」と案内する。
-    // `Path::is_absolute` は OS ごとに結果が違うので使わない（`:` を取った `C/x/a.md` に直される
-    // のを防ぐため、`:` の検査より先に断る）
-    if has_drive_prefix(path) {
-        return bad("文書フォルダからの相対パスにしてください".to_string());
+    // `/`・`\` で始まるパスと Windows のドライブ付きパス（`C:/...`・`C:\...`）は、どの OS でも案内なし
+    // （delete もできないパスなので update の案内は付けない）で「相対パスに」と断る。`Path::is_absolute`
+    // は OS ごとに結果が違うので使わない。`:` や `?` の検査より先に断るのは、先にその理由で断ると、
+    // 取り除いて送り直しても「相対パスに」で 2 回目に断られ（`C:/x/a.md` は `C/x/a.md` に直される）、
+    // AI が送り直しを重ねるため
+    if matches!(path.as_bytes(), [b'/' | b'\\', ..])
+        || matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+    {
+        return Err(Error::invalid(format!(
+            "文書パスが不正です（文書フォルダからの相対パスにしてください）: {path}"
+        )));
     }
     // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
     // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる
@@ -95,12 +101,6 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// `C:/` や `C:\` のように、英字 1 文字と `:` と区切りで始まるか（どの OS でも同じ結果）。
-fn has_drive_prefix(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
 /// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
@@ -337,10 +337,28 @@ mod tests {
             let e = validate_writable_doc_path(bad).unwrap_err();
             assert!(e.message.contains("Windows で使えない文字"), "{bad}: {e}");
         }
-        assert!(has_drive_prefix("C:/x") && has_drive_prefix("c:\\x"));
-        assert!(
-            !has_drive_prefix("C:x") && !has_drive_prefix("dir/C:/a") && !has_drive_prefix("C:")
-        );
+        // `/`・`\` で始まる絶対パスは、`:` `?` を含んでいても、add でも update でも、どの OS でも
+        // 「相対パスに」で断り、delete は勧めない
+        for abs in [
+            "/tmp/a:b.md",
+            "/tmp/a?b.md",
+            "\\tmp\\a:b.md",
+            "C:\\x\\a.md",
+            "C:/x/a.md",
+            "C:/x/a:b.md",
+        ] {
+            for e in [
+                validate_writable_doc_path(abs).unwrap_err(),
+                validate_updatable_doc_path(abs).unwrap_err(),
+            ] {
+                assert!(
+                    e.message.contains("文書フォルダからの相対パス"),
+                    "{abs}: {e}"
+                );
+                assert!(!e.message.contains("delete"), "{abs}: {e}");
+                assert!(!e.message.contains("Windows で使えない"), "{abs}: {e}");
+            }
+        }
         // `.` か空白で終わる区切り（最後の区切りは `.md` で終わるので、フォルダ名だけが当たる）
         for bad in [
             "a./b.md",
