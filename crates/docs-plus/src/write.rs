@@ -2255,12 +2255,12 @@ mod tests {
 
     #[test]
     fn case_variant_namespaces_compares_after_reserved_underscore() {
-        // 自分の名前空間は user_slug（予約名には `_` を足した形）、origin の名前は実際の綴り。
-        let slug = user_slug("Con");
-        assert_eq!(slug, "Con_");
+        // 自分の名前空間の区切りは user_namespace_part（予約名には `_` を足した形）、origin の名前は実際の綴り。
+        let part = user_namespace_part("Con");
+        assert_eq!(part, "Con_");
         let names = ["con_/x", "con/y", "Con_/z"];
         assert_eq!(
-            case_variant_namespaces(&slug, names.iter().copied()),
+            case_variant_namespaces(&part, names.iter().copied()),
             ["con_"]
         );
     }
