@@ -409,14 +409,11 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
-    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（書き込み系・sync）。
+    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（テストで別の docs+ のロックを作る。
+    /// 書き込み系・sync は、別スレッドの push も待つ `DocsPlus::acquire_write_lock` を使う）。
+    #[cfg(test)]
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
-        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| {
-            Error::internal(format!(
-                "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
-                dir.join("write.lock").display()
-            ))
-        })
+        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| busy_error(dir))
     }
 
     /// ロックを取る。別の docs+ が持っていれば、待たずに None を返す（読み取り系の lazy fetch）。
@@ -464,6 +461,33 @@ impl WriteLock {
                     std::thread::sleep((wait - elapsed).min(Duration::from_millis(100)));
                 }
                 Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// ロックを `LOCK_WAIT` 待っても取れなかったときのエラー。
+fn busy_error(dir: &Path) -> Error {
+    Error::internal(format!(
+        "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+        dir.join("write.lock").display()
+    ))
+}
+
+impl DocsPlus {
+    /// 書き込み系・sync・DocsPlus::fetch のロックを取る（`WriteLock::acquire` と同じく `LOCK_WAIT` 待つ）。
+    /// 同じプロセスの読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、その終わりを待つ
+    /// （push が `LOCK_WAIT` より長いと、書き込みが失敗するため）。待ち始めた後に別の読み取りが新しく push を
+    /// 始めることもあるので、取れなかったときに待つ push があれば、待ってからやり直す。
+    pub(crate) fn acquire_write_lock(&self) -> Result<WriteLock> {
+        let dir = self.cfg.state_dir()?;
+        self.wait_background_push();
+        loop {
+            if let Some(lock) = WriteLock::acquire_within(&dir, LOCK_WAIT)? {
+                return Ok(lock);
+            }
+            if self.wait_background_push().is_none() {
+                return Err(busy_error(&dir));
             }
         }
     }
@@ -563,10 +587,8 @@ impl DocsPlus {
     }
 
     fn prepare(&self, path: &str, group: Option<&str>) -> Result<Prep> {
-        // 読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ
-        // （ロックの待ち時間 LOCK_WAIT より push が長いと、書き込みが失敗するため）
-        self.wait_background_push();
-        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        // 読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、終わるのを待ってから取る
+        let lock = self.acquire_write_lock()?;
         let git = &self.cfg.git;
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）

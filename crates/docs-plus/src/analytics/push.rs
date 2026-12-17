@@ -1554,6 +1554,30 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn write_lock_waits_for_push_started_after_the_first_wait() {
+        // 書き込みが別スレッドの push を待った後で、同じプロセスの別の読み取りが新しく push を始めても、
+        // ロックの待ち時間（10 秒）より長い push の終わりを待ってから取る
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        slow_down_push(&repo, 12);
+        let start = std::time::Instant::now();
+        let dp = &dp;
+        std::thread::scope(|s| {
+            let held = lock(dp);
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                // 読み取りの fetch のあと、持っていたロックを別スレッドの push に渡す
+                assert!(dp.push_analytics_in_background(held, true, crate::state::now_ms()));
+            });
+            let got = dp.acquire_write_lock();
+            assert!(got.is_ok(), "{:?}", got.err());
+        });
+        assert!(start.elapsed() >= std::time::Duration::from_secs(12));
+        assert!(own_log_on_main(&repo));
+    }
+
+    #[test]
     fn write_fetch_records_origin_head_after_push() {
         // 書き込み系の fetch で記録を push した後、fetch の状態の origin の先頭は push の後の先頭
         let repo = repo();
