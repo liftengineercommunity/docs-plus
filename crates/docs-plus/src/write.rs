@@ -2145,7 +2145,8 @@ mod tests {
     }
 
     /// origin（テストでは bare リポジトリ）に、大文字小文字をそのまま保って ref を作る。
-    /// 大文字小文字を区別しないファイルシステム（Windows・macOS）では、loose ref だと先にあるフォルダの綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
+    /// 大文字小文字を区別しないファイルシステム（Windows・macOS）では、loose ref だと先にあるフォルダの
+    /// 綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
     fn put_packed_ref(origin: &Path, name: &str, oid: &str) {
         git(origin, &["pack-refs", "--all"]);
         let path = origin.join("packed-refs");
@@ -2157,6 +2158,38 @@ mod tests {
         refs.sort_by(|a, b| a.split(' ').nth(1).cmp(&b.split(' ').nth(1)));
         std::fs::write(&path, format!("{header}\n{}\n", refs.join("\n"))).unwrap();
         assert!(git(origin, &["for-each-ref", "--format=%(refname)"]).contains(name));
+    }
+
+    fn remember_by_docs_plus_fetch(dp: &DocsPlus) {
+        let lock = dp.acquire_write_lock().unwrap();
+        dp.fetch_origin(&lock).unwrap();
+    }
+
+    fn go_offline(repo: &TestRepo) {
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+    }
+
+    fn new_spec() -> AddArgs {
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a
+    }
+
+    /// 自分のブランチを push して、自分の綴りのフォルダ（`docs+/Test-User/`）を先に作る。
+    fn write_own_branch_first(dp: &DocsPlus) {
+        let mut a = add("spec/one.md", "一つ目");
+        a.tags = vec!["api".into()];
+        a.summary = "一".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+    }
+
+    /// 相手（利用者名 test-user）が `path` の文書を書いたブランチ（`docs+/test-user/...`）の名前。
+    fn other_users_branch(path: &str) -> String {
+        branch_name("Test User", path, None).replacen("docs+/Test-User/", "docs+/test-user/", 1)
     }
 
     #[test]
@@ -2179,23 +2212,13 @@ mod tests {
     fn write_refuses_offline_using_names_remembered_at_fetch() {
         let repo = base_repo();
         let dp = open(&repo);
-        // 自分のブランチを push して、自分の綴りのフォルダを先に作る
-        let mut a = add("spec/one.md", "一つ目");
-        a.tags = vec!["api".into()];
-        a.summary = "一".into();
-        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+        write_own_branch_first(&dp);
         // 相手（test-user）が同じ文書のブランチを push した
-        let theirs = branch_name("Test User", "spec/new.md", None).replacen(
-            "docs+/Test-User/",
-            "docs+/test-user/",
-            1,
-        );
+        let theirs = other_users_branch("spec/new.md");
         let main = git(&repo.clone, &["rev-parse", "main"]);
         put_packed_ref(&repo.origin, &format!("refs/heads/{theirs}"), &main);
         // lazy fetch などで fetch した後、オフラインになった
-        let lock = dp.acquire_write_lock().unwrap();
-        dp.fetch_origin(&lock).unwrap();
-        drop(lock);
+        remember_by_docs_plus_fetch(&dp);
         // 覚えた名前（Linux では ref の一覧にも出るので、何も覚えなくても通らないよう中身を確かめる）
         let saved =
             std::fs::read_to_string(dp.cfg.state_dir().unwrap().join(ORIGIN_NAMESPACES_FILE))
@@ -2204,14 +2227,8 @@ mod tests {
             saved.lines().collect::<Vec<_>>(),
             ["Test-User", "test-user"]
         );
-        git(
-            &repo.clone,
-            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
-        );
-        let mut a = add("spec/new.md", "決済の仕様");
-        a.tags = vec!["api".into()];
-        a.summary = "支払い".into();
-        let e = dp.add_doc(a).unwrap_err();
+        go_offline(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
         assert_eq!(e.code, Code::Git, "{e:?}");
         assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
     }
@@ -2222,17 +2239,15 @@ mod tests {
     fn write_refuses_offline_using_names_from_fetch_outside_docs_plus() {
         let repo = base_repo();
         let dp = open(&repo);
+        write_own_branch_first(&dp);
         remember_by_docs_plus_fetch(&dp);
         // 相手（test-user）が push し、docs+ を通さない fetch で入った
+        // （一覧の名前は先にできた自分のフォルダの綴りになることがあるので、一覧との比べは大文字小文字を無視する）
         let main = git(&repo.clone, &["rev-parse", "main"]);
-        git(
-            &repo.clone,
-            &[
-                "push",
-                "-q",
-                "origin",
-                &format!("{main}:refs/heads/docs+/test-user/x"),
-            ],
+        put_packed_ref(
+            &repo.origin,
+            &format!("refs/heads/{}", other_users_branch("spec/x.md")),
+            &main,
         );
         git(&repo.clone, &["fetch", "-q", "origin"]);
         go_offline(&repo);
@@ -2298,25 +2313,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
     }
 
-    fn remember_by_docs_plus_fetch(dp: &DocsPlus) {
-        let lock = dp.acquire_write_lock().unwrap();
-        dp.fetch_origin(&lock).unwrap();
-    }
-
-    fn go_offline(repo: &TestRepo) {
-        git(
-            &repo.clone,
-            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
-        );
-    }
-
-    fn new_spec() -> AddArgs {
-        let mut a = add("spec/new.md", "決済の仕様");
-        a.tags = vec!["api".into()];
-        a.summary = "支払い".into();
-        a
-    }
-
     /// fetch で覚えた origin の名前があれば、ローカルの ref の一覧（フォルダの綴りに引きずられる）より
     /// それを優先する。origin に無い綴りの ref がローカルに見えても止めない
     #[test]
@@ -2324,23 +2320,15 @@ mod tests {
         let repo = base_repo();
         let dp = open(&repo);
         // origin には自分の綴りしか無い状態で fetch して覚える
-        let lock = dp.acquire_write_lock().unwrap();
-        dp.fetch_origin(&lock).unwrap();
-        drop(lock);
+        remember_by_docs_plus_fetch(&dp);
         // ローカルの一覧には、別の綴りの名前が見えている（フォルダの綴りに引きずられた自分の ref など）
         let main = git(&repo.clone, &["rev-parse", "main"]);
         git(
             &repo.clone,
             &["update-ref", "refs/remotes/origin/docs+/test-user/x", &main],
         );
-        git(
-            &repo.clone,
-            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
-        );
-        let mut a = add("spec/new.md", "決済の仕様");
-        a.tags = vec!["api".into()];
-        a.summary = "支払い".into();
-        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+        go_offline(&repo);
+        assert_eq!(dp.add_doc(new_spec()).unwrap().status, "written");
     }
 
     /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る。
@@ -2349,8 +2337,7 @@ mod tests {
     fn write_refuses_when_origin_has_namespace_differing_only_in_case() {
         let repo = base_repo();
         // 別のメンバー（利用者名 test-user）が、同じ文書のブランチを push している
-        let mine = branch_name("Test User", "spec/new.md", None);
-        let theirs = mine.replacen("docs+/Test-User/", "docs+/test-user/", 1);
+        let theirs = other_users_branch("spec/new.md");
         git(&repo.clone, &["switch", "-q", "-c", "tmp-other"]);
         std::fs::create_dir_all(repo.clone.join("documents/spec")).unwrap();
         std::fs::write(
@@ -2368,11 +2355,7 @@ mod tests {
         git(&repo.clone, &["branch", "-q", "-D", "tmp-other"]);
 
         let dp = open(&repo);
-        let mut a = add("spec/new.md", "決済の仕様");
-        a.tags = vec!["api".into()];
-        a.summary = "支払い".into();
-        let r = dp.add_doc(a);
-        let e = r.unwrap_err();
+        let e = dp.add_doc(new_spec()).unwrap_err();
         assert_eq!(e.code, Code::Git, "{e:?}");
         assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
         // origin に自分の名前空間のブランチを作っていない
@@ -2384,25 +2367,15 @@ mod tests {
     #[test]
     fn write_refuses_offline_when_fetched_refs_have_namespace_differing_only_in_case() {
         let repo = base_repo();
-        let theirs = branch_name("Test User", "spec/new.md", None).replacen(
-            "docs+/Test-User/",
-            "docs+/test-user/",
-            1,
-        );
+        let theirs = other_users_branch("spec/new.md");
         git(
             &repo.clone,
             &["push", "-q", "origin", &format!("main:refs/heads/{theirs}")],
         );
         git(&repo.clone, &["fetch", "-q", "origin"]);
-        git(
-            &repo.clone,
-            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
-        );
+        go_offline(&repo);
         let dp = open(&repo);
-        let mut a = add("spec/new.md", "決済の仕様");
-        a.tags = vec!["api".into()];
-        a.summary = "支払い".into();
-        let e = dp.add_doc(a).unwrap_err();
+        let e = dp.add_doc(new_spec()).unwrap_err();
         assert_eq!(e.code, Code::Git, "{e:?}");
         assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
     }
