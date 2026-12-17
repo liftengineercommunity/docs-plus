@@ -4,7 +4,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { loadDocument } from "./api";
 import type { DocDetail, DocRef, OpenDocument } from "./api";
-import { Notice, formatDate } from "./presentation";
+import { DocBadges, Notice, formatDate } from "./presentation";
 import { errorMessage, useRequest } from "./useRequest";
 
 /** 文書の ☆。付いているかと、付け外しの操作。スターが読めていなければ undefined */
@@ -100,7 +100,13 @@ function DocumentBody({ doc, openDocument, back, star }: {
 }) {
   const starred = star?.starred(doc.path) ?? false;
   const [linkError, setLinkError] = useState<string>();
-  const linkCount = doc.related.length + doc.backlinks.length;
+  const sources = doc.sources ?? [];
+  const linkCount = doc.related.length + doc.backlinks.length + sources.length;
+  function openExternal(href: string) {
+    openUrl(href).catch((error: unknown) => {
+      setLinkError("リンクを開けませんでした（" + errorMessage(error) + "）");
+    });
+  }
   return (
     <article className="doc">
       <BackButton back={back} />
@@ -122,12 +128,20 @@ function DocumentBody({ doc, openDocument, back, star }: {
         </div>
         <p className="doc-path">{doc.path}</p>
         <div className="doc-meta">
+          <DocBadges doc={doc} />
           {doc.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
           {doc.updated_at !== undefined && (
             <span className="meta-date">更新 {formatDate(doc.updated_at * 1_000)}</span>
           )}
         </div>
         {doc.summary && <p className="doc-summary">{doc.summary}</p>}
+        {doc.issues?.length ? (
+          <section aria-label="この文書の問題">
+            <ul className="doc-issues">
+              {doc.issues.map((issue) => <li key={issue}>{issue}</li>)}
+            </ul>
+          </section>
+        ) : null}
       </header>
       {linkError && <Notice error={linkError} />}
       <div className="doc-body">
@@ -136,9 +150,7 @@ function DocumentBody({ doc, openDocument, back, star }: {
             if (href && /^https?:\/\//i.test(href)) {
               return <a href={href} onClick={(event) => {
                 event.preventDefault();
-                openUrl(href).catch((error: unknown) => {
-                  setLinkError("リンクを開けませんでした（" + errorMessage(error) + "）");
-                });
+                openExternal(href);
               }}>{children}</a>;
             }
             const path = href ? markdownDocPath(doc.path, href) : undefined;
@@ -150,11 +162,28 @@ function DocumentBody({ doc, openDocument, back, star }: {
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
-        <summary>関連文書と参照元 <span className="doc-footer-count">{linkCount}</span></summary>
+        <summary>関連文書・参照元・出典 <span className="doc-footer-count">{linkCount}</span></summary>
         <div className="doc-footer-body">
           <Related id="doc-related" title="関連文書" docs={doc.related} openDocument={openDocument} />
           <Related id="doc-backlinks" title="この文書を参照している文書" docs={doc.backlinks}
             openDocument={openDocument} />
+          {sources.length > 0 && (
+            <section className="doc-links" id="doc-sources">
+              <h3>出典</h3>
+              <ul>
+                {sources.map((source) => (
+                  <li key={source}>
+                    {/^https?:\/\//i.test(source) ? (
+                      <a className="link" href={source} onClick={(event) => {
+                        event.preventDefault();
+                        openExternal(source);
+                      }}>{source}</a>
+                    ) : source}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       </details>
     </article>

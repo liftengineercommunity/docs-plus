@@ -14,7 +14,15 @@ export interface Status {
   repo: string;
   docs_dir: string;
   public_branch: string;
-  docs: { total: number; with_issues: number; archived: number };
+  docs: {
+    total: number;
+    with_issues: number;
+    archived: number;
+    /** .docsplusignore で外した文書の数 */
+    ignored: number;
+    /** frontmatter が読めないなどで索引に入れられなかった文書の数 */
+    skipped: number;
+  };
   open_conflicts: Conflict[];
   origin_ahead: { commits: number; doc_commits: number; local_only_commits: number } | null;
   my_branches: {
@@ -46,6 +54,8 @@ export interface DocSummary {
   updated_at?: number;
   /** status: archived の文書か（archived のときだけ来る） */
   archived?: boolean;
+  /** frontmatter などに問題があるか（あるときだけ来る。中身は文書の issues） */
+  has_issues?: boolean;
 }
 
 export interface SearchHit extends DocSummary {
@@ -105,6 +115,10 @@ export interface DocRef {
 
 export interface DocDetail extends DocSummary {
   body: string;
+  /** 出典の URL（あるときだけ来る） */
+  sources?: string[];
+  /** この文書の問題（あるときだけ来る。audit で直す） */
+  issues?: string[];
   related: DocRef[];
   backlinks: DocRef[];
 }

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef } from "react";
 import type { OpenDocument } from "./api";
-import { formatDate } from "./presentation";
+import { DocBadges, formatDate } from "./presentation";
 import type { PagedState } from "./usePaged";
 
 interface SearchViewProps {
@@ -88,7 +88,7 @@ export default function SearchView({ mode, state, loadMore, selectedPath, openDo
               ) : item.summary && <span className="result-line">{item.summary}</span>}
               <span className="doc-meta">
                 <span className="result-path">{item.path}</span>
-                {item.archived && <span className="badge">archived</span>}
+                <DocBadges doc={item} />
                 {item.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
                 {item.updated_at !== undefined && (
                   <span className="meta-date">{formatDate(item.updated_at * 1_000)}</span>

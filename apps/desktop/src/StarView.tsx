@@ -1,5 +1,5 @@
 import type { OpenDocument, StarredDoc } from "./api";
-import { formatDate } from "./presentation";
+import { DocBadges, formatDate } from "./presentation";
 import type { RequestState } from "./useRequest";
 
 /** 自分が付けたスターの一覧（付けた時刻が新しい順）。公開ブランチから消えた文書も、外すか決められるよう残す */
@@ -42,6 +42,7 @@ export default function StarView({ stars, openDocument, setStar, selectedPath, b
                     {star.doc.summary && <span className="result-line">{star.doc.summary}</span>}
                     <span className="doc-meta">
                       <span className="result-path">{star.path}</span>
+                      <DocBadges doc={star.doc} />
                       <span className="meta-date">☆ {formatDate(new Date(star.starred_at))}</span>
                     </span>
                   </button>

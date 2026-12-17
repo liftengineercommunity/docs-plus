@@ -641,6 +641,20 @@ mark {
   color: var(--text-sub);
 }
 
+.doc-issues {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-6);
+  border-radius: var(--radius);
+  background: var(--issue-bg);
+  color: var(--issue-text);
+  font-size: var(--font-xs);
+}
+
+.badge-issue {
+  background: var(--issue-bg);
+  color: var(--issue-text);
+}
+
 .doc .back {
   margin-bottom: var(--space-4);
 }
