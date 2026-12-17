@@ -187,7 +187,7 @@ pub struct BranchCounts {
 // 名前・検証・メッセージ
 
 /// ref 名として安全な形にする（英数字と `._-` 以外は `-`。SPEC_DIFF B）。
-fn escape_ref_part(s: &str) -> String {
+pub(crate) fn escape_ref_part(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -200,6 +200,33 @@ fn escape_ref_part(s: &str) -> String {
     out.trim_end_matches(".lock").to_string()
 }
 
+/// ref 名の区切り 1 つが、git for Windows の作れない予約名か（最初の `.` より前が
+/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9` のどれか。大文字小文字は問わない）。
+/// git は loose ref をファイルとして作るので、こうした区切りのブランチは Windows では作れず、
+/// ほかの OS で作って push すると Windows のメンバーの fetch が失敗する（#66）。
+/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、`LPT0` は拒まれる）。
+fn is_windows_reserved_part(part: &str) -> bool {
+    let base = part.split('.').next().unwrap_or_default();
+    matches!(
+        base.to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
+    )
+}
+
+/// 区切りが Windows の予約名なら、予約名の部分の直後に `_` を足す（`con` → `con_`、`Aux.Team` → `Aux_.Team`）。
+fn avoid_windows_reserved(part: &str) -> String {
+    if !is_windows_reserved_part(part) {
+        return part.to_string();
+    }
+    let (base, rest) = part.split_at(part.find('.').unwrap_or(part.len()));
+    format!("{base}_{rest}")
+}
+
 fn short_hash(s: &str) -> String {
     Sha256::digest(s.as_bytes())
         .iter()
@@ -208,10 +235,14 @@ fn short_hash(s: &str) -> String {
         .collect()
 }
 
-/// 利用者名を ref 名・ファイル名に使える形にする（空になるなら `user`）。
+/// 利用者名を ref 名・ファイル名に使える形にする（空になるなら `user`。Windows の予約名は避ける）。
 pub(crate) fn user_slug(user: &str) -> String {
     let u = escape_ref_part(user);
-    if u.is_empty() { "user".to_string() } else { u }
+    if u.is_empty() {
+        "user".to_string()
+    } else {
+        avoid_windows_reserved(&u)
+    }
 }
 
 /// 利用者の名前空間（`docs+/<利用者>`）。
@@ -220,13 +251,14 @@ pub fn user_namespace(user: &str) -> String {
 }
 
 /// 書き込むブランチ名（SPEC 5.3）。group が無ければパス由来のスラッグ＋6桁のハッシュ。
+/// 最後の区切りも Windows の予約名を避ける（`aux.v2.md` → `aux_.v2-<hash>`）。
 pub fn branch_name(user: &str, path: &str, group: Option<&str>) -> String {
     let ns = user_namespace(user);
-    match group.map(str::trim).filter(|g| !g.is_empty()) {
+    let last = match group.map(str::trim).filter(|g| !g.is_empty()) {
         Some(g) => {
             let slug = escape_ref_part(g);
             format!(
-                "{ns}/g-{}-{}",
+                "g-{}-{}",
                 if slug.is_empty() { "group" } else { &slug },
                 short_hash(g)
             )
@@ -235,12 +267,15 @@ pub fn branch_name(user: &str, path: &str, group: Option<&str>) -> String {
             let stem = path.strip_suffix(".md").unwrap_or(path);
             let slug: String = escape_ref_part(stem).chars().take(48).collect();
             let slug = slug.trim_end_matches(['-', '.']);
-            format!("{ns}/{}{}", if slug.is_empty() { "" } else { slug }, {
-                let h = short_hash(path);
-                if slug.is_empty() { h } else { format!("-{h}") }
-            })
+            let h = short_hash(path);
+            if slug.is_empty() {
+                h
+            } else {
+                format!("{slug}-{h}")
+            }
         }
-    }
+    };
+    format!("{ns}/{}", avoid_windows_reserved(&last))
 }
 
 fn clean_list(items: Vec<String>) -> Vec<String> {
@@ -409,14 +444,11 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
-    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（書き込み系・sync）。
+    /// ロックを取る。別の docs+ が持っていれば、`LOCK_WAIT` まで待つ（テストで別の docs+ のロックを作る。
+    /// 書き込み系・sync は、別スレッドの push も待つ `DocsPlus::acquire_write_lock` を使う）。
+    #[cfg(test)]
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
-        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| {
-            Error::internal(format!(
-                "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
-                dir.join("write.lock").display()
-            ))
-        })
+        Self::acquire_within(dir, LOCK_WAIT)?.ok_or_else(|| busy_error(dir))
     }
 
     /// ロックを取る。別の docs+ が持っていれば、待たずに None を返す（読み取り系の lazy fetch）。
@@ -464,6 +496,34 @@ impl WriteLock {
                     std::thread::sleep((wait - elapsed).min(Duration::from_millis(100)));
                 }
                 Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// ロックを `LOCK_WAIT` 待っても取れなかったときのエラー。
+fn busy_error(dir: &Path) -> Error {
+    Error::internal(format!(
+        "別の docs+ が書き込み中です。少し待ってから、もう一度呼んでください（ロック: {}）",
+        dir.join("write.lock").display()
+    ))
+}
+
+impl DocsPlus {
+    /// 書き込み系・sync・DocsPlus::fetch のロックを取る（`WriteLock::acquire` と同じく `LOCK_WAIT` 待つ）。
+    /// 同じプロセスの読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、その終わりを待つ
+    /// （push が `LOCK_WAIT` より長いと、書き込みが失敗するため）。待ち始めた後に別の読み取りが新しく push を
+    /// 始めることもあるので、取れなかったときに待つ push があれば、待ってからやり直す。待つ push が無かったときも
+    /// （別のスレッドが同じ push を待って回収した直後かもしれないので）、もう一度だけ `LOCK_WAIT` 待って取る。
+    pub(crate) fn acquire_write_lock(&self) -> Result<WriteLock> {
+        let dir = self.cfg.state_dir()?;
+        self.wait_background_push();
+        loop {
+            if let Some(lock) = WriteLock::acquire_within(&dir, LOCK_WAIT)? {
+                return Ok(lock);
+            }
+            if self.wait_background_push().is_none() {
+                return WriteLock::acquire_within(&dir, LOCK_WAIT)?.ok_or_else(|| busy_error(&dir));
             }
         }
     }
@@ -563,11 +623,12 @@ impl DocsPlus {
     }
 
     fn prepare(&self, path: &str, group: Option<&str>) -> Result<Prep> {
-        let lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        // 読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、終わるのを待ってから取る
+        let lock = self.acquire_write_lock()?;
         let git = &self.cfg.git;
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
-        let (fetch_error, origin_public) = self.fetch_origin()?;
+        let (fetch_error, origin_public) = self.fetch_origin(&lock)?;
         let Some((_, public)) = self.cfg.read_ref() else {
             let hint = if origin_public.is_some() {
                 "origin にはあるので、sync でローカルに作ってください"
@@ -662,12 +723,27 @@ impl DocsPlus {
         })
     }
 
-    /// fetch して結果を状態 DB に記録する。返り値は（失敗の理由, fetch 後の origin の公開ブランチの先頭）。
-    pub(crate) fn fetch_origin(&self) -> Result<(Option<String>, Option<String>)> {
+    /// fetch して結果を状態 DB に記録し、最後に検索の記録の push を試す（結果はログだけ。Err にしない）。
+    /// 呼び出し元が lock を持っていること（push は渡されたロックを使い、取り直さない）。返り値は（失敗の理由, fetch 後の origin の公開ブランチの先頭）。
+    pub(crate) fn fetch_origin(
+        &self,
+        lock: &WriteLock,
+    ) -> Result<(Option<String>, Option<String>)> {
+        self.fetch_origin_with(lock, crate::state::now_ms(), true)
+    }
+
+    /// `fetch_origin` の本体。`allow_push` が false なら記録の push はしない（保留分の記録をローカルに書くだけ。
+    /// `sync --dry-run` と、push を別スレッドで行う読み取りの fetch）。`now_ms` はテストで時刻を固定するために渡せる。
+    pub(crate) fn fetch_origin_with(
+        &self,
+        lock: &WriteLock,
+        now_ms: i64,
+        allow_push: bool,
+    ) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
-        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
-        self.with_conn(|c| match (&fetch_error, &origin_public) {
+        let fetched_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        self.with_conn(|c| match (&fetch_error, &fetched_public) {
             (None, Some(head)) => state::record_fetch(c, Ok(head)),
             (None, None) => state::record_fetch(
                 c,
@@ -678,6 +754,18 @@ impl DocsPlus {
             ),
             (Some(e), _) => state::record_fetch(c, Err(e)),
         })?;
+        // allow_push が false のときは「fetch していない」扱いにする（保留分の書き込みだけ行い、push しない）
+        // 失敗は push の側で（資格情報を伏せて）ログに出し、保存してある
+        let outcome = self.analytics_after_fetch(lock, fetch_error.is_none() && allow_push, now_ms);
+        tracing::debug!("検索の行動の記録の push: {outcome:?}");
+        // push で origin の公開ブランチが進んだかもしれないので、取り直す（呼び出し元に最新を返す）
+        let origin_public = git.resolve_commit(&self.cfg.origin_public_ref());
+        // 進んだときは、上で記録した先頭（push の前の値）も直す
+        if let (crate::analytics::push::PushOutcome::Pushed { .. }, Some(head)) =
+            (&outcome, &origin_public)
+        {
+            self.note_origin_head_after_push(head);
+        }
         Ok((fetch_error, origin_public))
     }
 
@@ -1729,6 +1817,94 @@ mod tests {
         );
         assert!(pr_url("https://github.com/org/repo", "main", "b").is_some());
         assert!(pr_url("/tmp/origin.git", "main", "b").is_none());
+    }
+
+    #[test]
+    fn windows_reserved_parts_are_detected() {
+        for s in [
+            "con",
+            "CON",
+            "Prn",
+            "aux",
+            "nul",
+            "com1",
+            "COM9",
+            "lpt0",
+            "lpt9",
+            "aux.team",
+            "Aux.Team",
+            "nul.v2-abc123",
+        ] {
+            assert!(is_windows_reserved_part(s), "{s}");
+        }
+        // git for Windows は COM0 を拒まない（LPT0 は拒む）
+        for s in [
+            "",
+            "com0",
+            "COM10",
+            "lpt10",
+            "com",
+            "lpt",
+            "conx",
+            "console",
+            "con_",
+            "con-abc123",
+            "aux_.team",
+            "user",
+            ".con",
+        ] {
+            assert!(!is_windows_reserved_part(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn avoid_windows_reserved_appends_underscore_after_reserved_base() {
+        assert_eq!(avoid_windows_reserved("con"), "con_");
+        assert_eq!(avoid_windows_reserved("CON"), "CON_");
+        assert_eq!(avoid_windows_reserved("Aux.Team"), "Aux_.Team");
+        assert_eq!(avoid_windows_reserved("aux.v2-abc123"), "aux_.v2-abc123");
+        assert_eq!(avoid_windows_reserved("lpt9.a.b"), "lpt9_.a.b");
+        assert_eq!(avoid_windows_reserved("con_"), "con_");
+        assert_eq!(avoid_windows_reserved("conx"), "conx");
+        assert_eq!(avoid_windows_reserved("com0"), "com0");
+        assert_eq!(avoid_windows_reserved(""), "");
+    }
+
+    #[test]
+    fn names_avoid_windows_reserved_parts() {
+        assert_eq!(user_slug("con"), "con_");
+        assert_eq!(user_slug("NUL"), "NUL_");
+        assert_eq!(user_namespace("Aux.Team"), "docs+/Aux_.Team");
+        // 上付き数字は ASCII ではないので落ち、予約名にならない
+        assert_eq!(user_slug("COM\u{b9}"), "COM");
+        assert_eq!(user_slug("conx"), "conx");
+        let b = branch_name("moto", "aux.v2.md", None);
+        assert!(b.starts_with("docs+/moto/aux_.v2-"), "{b}");
+        // ハッシュが `-` でつながる `con-<hash>` は予約名ではないので変えない
+        let b = branch_name("con", "con.md", None);
+        assert!(b.starts_with("docs+/con_/con-"), "{b}");
+        assert!(branch_name("nul", "x.md", Some("aux")).starts_with("docs+/nul_/g-aux-"));
+    }
+
+    /// 利用者名が Windows の予約名でも、自分のブランチに書ける（#66。Windows ではブランチを作れずに失敗していた）
+    #[test]
+    fn add_with_windows_reserved_user_writes_own_branch() {
+        let repo = base_repo();
+        git(&repo.clone, &["config", "user.name", "con"]);
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let state = r.state.unwrap();
+        assert!(state.committed && state.pushed, "{state:?}");
+        let branch = r.branch.unwrap();
+        assert!(branch.starts_with("docs+/con_/spec-new-"), "{branch}");
+        assert!(origin_file(&repo, &branch, "documents/spec/new.md").is_some());
+        // 自分のブランチとして数える
+        let (status, _) = dp.status().unwrap();
+        assert_eq!(status.my_branches.pushed, 1);
     }
 
     #[test]

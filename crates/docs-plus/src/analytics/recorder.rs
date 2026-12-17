@@ -254,6 +254,8 @@ mod tests {
             ..Default::default()
         };
         let (r, _) = dp.get(&p).unwrap();
+        // lazy fetch が別スレッドで始めた記録の push が、この後の記録のロックの待ちと重ならないように
+        dp.wait_background_push();
         (p, r)
     }
 
@@ -329,6 +331,7 @@ mod tests {
             ..Default::default()
         };
         let (r, _) = dp.get(&p).unwrap();
+        dp.wait_background_push();
         assert!(r.docs.is_empty() && r.unchanged.len() == 1 && r.missing.len() == 1);
         let before = tip(&repo);
         assert_eq!(
@@ -676,6 +679,7 @@ mod tests {
         now_ms: i64,
     ) -> crate::search::SearchResult {
         let (r, _) = dp.search(&p).unwrap();
+        dp.wait_background_push();
         dp.remember_search(&p, &r, now_ms);
         r
     }
