@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// 最初にやり直す前に待つ時間。やり直すたびに倍にする。
+/// 最初の待ち。すぐ開放される普通の場合に長く待たせないよう、短い値から始める（目安で、測ってはいない）。
 const FIRST_DELAY: Duration = Duration::from_millis(10);
-/// 1 回に待つ時間の上限。
+/// 倍にしていく待ちの頭打ち。長く塞がれていても 0.5 秒おきには確かめ直し、開放から再開までの
+/// 遅れを 0.5 秒以内に抑える（目安で、測ってはいない）。
 const MAX_DELAY: Duration = Duration::from_millis(500);
 /// 待つ時間の合計の上限。
 const MAX_TOTAL_WAIT: Duration = Duration::from_secs(5);
@@ -29,6 +30,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 ///
 /// 呼び出しごとに名前を変えるのは、前の一時ファイルが消せずに残っていても（置き換え先の
 /// ハードリンクのままでも）それを書き換えないため。
+///
+/// 一時ファイルを消せなかったとき（Windows でほかのプロセスが 5 秒より長く開いたままのときだけ）は、
+/// 名前が毎回違うので、そのあとも上書きも削除もされず残る。`.yml` ではないので記録としては読まれない
+/// （`ConflictStore::all` は `.yml` 以外を飛ばす）。ほかのプロセスが書いている途中の一時ファイルと
+/// 区別できないため、片付けは試みない。
 pub(crate) fn temp_path(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
@@ -188,6 +194,19 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.parent(), dest.parent());
         assert_eq!(a.extension().and_then(|x| x.to_str()), Some("tmp"));
+    }
+
+    /// 前の一時ファイルが置き換え先のハードリンクのまま残っていても、それを書き換えない。
+    #[test]
+    fn write_replace_does_not_rewrite_a_leftover_hard_linked_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("1.yml");
+        std::fs::write(&dest, "old").unwrap();
+        let leftover = temp_path(&dest);
+        std::fs::hard_link(&dest, &leftover).unwrap();
+        write_replace(&dest, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&leftover).unwrap(), "old");
     }
 
     #[test]

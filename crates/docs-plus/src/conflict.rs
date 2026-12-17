@@ -444,6 +444,24 @@ pub fn keep_both_partners(
 mod tests {
     use super::*;
 
+    /// 消せずに残った一時ファイル（`temp_path` の名前）は、記録として読まれず、記録の作成・消去も妨げない。
+    #[test]
+    fn leftover_temp_files_are_not_read_as_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConflictStore::new(dir.path());
+        let c = store.open("a.md", "b.md", "手順が違う").unwrap();
+        let leftover = fsutil::temp_path(&store.file(c.id));
+        std::fs::copy(store.file(c.id), &leftover).unwrap();
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
+        store.remove(&[c.id]).unwrap();
+        assert!(store.open_conflicts().unwrap().is_empty());
+        assert!(leftover.exists());
+        let again = store.open("a.md", "b.md", "また違う").unwrap();
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
+        assert_ne!(again.id, c.id);
+        assert!(leftover.exists());
+    }
+
     #[test]
     fn records_and_resolves() {
         let dir = tempfile::tempdir().unwrap();
