@@ -183,7 +183,6 @@ flowchart LR
     R2(["文書の一覧を見る"])
     R3(["文書の本文を読む"])
     R4(["状態を確認する"])
-    R5(["レビュー中の変更も含めて検索する<br/>（include_drafts）"])
     R6(["タグ・フォルダで絞り込む"])
     R7(["変わっていなければ本文を省く<br/>（if_not_changed_since）"])
     R8(["過去の版・ブランチの版を読む（ref）"])
@@ -207,7 +206,6 @@ flowchart LR
   AI -->|"get"| R3
   AI -->|"status"| R4
 
-  R5 -.->|"«extend»"| R1
   R6 -.->|"«extend»"| R1
   R7 -.->|"«extend»"| R3
   R8 -.->|"«extend»"| R3
@@ -226,7 +224,7 @@ flowchart LR
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
   class USER,AI actor
-  class R1,R2,R3,R4,R5,R6,R7,R8,R9,R10 uc
+  class R1,R2,R3,R4,R6,R7,R8,R9,R10 uc
   class S1 screen
   class A1,A2,A3,A4 plan
 ```
@@ -234,6 +232,7 @@ flowchart LR
 - MCP のツールはどれも、必要なら lazy fetch を行い、応答に鮮度情報 `as_of` を載せます（SPEC 5.4・5.7）。図では「文書を検索する」にだけ線を引き、ほかは省略しています。
 - 人間も AI と同じ索引を、同じ「概要 → 本文」の流れで探します（SPEC 5.2）。
 - 「文書を検索する」の検索は、スペース区切りの AND です（モックの仮決め。SPEC_DIFF B）。
+- 検索は公開ブランチだけを対象にします。レビュー中の変更まで広げる `include_drafts` は持たないことにしました（OPEN_DECISIONS #21(c)）。
 - analytics では、検索の順位は「関連度 × 行動の値による倍率」になります（SEARCH_ANALYTICS 6.1）。「最近よく読まれている文書を見る」は、検索欄が空のときのタイムライン（SPEC_DIFF A-6）を入れる場合だけの案です。AI 向けの `search` も同じ順位です。
 
 ---
