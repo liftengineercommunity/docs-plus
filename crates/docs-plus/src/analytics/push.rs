@@ -235,11 +235,15 @@ impl DocsPlus {
 
     /// 別スレッドの push（`push_analytics_in_background`）を、終わるまで待つ。動いていなければ None。
     /// push で origin の公開ブランチが進んだら、fetch の状態の「origin の先頭」もそこにそろえる。
+    /// 同時に何人が呼んでも、全員が push の終わりまで待つ（最初の人が終わりを待つ間、ほかの人は
+    /// 入れ物のロックで待つ。ロックを持ったまま待つので、2 人目以降は None を返すが、そのときには終わっている）。
     pub fn wait_background_push(&self) -> Option<PushOutcome> {
-        let handle = self.background_push().handle.lock().ok()?.take()?;
+        let mut slot = self.background_push().handle.lock().ok()?;
+        let handle = slot.take()?;
         let outcome = handle.join().unwrap_or_else(|_| {
             PushOutcome::Failed("検索の行動の記録を送るスレッドが異常終了しました".to_string())
         });
+        drop(slot);
         if matches!(outcome, PushOutcome::Pushed { .. }) {
             self.note_origin_head_after_push();
         }
@@ -1523,6 +1527,30 @@ mod fetch_origin_tests {
         // sync が待って回収したので、もう待つものは無い
         assert_eq!(dp.wait_background_push(), None);
         assert!(own_log_on_main(&repo));
+    }
+
+    #[test]
+    fn every_concurrent_waiter_waits_for_the_push() {
+        // MCP では書き込みが同時に来る。2 人目も push が終わるまで待つ（すぐ戻ってロックの待ちで失敗しない）
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        make_lazy_fetch_due(&dp);
+        slow_down_push(&repo, 2);
+        dp.lazy_fetch().unwrap();
+        let lock_file = dp.cfg.state_dir().unwrap().join("write.lock");
+        let done: Vec<bool> = std::thread::scope(|s| {
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        dp.wait_background_push();
+                        !lock_file.exists()
+                    })
+                })
+                .collect();
+            waiters.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(done, vec![true, true]);
     }
 
     #[test]
