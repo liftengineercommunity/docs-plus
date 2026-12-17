@@ -76,7 +76,8 @@ const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
 /// `push`・`fetch_branch` が時間切れで止められたときのエラーか（同じ原因で続けて試しても、
 /// ロックを持ったまま待つ時間が増えるだけなので、呼び出し側はやり直さない）。
 pub fn is_timeout(e: &Error) -> bool {
-    e.message.contains(TIMED_OUT_MARK)
+    // 失敗の文言（`に失敗しました: <git の出力>`）に、フックなどが同じ語を出しても取り違えない
+    e.message.contains(TIMED_OUT_MARK) && !e.message.contains("に失敗しました")
 }
 
 /// `child` が終わるのを `timeout` まで待つ。`poll` は `Child::try_wait`（テストで失敗を差し込める）。
@@ -180,7 +181,7 @@ fn batch_ssh_command(
     let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = file.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    if stem != "ssh" || base.contains("BatchMode") {
+    if stem != "ssh" || base.to_ascii_lowercase().contains("batchmode") {
         return None;
     }
     Some(format!("{base} {SSH_BATCH_OPTION}"))
@@ -190,6 +191,8 @@ fn batch_ssh_command(
 fn with_auth_hint(message: String) -> String {
     let lower = message.to_lowercase();
     let auth = lower.contains("permission denied (publickey")
+        || lower.contains("permission denied (password")
+        || lower.contains("permission denied (keyboard-interactive")
         || lower.contains("host key verification failed")
         || lower.contains("terminal prompts disabled")
         || lower.contains("could not read username")
@@ -200,7 +203,7 @@ fn with_auth_hint(message: String) -> String {
     }
     format!(
         "{message}\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。\
-         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
+         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、パスワードだけで入れるサーバーは鍵認証に切り替え（docs+ はパスワードを聞かない）、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
          記録はローカルに残っており、次回に送り直します"
     )
 }
@@ -1298,6 +1301,10 @@ mod tests {
             batch_ssh_command(Some("ssh -o BatchMode=no"), None, false),
             None
         );
+        assert_eq!(
+            batch_ssh_command(None, Some("ssh -obatchmode=no"), false),
+            None
+        );
     }
 
     #[test]
@@ -1305,6 +1312,7 @@ mod tests {
         let hinted = with_auth_hint("git@host: Permission denied (publickey).".to_string());
         assert!(hinted.contains("ssh-add"), "{hinted}");
         assert!(hinted.contains("ホストの鍵"), "{hinted}");
+        assert!(with_auth_hint("Permission denied (password).".to_string()).contains("鍵認証"));
         // フックやブランチ保護の「権限がない」は ssh の認証ではないので、案内を足さない
         let protected = "remote: Permission denied (protected branch)".to_string();
         assert_eq!(with_auth_hint(protected.clone()), protected);
