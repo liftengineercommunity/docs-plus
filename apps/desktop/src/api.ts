@@ -30,7 +30,16 @@ export interface Status {
     pushed: number;
     merged_on_origin: number;
     synced: number;
+    branches: BranchInfo[];
   };
+}
+
+/** 自分のブランチ（docs+ が書き込んだもの）1 本の状態 */
+export interface BranchInfo {
+  branch: string;
+  stage: "local_only" | "pushed" | "merged_on_origin" | "synced";
+  /** PR を作る・開くための GitHub の URL（push 済みでまだマージされていないときだけ） */
+  pr_url: string | null;
 }
 
 /** 未解決の食い違い。判断は各自の AI クライアントで行い、画面では見るだけ */
