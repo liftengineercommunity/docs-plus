@@ -1,3 +1,10 @@
+---
+title: docs+（ドックスプラス）SPEC
+tags: [docs+, 設計書, 仕様]
+summary: docs+ の仕様の正本。原則・構成要素・段階計画・用語集を定める。
+related: [MCP_DESIGN.md, DB_DESIGN.md, OPEN_DECISIONS.md]
+---
+
 # docs+（ドックスプラス）SPEC
 
 ## 1. 概要

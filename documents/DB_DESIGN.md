@@ -1,3 +1,10 @@
+---
+title: docs+ DB設計（第3正規形）
+tags: [docs+, 設計書, db]
+summary: ローカルの状態（SQLite）の表と、データの置き場所の一覧を定める。
+related: [SPEC.md, NORMALIZATION.md]
+---
+
 # docs+ DB設計（第3正規形）
 
 ## 対象と保存先

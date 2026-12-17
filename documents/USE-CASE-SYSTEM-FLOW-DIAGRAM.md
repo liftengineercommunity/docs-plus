@@ -1,3 +1,10 @@
+---
+title: docs+ の流れ（概要図）
+tags: [docs+, 図, ユースケース]
+summary: 書く・確認する・取り込む・探すの流れを 1 枚にした概要図。最初に見る。
+related: [USE-CASE-DIAGRAM.md, SPEC.md]
+---
+
 # docs+ の流れ（概要図）
 
 場面ごとのユースケース図は [USE-CASE-DIAGRAM.md](USE-CASE-DIAGRAM.md) にあります。

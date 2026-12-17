@@ -200,6 +200,33 @@ pub(crate) fn escape_ref_part(s: &str) -> String {
     out.trim_end_matches(".lock").to_string()
 }
 
+/// ref 名の区切り 1 つが、git for Windows の作れない予約名か（最初の `.` より前が
+/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9` のどれか。大文字小文字は問わない）。
+/// git は loose ref をファイルとして作るので、こうした区切りのブランチは Windows では作れず、
+/// ほかの OS で作って push すると Windows のメンバーの fetch が失敗する（#66）。
+/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、`LPT0` は拒まれる）。
+fn is_windows_reserved_part(part: &str) -> bool {
+    let base = part.split('.').next().unwrap_or_default();
+    matches!(
+        base.to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
+    )
+}
+
+/// 区切りが Windows の予約名なら、予約名の部分の直後に `_` を足す（`con` → `con_`、`Aux.Team` → `Aux_.Team`）。
+fn avoid_windows_reserved(part: &str) -> String {
+    if !is_windows_reserved_part(part) {
+        return part.to_string();
+    }
+    let (base, rest) = part.split_at(part.find('.').unwrap_or(part.len()));
+    format!("{base}_{rest}")
+}
+
 fn short_hash(s: &str) -> String {
     Sha256::digest(s.as_bytes())
         .iter()
@@ -208,10 +235,14 @@ fn short_hash(s: &str) -> String {
         .collect()
 }
 
-/// 利用者名を ref 名・ファイル名に使える形にする（空になるなら `user`）。
+/// 利用者名を ref 名・ファイル名に使える形にする（空になるなら `user`。Windows の予約名は避ける）。
 pub(crate) fn user_slug(user: &str) -> String {
     let u = escape_ref_part(user);
-    if u.is_empty() { "user".to_string() } else { u }
+    if u.is_empty() {
+        "user".to_string()
+    } else {
+        avoid_windows_reserved(&u)
+    }
 }
 
 /// 利用者の名前空間（`docs+/<利用者>`）。
@@ -220,13 +251,14 @@ pub fn user_namespace(user: &str) -> String {
 }
 
 /// 書き込むブランチ名（SPEC 5.3）。group が無ければパス由来のスラッグ＋6桁のハッシュ。
+/// 最後の区切りも Windows の予約名を避ける（`aux.v2.md` → `aux_.v2-<hash>`）。
 pub fn branch_name(user: &str, path: &str, group: Option<&str>) -> String {
     let ns = user_namespace(user);
-    match group.map(str::trim).filter(|g| !g.is_empty()) {
+    let last = match group.map(str::trim).filter(|g| !g.is_empty()) {
         Some(g) => {
             let slug = escape_ref_part(g);
             format!(
-                "{ns}/g-{}-{}",
+                "g-{}-{}",
                 if slug.is_empty() { "group" } else { &slug },
                 short_hash(g)
             )
@@ -235,12 +267,15 @@ pub fn branch_name(user: &str, path: &str, group: Option<&str>) -> String {
             let stem = path.strip_suffix(".md").unwrap_or(path);
             let slug: String = escape_ref_part(stem).chars().take(48).collect();
             let slug = slug.trim_end_matches(['-', '.']);
-            format!("{ns}/{}{}", if slug.is_empty() { "" } else { slug }, {
-                let h = short_hash(path);
-                if slug.is_empty() { h } else { format!("-{h}") }
-            })
+            let h = short_hash(path);
+            if slug.is_empty() {
+                h
+            } else {
+                format!("{slug}-{h}")
+            }
         }
-    }
+    };
+    format!("{ns}/{}", avoid_windows_reserved(&last))
 }
 
 fn clean_list(items: Vec<String>) -> Vec<String> {
@@ -1456,7 +1491,7 @@ impl DocsPlus {
                 "path は必須です。文書フォルダからの相対パス（例: ops/oncall.md）にしてください",
             ));
         }
-        paths::validate_doc_path(&path)?;
+        paths::validate_writable_doc_path(&path)?;
         let meta = Meta {
             title: a.title.trim().to_string(),
             tags: rules::normalize_tags(&a.tags),
@@ -1528,7 +1563,7 @@ impl DocsPlus {
 
     pub fn update_doc(&self, a: UpdateArgs) -> Result<WriteResult> {
         let path = a.path.trim().to_string();
-        paths::validate_doc_path(&path)?;
+        paths::validate_updatable_doc_path(&path)?;
         let prep = self.prepare(&path, a.group.as_deref())?;
         let current_blob = self.check_base(&prep, &path, &a.base)?;
         let current = self
@@ -1782,6 +1817,94 @@ mod tests {
         );
         assert!(pr_url("https://github.com/org/repo", "main", "b").is_some());
         assert!(pr_url("/tmp/origin.git", "main", "b").is_none());
+    }
+
+    #[test]
+    fn windows_reserved_parts_are_detected() {
+        for s in [
+            "con",
+            "CON",
+            "Prn",
+            "aux",
+            "nul",
+            "com1",
+            "COM9",
+            "lpt0",
+            "lpt9",
+            "aux.team",
+            "Aux.Team",
+            "nul.v2-abc123",
+        ] {
+            assert!(is_windows_reserved_part(s), "{s}");
+        }
+        // git for Windows は COM0 を拒まない（LPT0 は拒む）
+        for s in [
+            "",
+            "com0",
+            "COM10",
+            "lpt10",
+            "com",
+            "lpt",
+            "conx",
+            "console",
+            "con_",
+            "con-abc123",
+            "aux_.team",
+            "user",
+            ".con",
+        ] {
+            assert!(!is_windows_reserved_part(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn avoid_windows_reserved_appends_underscore_after_reserved_base() {
+        assert_eq!(avoid_windows_reserved("con"), "con_");
+        assert_eq!(avoid_windows_reserved("CON"), "CON_");
+        assert_eq!(avoid_windows_reserved("Aux.Team"), "Aux_.Team");
+        assert_eq!(avoid_windows_reserved("aux.v2-abc123"), "aux_.v2-abc123");
+        assert_eq!(avoid_windows_reserved("lpt9.a.b"), "lpt9_.a.b");
+        assert_eq!(avoid_windows_reserved("con_"), "con_");
+        assert_eq!(avoid_windows_reserved("conx"), "conx");
+        assert_eq!(avoid_windows_reserved("com0"), "com0");
+        assert_eq!(avoid_windows_reserved(""), "");
+    }
+
+    #[test]
+    fn names_avoid_windows_reserved_parts() {
+        assert_eq!(user_slug("con"), "con_");
+        assert_eq!(user_slug("NUL"), "NUL_");
+        assert_eq!(user_namespace("Aux.Team"), "docs+/Aux_.Team");
+        // 上付き数字は ASCII ではないので落ち、予約名にならない
+        assert_eq!(user_slug("COM\u{b9}"), "COM");
+        assert_eq!(user_slug("conx"), "conx");
+        let b = branch_name("moto", "aux.v2.md", None);
+        assert!(b.starts_with("docs+/moto/aux_.v2-"), "{b}");
+        // ハッシュが `-` でつながる `con-<hash>` は予約名ではないので変えない
+        let b = branch_name("con", "con.md", None);
+        assert!(b.starts_with("docs+/con_/con-"), "{b}");
+        assert!(branch_name("nul", "x.md", Some("aux")).starts_with("docs+/nul_/g-aux-"));
+    }
+
+    /// 利用者名が Windows の予約名でも、自分のブランチに書ける（#66。Windows ではブランチを作れずに失敗していた）
+    #[test]
+    fn add_with_windows_reserved_user_writes_own_branch() {
+        let repo = base_repo();
+        git(&repo.clone, &["config", "user.name", "con"]);
+        let dp = open(&repo);
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        let r = dp.add_doc(a).unwrap();
+        assert_eq!(r.status, "written", "{r:#?}");
+        let state = r.state.unwrap();
+        assert!(state.committed && state.pushed, "{state:?}");
+        let branch = r.branch.unwrap();
+        assert!(branch.starts_with("docs+/con_/spec-new-"), "{branch}");
+        assert!(origin_file(&repo, &branch, "documents/spec/new.md").is_some());
+        // 自分のブランチとして数える
+        let (status, _) = dp.status().unwrap();
+        assert_eq!(status.my_branches.pushed, 1);
     }
 
     #[test]
@@ -2039,6 +2162,117 @@ mod tests {
         a.status = Some("deleted".into());
         assert!(dp.add_doc(a).is_err());
         assert!(dp.add_doc(add("../x.md", "外")).is_err());
+    }
+
+    /// 文書のパスが Windows で使えない名前（予約名・使えない文字・`.` か空白で終わる区切り）なら、
+    /// どの OS でも書く前に断る（#68。Windows では git の `Invalid path` になり、ほかの OS では書けて
+    /// main を Windows で取り出せなくしていた）
+    #[test]
+    fn add_and_update_reject_paths_invalid_on_windows() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        for (path, why) in [
+            ("aux.v2.md", "Windows の予約名"),
+            ("con/a.md", "Windows の予約名"),
+            ("ops/nul.md", "Windows の予約名"),
+            ("Ops/COM1.md", "Windows の予約名"),
+            ("ops/CONIN$.md", "Windows の予約名"),
+            ("ops/a:b.md", "Windows で使えない文字"),
+            ("ops/a?b.md", "Windows で使えない文字"),
+            ("ops./a.md", "で終わる名前は Windows"),
+            ("ops /a.md", "で終わる名前は Windows"),
+            ("ops/com0.md", "Windows の予約名"),
+            ("ops/com\u{b9}.md", "Windows の予約名"),
+            ("LPT\u{b2}/a.md", "Windows の予約名"),
+        ] {
+            let e = dp.add_doc(add(path, "Windows で使えない名前")).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(e.message.contains(why), "{path}: {e}");
+            // add では名前の直し方だけを案内する
+            assert!(!e.message.contains("delete"), "{path}: {e}");
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(e.message.contains(why), "{path}: {e}");
+            // update では、ほかの OS で書かれた既にある文書を直すには、delete して別のパスで
+            // add し直すしかないことを案内する
+            assert!(
+                e.message.contains("delete してから")
+                    && e.message.contains("別のパスで add し直してください"),
+                "{path}: {e}"
+            );
+        }
+        // パスのほかの不正は、update でも今までどおりの案内（delete は勧めない）
+        let e = dp
+            .update_doc(UpdateArgs {
+                path: "../x.md".into(),
+                base: "0".repeat(40),
+                body: Some("本文".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e.code, Code::InvalidArgument, "{e}");
+        assert!(!e.message.contains("delete"), "{e}");
+        // 絶対パス（`/` 始まり・ドライブ付き）は、使えない文字を含んでいても「相対パスに」で断り、
+        // delete は勧めない（delete もできないパスなので）
+        for path in ["/tmp/a:b.md", "/tmp/a?b.md", "C:\\x\\a.md", "C:/x/a.md"] {
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
+            assert!(
+                e.message.contains("文書フォルダからの相対パス"),
+                "{path}: {e}"
+            );
+            assert!(!e.message.contains("delete"), "{path}: {e}");
+            // add_doc は先頭の `/` を取ってから検証する（今までの挙動）ので、`/` 始まりは
+            // paths.rs のテストで確かめる
+            if !path.starts_with('/') {
+                let e = dp.add_doc(add(path, "本文")).unwrap_err();
+                assert!(
+                    e.message.contains("文書フォルダからの相対パス"),
+                    "{path}: {e}"
+                );
+            }
+        }
+        // ブランチも作らない
+        for dir in [&repo.clone, &repo.origin] {
+            assert_eq!(
+                git(
+                    dir,
+                    &["for-each-ref", "--format=%(refname)", "refs/heads/docs+"]
+                ),
+                ""
+            );
+        }
+        // 当たらない近い名前は書ける
+        dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
+    }
+
+    /// 予約名の文書がすでにあっても、消せなくはしない（delete はこの検証を通さない）
+    #[test]
+    fn delete_does_not_reject_windows_reserved_paths() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let e = dp
+            .delete_doc(DeleteArgs {
+                path: "con/a.md".into(),
+                base: "0".repeat(40),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e.code, Code::NotFound, "{e}");
     }
 
     #[test]
