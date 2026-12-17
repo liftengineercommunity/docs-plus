@@ -160,6 +160,7 @@ impl ConflictStore {
     }
 
     /// フォルダの中の食い違いをすべて読む（id 順）。読めないファイルは飛ばす。
+    /// `.yml` だけを読むので、書き込み途中や削除し損ねで残った一時ファイル（`.tmp`）は拾わない。
     fn all(&self) -> Result<Vec<Conflict>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
