@@ -317,5 +317,8 @@ pub(crate) mod tests {
     fn user_file_uses_slug() {
         assert_eq!(user_file("Moto Chi/寺"), "Moto-Chi.json");
         assert_eq!(user_file("寺"), "user.json");
+        // 書き込みブランチの名前空間と同じく、Windows の予約名を避ける（#66）
+        assert_eq!(user_file("con"), "con_.json");
+        assert_eq!(user_file("Aux.Team"), "Aux_.Team.json");
     }
 }
