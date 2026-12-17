@@ -650,6 +650,9 @@ mod tests {
             (0, Actor::Human, "デプロイ", "once.md"),
             (0, Actor::Human, "デプロイ", "hit.md"),
             (1, Actor::Human, "デプロイ", "hit.md"),
+            // 「本番反映」はどの文書のタイトル・タグ・要約・本文にも無い。
+            (0, Actor::Human, "本番反映", "release.md"),
+            (1, Actor::Human, "本番反映", "release.md"),
         ]);
         let r = search_with(&idx, &q("デプロイ"), &s, NOW);
         assert_eq!(paths(&r), ["hit.md"]);
@@ -663,6 +666,18 @@ mod tests {
             }]
         );
         // 0 件の検索でも出せる。
+        let r = search_with(&idx, &q("本番反映"), &s, NOW);
+        assert!(r.hits.is_empty());
+        assert_eq!(
+            r.also_opened,
+            [AlsoOpened {
+                path: "release.md".into(),
+                title: "リリース手順".into(),
+                summary: "s".into(),
+                query_opens: 2.0,
+            }]
+        );
+        // 過去の検索語が今回の語をすべて含まなければ、0 件でも別枠は空。
         let r = search_with(&idx, &q("デプロイ 無関係な語"), &s, NOW);
         assert!(r.hits.is_empty());
         assert!(
