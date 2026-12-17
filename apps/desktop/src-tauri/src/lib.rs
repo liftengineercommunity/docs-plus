@@ -7,6 +7,7 @@ use docs_plus::config::Overrides;
 use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
 use docs_plus::search::{Filters, ListParams, ListResult, SearchParams, SearchResult, Sort};
+use docs_plus::star::{StarredDoc, StarsResult};
 use docs_plus::sync::ReviewDocument;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -162,6 +163,21 @@ fn read_document(core: &DocsPlus, path: String) -> CoreResult<GetResult> {
     Ok(result)
 }
 
+/// 文書のスター。ペインの ☆ は付ける・外すの切り替えなので、操作のあとの一覧を返して件数と表示をそろえる
+fn set_star(core: &DocsPlus, path: &str, starred: bool) -> CoreResult<Vec<StarredDoc>> {
+    if starred {
+        core.star(path)?;
+    } else {
+        core.unstar(path)?;
+    }
+    starred_docs(core)
+}
+
+fn starred_docs(core: &DocsPlus) -> CoreResult<Vec<StarredDoc>> {
+    let (StarsResult { stars }, _) = core.stars()?;
+    Ok(stars)
+}
+
 #[tauri::command]
 async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
     core.query(startup_status).await
@@ -209,6 +225,20 @@ async fn review_documents(core: State<'_, DesktopCore>) -> Result<Vec<ReviewDocu
     core.query(DocsPlus::documents_to_review).await
 }
 
+#[tauri::command]
+async fn stars(core: State<'_, DesktopCore>) -> Result<Vec<StarredDoc>, String> {
+    core.query(starred_docs).await
+}
+
+#[tauri::command]
+async fn set_document_star(
+    core: State<'_, DesktopCore>,
+    path: String,
+    starred: bool,
+) -> Result<Vec<StarredDoc>, String> {
+    core.query(move |core| set_star(core, &path, starred)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -227,7 +257,9 @@ pub fn run() {
             list_documents,
             search_facets,
             get_document,
-            review_documents
+            review_documents,
+            stars,
+            set_document_star
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

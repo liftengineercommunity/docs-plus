@@ -286,3 +286,19 @@ fn collects_tag_and_folder_choices_from_all_documents() {
         }
     );
 }
+
+#[test]
+fn stars_and_unstars_a_document_from_the_pane() {
+    let (_repo, core) = filter_fixture();
+    assert!(starred_docs(&core).unwrap().is_empty());
+
+    let stars = set_star(&core, "note.md", true).unwrap();
+    assert_eq!(stars.len(), 1);
+    assert_eq!(stars[0].path, "note.md");
+    assert_eq!(stars[0].doc.as_ref().unwrap().title, "メモ");
+    // 二度押しても 1 件のまま
+    assert_eq!(set_star(&core, "note.md", true).unwrap().len(), 1);
+
+    assert!(set_star(&core, "note.md", false).unwrap().is_empty());
+    assert!(set_star(&core, "missing.md", true).is_err());
+}
