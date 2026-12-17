@@ -31,6 +31,7 @@ Mermaid にはユースケース図の専用記法が無いため、flowchart �
 | 青 | 人間向けの画面で追加したもの（SPEC_DIFF の A。採否は SPEC_DIFF E で決定済み。採らなかった受け箱・通知は描かない） |
 | 灰・破線 | SPEC の Phase 2 |
 | 橙 | analytics（採用済み。OPEN_DECISIONS #9。SPEC 5.2 の関連度に行動の値の倍率を掛ける） |
+| 橙・破線 | analytics のうち、まだ案のもの（第3章の「最近よく読まれている文書を見る」。タイムラインを入れる場合だけ） |
 | 緑 | GitHub 上の操作（docs+ の機能ではない） |
 
 ### アクター
@@ -223,10 +224,12 @@ flowchart LR
   classDef uc fill:#ffffff,stroke:#333333,color:#111111
   classDef screen fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
   classDef plan fill:#fff3e0,stroke:#e65100,color:#bf360c
+  classDef idea fill:#fff3e0,stroke:#e65100,stroke-dasharray:5 3,color:#bf360c
   class USER,AI actor
   class R1,R2,R3,R4,R6,R7,R8,R9,R10 uc
   class S1 screen
-  class A1,A2,A3,A4 plan
+  class A1,A2,A3 plan
+  class A4 idea
 ```
 
 - MCP のツールはどれも、必要なら lazy fetch を行い、応答に鮮度情報 `as_of` を載せます（SPEC 5.4・5.7）。図では「文書を検索する」にだけ線を引き、ほかは省略しています。
