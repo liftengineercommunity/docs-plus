@@ -888,7 +888,11 @@ impl DocsPlus {
                  Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
                  別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
                  以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
-                namespace_list(&found)
+                found
+                    .iter()
+                    .map(|n| format!("docs+/{n}/"))
+                    .collect::<Vec<_>>()
+                    .join("、")
             ),
         ))
     }
@@ -1836,15 +1840,6 @@ fn namespaces_of(branches: &[String]) -> Vec<String> {
     names
 }
 
-/// 名前空間の一覧をエラーに書く形にする（`docs+/moto/、docs+/MOTO/`）。
-fn namespace_list(names: &[String]) -> String {
-    names
-        .iter()
-        .map(|n| format!("docs+/{n}/"))
-        .collect::<Vec<_>>()
-        .join("、")
-}
-
 /// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
 /// 大文字小文字だけが違うものを返す。利用者名の slug は `escape_ref_part` で ASCII だけに
 /// なるので、ASCII の大文字小文字で比べる。
@@ -2149,8 +2144,8 @@ mod tests {
         );
     }
 
-    /// origin（テストでは Windows の上の bare リポジトリ）に、大文字小文字をそのまま保って ref を作る。
-    /// loose ref だと先にあるフォルダの綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
+    /// origin（テストでは bare リポジトリ）に、大文字小文字をそのまま保って ref を作る。
+    /// 大文字小文字を区別しないファイルシステム（Windows・macOS）では、loose ref だと先にあるフォルダの綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
     fn put_packed_ref(origin: &Path, name: &str, oid: &str) {
         git(origin, &["pack-refs", "--all"]);
         let path = origin.join("packed-refs");
@@ -2201,6 +2196,14 @@ mod tests {
         let lock = dp.acquire_write_lock().unwrap();
         dp.fetch_origin(&lock).unwrap();
         drop(lock);
+        // 覚えた名前（Linux では ref の一覧にも出るので、何も覚えなくても通らないよう中身を確かめる）
+        let saved =
+            std::fs::read_to_string(dp.cfg.state_dir().unwrap().join(ORIGIN_NAMESPACES_FILE))
+                .unwrap();
+        assert_eq!(
+            saved.lines().collect::<Vec<_>>(),
+            ["Test-User", "test-user"]
+        );
         git(
             &repo.clone,
             &["remote", "set-url", "origin", "/nonexistent/repo.git"],
