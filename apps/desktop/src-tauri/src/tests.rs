@@ -135,3 +135,24 @@ fn startup_status_keeps_local_documents_when_fetch_lock_times_out() {
             .contains("別の docs+ が書き込み中")
     );
 }
+
+#[test]
+fn refreshed_status_keeps_reporting_the_recorded_fetch_failure() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-qb", "main"]);
+    fs::create_dir(root.join("documents")).unwrap();
+    fs::write(root.join("documents/a.md"), "---\ntitle: A\n---\n").unwrap();
+    commit(root);
+    let core = open_core(Some(root.into())).unwrap();
+    startup_status(&core).unwrap();
+
+    fs::write(root.join("documents/b.md"), "---\ntitle: B\n---\n").unwrap();
+    commit(root);
+    let (status, as_of) = refreshed_status(&core).unwrap();
+
+    // アプリの外で増えた文書を読み直し、origin に届かなかったことも伝え続ける。
+    assert_eq!(status.docs.total, 2);
+    assert_eq!(as_of.fetch_status, "failed");
+    assert!(as_of.fetch_error.is_some());
+}

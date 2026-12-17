@@ -52,6 +52,14 @@ fn startup_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
     Ok((status, as_of))
 }
 
+/// ウィンドウにフォーカスが戻ったときの読み直し。読む操作と同じく、間隔がたっていれば fetch する。
+/// fetch の失敗は状態 DB に記録され、`status` の `AsOf` で伝わる。状態 DB が読めないなど
+/// lazy fetch そのものの失敗は、続く `status` も同じ理由で失敗して画面に出るので、ここでは捨てる。
+fn refreshed_status(core: &DocsPlus) -> CoreResult<(Status, AsOf)> {
+    let _ = core.lazy_fetch();
+    core.status()
+}
+
 fn search_docs(core: &DocsPlus, query: String) -> CoreResult<(SearchResult, AsOf)> {
     core.search(&SearchParams {
         query,
@@ -74,6 +82,11 @@ fn read_document(core: &DocsPlus, path: String) -> CoreResult<GetResult> {
 #[tauri::command]
 async fn status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
     core.query(startup_status).await
+}
+
+#[tauri::command]
+async fn refresh_status(core: State<'_, DesktopCore>) -> Result<(Status, AsOf), String> {
+    core.query(refreshed_status).await
 }
 
 #[tauri::command]
@@ -107,6 +120,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            refresh_status,
             search,
             get_document,
             review_documents
