@@ -27,6 +27,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
@@ -184,35 +185,6 @@ fn escape_hidden(s: &str) -> String {
             _ => c.escape_debug().to_string(),
         })
         .collect()
-}
-
-/// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
-/// 制御文字（別の理由で断る）を除いたもの。
-const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
-
-/// パスの区切り 1 つ（そのまま渡す）が、Windows の予約名か。最初の `.` より前から後ろの空白を
-/// 落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`LPT0`〜`LPT9`・`COM¹`〜`COM³`・
-/// `LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
-/// Windows は名前の後ろの空白を無視するので、`con ` も `con .x` も `CON` に当たる。
-/// 範囲は #69（`paths.rs` の同名の関数）にそろえた。git for Windows（2.55.0.windows.5）が index に
-/// 入れるのを拒む名前に、Microsoft の文書が予約名とする `COM0` と、index には入るが checkout で
-/// フォルダを作れない上付き数字（¹²³）を足したもの。
-fn is_windows_reserved_part(part: &str) -> bool {
-    let base = part.split('.').next().unwrap_or_default();
-    // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
-    matches!(
-        base.trim_end_matches(' ').to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | b"CONIN$"
-            | b"CONOUT$"
-            | [b'C', b'O', b'M', b'0'..=b'9']
-            | [b'L', b'P', b'T', b'0'..=b'9']
-            | [b'C', b'O', b'M', 0xC2, 0xB9 | 0xB2 | 0xB3]
-            | [b'L', b'P', b'T', 0xC2, 0xB9 | 0xB2 | 0xB3]
-    )
 }
 
 /// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
@@ -800,35 +772,6 @@ mod tests {
              CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）\
              : docs/con.\\u{202e}x"
         );
-    }
-
-    /// 予約名の判定は区切りをそのまま受け取り、`.` より前の後ろの空白も関数の中で落とす
-    /// （呼び出し側で切り出さなくても `con ` が `CON` に当たる）
-    #[test]
-    fn windows_reserved_part_ignores_trailing_spaces_and_extension() {
-        for part in [
-            "con",
-            "con ",
-            "con .x",
-            "CON.txt",
-            "COM0",
-            "lpt0 .x",
-            "COM\u{b9}",
-            "lpt\u{b3}.md",
-        ] {
-            assert!(is_windows_reserved_part(part), "{part:?}");
-        }
-        for part in [
-            "console",
-            " con",
-            "com",
-            "COM10",
-            "lpt10",
-            "com\u{b9}0",
-            "con_",
-        ] {
-            assert!(!is_windows_reserved_part(part), "{part:?}");
-        }
     }
 
     #[test]
