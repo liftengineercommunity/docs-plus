@@ -107,9 +107,15 @@ impl Sandbox {
 
     /// ビルドした docs-plus を、作業フォルダを current_dir にして実行する。
     pub fn docs_plus(&self, args: &[&str]) -> Run {
+        self.docs_plus_with_env(args, &[])
+    }
+
+    /// `docs_plus` に環境変数を足して実行する（git に渡る。git のテスト用の変数で失敗を起こすときに使う）。
+    pub fn docs_plus_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Run {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_docs-plus"));
         cmd.args(args).current_dir(&self.work);
         self.isolate(&mut cmd);
+        cmd.envs(envs.iter().copied());
         let out = cmd.output().expect("docs-plus");
         Run {
             code: out.status.code(),

@@ -1,3 +1,10 @@
+---
+title: docs+ MCP 設計
+tags: [docs+, 設計書, mcp]
+summary: AI 向けの口（MCP サーバー）のツール・応答・書く前の確認・食い違いの判断を定める。
+related: [SPEC.md, OPEN_DECISIONS.md]
+---
+
 # docs+ MCP 設計
 
 docs+ の AI 向けの口（MCP サーバー）の設計です。

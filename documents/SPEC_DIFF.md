@@ -1,3 +1,10 @@
+---
+title: SPEC.md とモックの差分
+tags: [docs+, 決定の記録, 画面]
+summary: 人間向けの画面で SPEC に無かったものと、その採否。検討に使ったモックとの差分の記録。
+related: [SPEC.md, OPEN_DECISIONS.md]
+---
+
 # SPEC.md とモックの差分
 
 [SPEC.md](SPEC.md) と、検討のために作ったモックフロントエンドの違いをまとめたものです。モックはもう使わないので、このリポジトリには置いていません（OPEN_DECISIONS #10）。
