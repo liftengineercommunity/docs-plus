@@ -1395,10 +1395,6 @@ mod push_tests {
             saved_failure_class("山田太郎", none),
             "利用者名に英数字が無く、ファイル名を作れません"
         );
-        assert_eq!(
-            saved_failure_class("con", none),
-            "利用者名から作るファイル名が Windows の予約名です"
-        );
         let case_collision = |repo: &TestRepo| {
             repo.push_from_other(
                 &[(

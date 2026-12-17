@@ -1,3 +1,10 @@
+---
+title: documents/ の案内
+tags: [docs+, 案内]
+summary: documents/ の各文書の役割（今の正・決定の記録・図・経緯）と読む順をまとめる。
+related: [SPEC.md, OPEN_DECISIONS.md]
+---
+
 # documents/
 
 docs+ の設計書と、決めたことの記録です。どれが今の正で、どれが経緯や提案なのかを、ここにまとめます。

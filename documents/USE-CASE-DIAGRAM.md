@@ -1,3 +1,10 @@
+---
+title: docs+ ユースケース図
+tags: [docs+, 図, ユースケース]
+summary: 誰が何のために docs+ を使うかを、場面ごとのユースケース図にまとめる。
+related: [USE-CASE-SYSTEM-FLOW-DIAGRAM.md, SPEC.md]
+---
+
 # docs+ ユースケース図
 
 docs+ を「誰が・何のために使うか」を、ユースケース図にまとめたものです。
