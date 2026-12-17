@@ -101,7 +101,7 @@ flowchart LR
   U_search -.->|"«include»"| U_analytics
   U_health -.->|"«include»"| U_write
 
-  U_init --> GH
+  U_init -->|"初期コミットの push"| GH
   U_detect --> GH
   U_write -->|"push"| GH
   U_sync --> GH
@@ -142,7 +142,7 @@ flowchart LR
     I5(["PR で audit を走らせる<br/>GitHub Actions のサンプルを出力する"])
     I6(["初期コミットを提案する<br/>（空のリポジトリのとき）"])
     I7(["導入の案内を画面で見る"])
-    I8(["analytics の利用者名を確認する"])
+    I8(["analytics の push を許す<br/>ブランチ保護の設定を案内する"])
   end
 
   USER -->|"CLI"| I1
@@ -152,8 +152,7 @@ flowchart LR
   I1 -.->|"«include»"| I4
   I1 -.->|"«include»"| I5
   I6 -.->|"«extend»"| I1
-  I8 -.->|"«extend»"| I1
-  I3 --> GH
+  I1 -.->|"«include»"| I8
   I6 -->|"push"| GH
 
   classDef actor fill:#ede7f6,stroke:#4527a0,color:#311b92,font-weight:bold
@@ -167,8 +166,9 @@ flowchart LR
 ```
 
 - 前提条件の4点: ①コードのリポジトリ（GitHub）がある ②公開ブランチに1コミット以上ある ③git 認証が済んでいる ④レビュー担当者（SPEC のリーダー）が決まっている（SPEC 5.9）。
-- 初期コミットは「変更は PR を通す」原則の唯一の例外です（SPEC 5.9）。
-- 利用者名は、書き込みブランチの名前空間と analytics のファイル名に使います（SEARCH_ANALYTICS 4.3）。
+- init はネットワークに出ません（fetch・push をしない）。GitHub につながるのは、利用者が push する初期コミットだけです。
+- 「変更は PR を通す」原則の例外は 2 つです。初期コミット（SPEC 5.9）と、analytics の記録の main への push（SPEC 5.10・第7章）です。
+- ブランチ保護で main への push を PR 必須にしているリポジトリでは、`.docs-plus/analytics/` への push を許す設定が要ります。init の案内に書きます（SPEC 5.9）。
 
 ---
 
