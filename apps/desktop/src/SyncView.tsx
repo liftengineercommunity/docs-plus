@@ -58,7 +58,12 @@ export default function SyncView({ openDocument, selectedPath, back, onChecked }
                     {doc.title === null ? (
                       <div className="result-item">
                         <span className="result-title">{doc.path}</span>
-                        <span className="result-line">手元にまだ無い文書です（取り込むと読めます）</span>
+                        <span className="result-line">
+                          {/* 手元の索引に無くても（.docsplusignore・読めない frontmatter）、origin で消されたなら消える */}
+                          {doc.deleted
+                            ? "origin で消された文書です（取り込むと手元からも消えます）"
+                            : "手元にまだ無い文書です（取り込むと読めます）"}
+                        </span>
                       </div>
                     ) : (
                       <button
