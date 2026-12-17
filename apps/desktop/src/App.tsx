@@ -143,12 +143,21 @@ export default function App() {
   }, [docPath]);
 
   function openDocument(path: string, fromQuery?: string) {
-    if (path === docPath) return;
+    if (path === docPath) {
+      // 開いている文書を、別の検索語の結果から選び直したときは、履歴を増やさずに検索語と結びつけ直す
+      if (fromQuery && fromQuery !== currentDoc?.fromQuery) {
+        setDocHistory((previous) => [...previous.slice(0, -1), { path, fromQuery }]);
+      }
+      return;
+    }
     setDocHistory((previous) => [...previous, { path, fromQuery }]);
   }
 
   function goBack() {
-    setDocHistory((previous) => previous.slice(0, -1));
+    // 戻るのは検索から開き直したのではないので、検索語との結びつきは記録し直さない
+    setDocHistory((previous) => previous.slice(0, -2).concat(
+      previous.length > 1 ? [{ path: previous[previous.length - 2].path }] : [],
+    ));
   }
 
   function toggleList(view: Exclude<ListView, "results">) {
@@ -373,7 +382,7 @@ export default function App() {
             onFocus={() => zoom.activate("doc")}
           >
             <DocumentView
-              key={docPath ?? ""}
+              key={`${docPath ?? ""}\u0000${currentDoc?.fromQuery ?? ""}`}
               path={docPath}
               fromQuery={currentDoc?.fromQuery}
               openDocument={openDocument}
