@@ -478,7 +478,8 @@ impl DocsPlus {
     /// 書き込み系・sync・DocsPlus::fetch のロックを取る（`WriteLock::acquire` と同じく `LOCK_WAIT` 待つ）。
     /// 同じプロセスの読み取りの fetch のあとに別スレッドで始めた push がロックを持っていれば、その終わりを待つ
     /// （push が `LOCK_WAIT` より長いと、書き込みが失敗するため）。待ち始めた後に別の読み取りが新しく push を
-    /// 始めることもあるので、取れなかったときに待つ push があれば、待ってからやり直す。
+    /// 始めることもあるので、取れなかったときに待つ push があれば、待ってからやり直す。待つ push が無かったときも
+    /// （別のスレッドが同じ push を待って回収した直後かもしれないので）、もう一度だけ `LOCK_WAIT` 待って取る。
     pub(crate) fn acquire_write_lock(&self) -> Result<WriteLock> {
         let dir = self.cfg.state_dir()?;
         self.wait_background_push();
@@ -487,7 +488,7 @@ impl DocsPlus {
                 return Ok(lock);
             }
             if self.wait_background_push().is_none() {
-                return Err(busy_error(&dir));
+                return WriteLock::acquire_within(&dir, LOCK_WAIT)?.ok_or_else(|| busy_error(&dir));
             }
         }
     }

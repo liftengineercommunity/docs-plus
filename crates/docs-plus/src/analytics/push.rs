@@ -1578,6 +1578,31 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn write_lock_is_taken_even_if_another_waiter_reaped_the_push() {
+        // 書き込み W1 のロックの待ち（10 秒）が切れたとき、同じ push を別のスレッド W2 が先に待って回収していても、
+        // W1 は push の後でロックを取る（待つ push が無いからといって失敗しない）
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        slow_down_push(&repo, 12);
+        let start = std::time::Instant::now();
+        let dp = &dp;
+        std::thread::scope(|s| {
+            let held = lock(dp);
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(dp.push_analytics_in_background(held, true, crate::state::now_ms()));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                // W2: push が終わるまで、入れ物のロックを持って待つ
+                assert!(dp.wait_background_push().is_some());
+            });
+            let got = dp.acquire_write_lock();
+            assert!(got.is_ok(), "{:?}", got.err());
+        });
+        assert!(start.elapsed() >= std::time::Duration::from_secs(12));
+    }
+
+    #[test]
     fn write_fetch_records_origin_head_after_push() {
         // 書き込み系の fetch で記録を push した後、fetch の状態の origin の先頭は push の後の先頭
         let repo = repo();
