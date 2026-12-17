@@ -137,7 +137,12 @@ button {
 
 /* 統計は脇役。小さく薄くして、検索と本文の邪魔をしない（階層） */
 .index-status {
-  flex: 1;
+  /* 項目の区切りで折り返す。span は nowrap なので、flex で項目ごとに並べて折り返し位置を作る */
+  display: flex;
+  flex: 1 1 24rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
   margin: 0;
   font-size: 11px;
   line-height: 1.4;
@@ -150,7 +155,8 @@ button {
   white-space: nowrap;
 }
 
-.index-status span + span::before {
+/* 区切りは前の項目の後ろに付ける。折り返した行が「・」で始まらないように */
+.index-status span:not(:last-child)::after {
   content: "・";
   margin: 0 var(--space-1);
   color: var(--text-faint);
