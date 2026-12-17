@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { previewSync } from "./api";
 import type { OpenDocument } from "./api";
 import { Notice } from "./presentation";
@@ -7,10 +8,18 @@ import { useRequest } from "./useRequest";
  * 取り込み待ちの文書と事前チェック（SPEC_DIFF A-7）。画面は表示するだけで、取り込みの操作はしない。
  * 事前チェックは fetch するので、一覧を開いたときに 1 回だけ行う。
  */
-export default function SyncView({ openDocument, selectedPath, back }: {
+export default function SyncView({ openDocument, selectedPath, back, onChecked }: {
   openDocument: OpenDocument; selectedPath?: string; back: () => void;
+  /** 事前チェックで fetch したあとに呼ぶ。ヘッダーの「取り込み N」と状態行を同じ時点にそろえる */
+  onChecked: () => void;
 }) {
   const preview = useRequest("sync", previewSync);
+  const checked = preview.status === "success" || preview.status === "error";
+  const onCheckedRef = useRef(onChecked);
+  onCheckedRef.current = onChecked;
+  useEffect(() => {
+    if (checked) onCheckedRef.current();
+  }, [checked]);
 
   return (
     <section aria-labelledby="sync-heading">

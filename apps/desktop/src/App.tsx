@@ -114,29 +114,34 @@ export default function App() {
     loadStarList();
   }, [loaded, loadReview, loadChoices, loadStarList]);
 
+  /** ヘッダーの状態行と件数を読み直す */
+  const reloadStatus = useCallback(() => {
+    const seq = ++statusSeq.current;
+    refreshStatus().then(
+      (data) => {
+        if (seq !== statusSeq.current) return;
+        setStartup({ status: "success", data });
+        setRefreshError(undefined);
+      },
+      (error: unknown) => {
+        // 読み直せなくても、前の状態は残して理由だけ出す
+        if (seq === statusSeq.current) setRefreshError(errorMessage(error));
+      },
+    );
+  }, []);
+
   // commit・push・sync はアプリの外で行うので、ウィンドウに戻ったら状態を読み直す
   useEffect(() => {
     if (!loaded) return;
     function refresh() {
-      const seq = ++statusSeq.current;
-      refreshStatus().then(
-        (data) => {
-          if (seq !== statusSeq.current) return;
-          setStartup({ status: "success", data });
-          setRefreshError(undefined);
-        },
-        (error: unknown) => {
-          // 読み直せなくても、前の状態は残して理由だけ出す
-          if (seq === statusSeq.current) setRefreshError(errorMessage(error));
-        },
-      );
+      reloadStatus();
       loadReview();
       loadChoices();
       loadStarList();
     }
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [loaded, loadReview, loadChoices, loadStarList]);
+  }, [loaded, reloadStatus, loadReview, loadChoices, loadStarList]);
 
   useEffect(() => {
     docPane.current?.scrollTo(0, 0);
@@ -362,7 +367,8 @@ export default function App() {
               />
             )}
             {listView === "sync" && (
-              <SyncView openDocument={openDocument} selectedPath={docPath} back={showResults} />
+              <SyncView openDocument={openDocument} selectedPath={docPath} back={showResults}
+                onChecked={() => { reloadStatus(); loadReview(); }} />
             )}
             {listView === "audit" && (
               <AuditView openDocument={openDocument} selectedPath={docPath} back={showResults} />
