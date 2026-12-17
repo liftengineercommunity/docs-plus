@@ -1,3 +1,10 @@
+---
+title: docs+ 実装前に決めること
+tags: [docs+, 決定の記録]
+summary: 実装の前に決めたことと、その理由をまとめる。設計書の「なぜ」はここを見る。
+related: [SPEC.md, MCP_DESIGN.md, DB_DESIGN.md, SEARCH_ANALYTICS.md, SPEC_DIFF.md]
+---
+
 # docs+ 実装前に決めること
 
 設計書（[SPEC.md](SPEC.md)、[MCP_DESIGN.md](MCP_DESIGN.md)、[DB_DESIGN.md](DB_DESIGN.md)、[SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md)、[SPEC_DIFF.md](SPEC_DIFF.md)）を読み合わせて、実装に入る前に決めることを1か所にまとめたものです。docs- の移植（[PR #11](https://github.com/liftengineercommunity/docs-plus/pull/11)）で moto が決めたこと（PR #11 の `documents/DECISIONS.md`）も、11番以降に取り込んでいます。
