@@ -66,14 +66,24 @@ impl RawTreeEntry {
     }
 }
 
-/// git が `.git` とみなす名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する）か。
-/// 一時 index を使っていたときに git が拒んでいたもの（`core.protectNTFS` はどの OS でも既定で有効）で、
-/// `git fsck` も `hasDotgit` として扱う。
+/// git が `.git` とみなす名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する。
+/// HFS の別名として、見えない文字（U+200C〜U+200F・U+202A〜U+202E・U+206A〜U+206F・U+FEFF）も無視する）か。
+/// 一時 index を使っていたときに git が拒んでいたもの（`core.protectNTFS` はどの OS でも、`core.protectHFS` は
+/// macOS で既定で有効）で、`git fsck` も `hasDotgit` として扱う。
 fn is_dotgit_name(part: &str) -> bool {
-    let core = part
+    let visible: String = part
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+            )
+        })
+        .collect();
+    let core = visible
         .split(':')
         .next()
-        .unwrap_or(part)
+        .unwrap_or(&visible)
         .trim_end_matches(['.', ' ']);
     core.eq_ignore_ascii_case(".git") || core.eq_ignore_ascii_case("git~1")
 }
@@ -1024,6 +1034,10 @@ mod tests {
             "a/./b.md",
             ".git/config",
             "a/.GIT/b.md",
+            // HFS の別名（git が無視する見えない文字を挟んだもの）
+            "documents/\u{200c}.git/a.md",
+            "a/.g\u{200d}IT/b.md",
+            "\u{feff}.git\u{206a}/x.md",
         ] {
             let e = git.edit_tree(&base, &[(path, Some(&blob))]).unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
