@@ -113,19 +113,8 @@ pub struct Config {
 /// 書き込みの検証（#69 の `paths::validate_writable_doc_path`）と同じ。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
-    // エラーには設定した値を出すが、制御文字と、文字の向きを変える文字・ゼロ幅の文字・行区切りは
-    // `\u{1b}` のような見える形にする（共有の設定に書いた ESC などで、読み込んだ人の端末を
-    // 操作させない。U+202E などで、実際と違う値に見せない）
-    let shown: String = dir
-        .chars()
-        .map(|c| {
-            if c.is_control() || is_invisible_format_char(c) {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect();
+    // エラーには設定した値と区切りを出すが、表示できない文字は `\u{1b}` のような見える形にする
+    let shown = escape_hidden(dir);
     // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
     // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）。
     // 末尾の `/` を落とす前の値で見る（`C:/` は `C:` になるので、落とした後では見分けられない）
@@ -158,31 +147,32 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・\
-                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {shown}"
+                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
         if seg.ends_with(['.', ' ']) {
             return Err(Error::invalid(format!(
                 "文書フォルダに `.` か空白で終わる名前は使えません（`{seg}`。Windows で使えないので、\
-                 フォルダ名の最後の `.` と空白を取ってください）: {shown}"
+                 フォルダ名の最後の `.` と空白を取ってください）: {shown}",
+                seg = escape_hidden(seg)
             )));
         }
     }
     Ok(d)
 }
 
-/// 表示すると見えないか、前後の文字の並びや行を変えてしまう文字か（文字の向きを変える文字
-/// U+061C・U+200E・U+200F・U+202A〜U+202E・U+2066〜U+2069、ゼロ幅の文字 U+200B〜U+200D・U+FEFF、
-/// 行区切り U+2028・U+2029）。`clean_dir` がエラーに出す値で、制御文字と一緒に見える形にする
-fn is_invisible_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
+/// 表示できない文字（制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなど、std の
+/// `char::escape_debug` が `\u{..}` にする文字）を見える形にする。`"`・`'`・`\` はそのまま。
+/// 共有の設定に書いた ESC などで読み込んだ人の端末を操作させず、U+202E などで実際と違う値に
+/// 見せないため、`clean_dir` がエラーに出す値に使う
+fn escape_hidden(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '"' | '\'' | '\\' => c.to_string(),
+            _ => c.escape_debug().to_string(),
+        })
+        .collect()
 }
 
 /// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
@@ -558,6 +548,9 @@ mod tests {
             ("a:\u{202e}cod", CHARS),
             ("a:b\u{200b}", CHARS),
             ("a:b\u{2028}c", CHARS),
+            ("a:b\u{2060}c\u{e0061}\u{ad}", CHARS),
+            ("con.\u{202e}x", RESERVED),
+            ("a\u{202e}b./x", ENDS),
         ];
         for (dir, why) in bad {
             // config.toml の dirs（先頭でなくても断る）
@@ -579,21 +572,27 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains(why), "{dir:?}: {e}");
-            // 値は制御文字と、文字の向きを変える文字・ゼロ幅の文字・行区切りを見える形にして出す
-            // （設定に書いた ESC などで端末を操作させない・実際と違う値に見せない）
+            // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
+            // 表示できない文字を見える形にして出す（設定に書いた ESC などで端末を操作させない・
+            // 実際と違う値に見せない）
+            const HIDDEN: [(char, &str); 9] = [
+                ('\u{1}', "\\u{1}"),
+                ('\t', "\\t"),
+                ('\u{1b}', "\\u{1b}"),
+                ('\u{202e}', "\\u{202e}"),
+                ('\u{200b}', "\\u{200b}"),
+                ('\u{2028}', "\\u{2028}"),
+                ('\u{2060}', "\\u{2060}"),
+                ('\u{e0061}', "\\u{e0061}"),
+                ('\u{ad}', "\\u{ad}"),
+            ];
             assert!(
-                !e.message
-                    .contains(|c: char| c.is_control()
-                        || matches!(c, '\u{202e}' | '\u{200b}' | '\u{2028}')),
+                !e.message.contains(|c| HIDDEN.iter().any(|(h, _)| *h == c)),
                 "{dir:?}: {e:?}"
             );
-            let shown = dir
-                .replace('\u{1}', "\\u{1}")
-                .replace('\t', "\\t")
-                .replace('\u{1b}', "\\u{1b}")
-                .replace('\u{202e}', "\\u{202e}")
-                .replace('\u{200b}', "\\u{200b}")
-                .replace('\u{2028}', "\\u{2028}");
+            let shown = HIDDEN
+                .iter()
+                .fold(dir.to_string(), |s, (h, esc)| s.replace(*h, esc));
             assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
 
             // --docs-dir
