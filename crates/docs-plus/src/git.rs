@@ -401,7 +401,8 @@ impl Git {
                     part.is_empty()
                         || part == "."
                         || part == ".."
-                        || (blob.is_some() && is_dotgit_name(part))
+                        // git は `\` も区切りとみなすので、`\` で分けたそれぞれを確かめる
+                        || (blob.is_some() && part.split('\\').any(is_dotgit_name))
                 })
             {
                 return Err(Error::invalid(format!(
@@ -1038,6 +1039,9 @@ mod tests {
             "documents/\u{200c}.git/a.md",
             "a/.g\u{200d}IT/b.md",
             "\u{feff}.git\u{206a}/x.md",
+            // `\` の後ろ（git は `\` も区切りとみなす）
+            "documents/a\\.git/b.md",
+            "x\\GIT~1/a.md",
         ] {
             let e = git.edit_tree(&base, &[(path, Some(&blob))]).unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
