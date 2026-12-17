@@ -2,6 +2,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use docs_plus::analytics::link::query_key;
+use docs_plus::analytics::recorder::RecordOutcome;
+use docs_plus::analytics::{Actor, Event};
 use docs_plus::app::{AsOf, DocsPlus, Status};
 use docs_plus::audit::AuditReport;
 use docs_plus::config::Overrides;
@@ -100,11 +103,12 @@ fn search_docs(
 ) -> CoreResult<(SearchResult, AsOf)> {
     let offset = offset.min(SCREEN_SEARCH_MAX);
     let limit = PAGE_SIZE.min(SCREEN_SEARCH_MAX - offset).max(1);
-    let (mut result, as_of) = core.search(&SearchParams {
+    let params = SearchParams {
         query,
         filters: filters.to_core(limit, offset),
         ..SearchParams::default()
-    })?;
+    };
+    let (mut result, as_of) = core.search(&params)?;
     if result
         .next_offset
         .is_some_and(|next| next >= SCREEN_SEARCH_MAX)
@@ -156,11 +160,38 @@ fn facets(core: &DocsPlus) -> CoreResult<Facets> {
     })
 }
 
-fn read_document(core: &DocsPlus, path: String) -> CoreResult<GetResult> {
-    let (result, _) = core.get(&GetParams {
+/// 画面で文書を開く。開いた文書を人間の閲覧として記録する。検索結果から開いたなら `from_query` に
+/// その検索語を受け取り、検索語とも結びつける（SEARCH_ANALYTICS 3 章。画面は検索語を引き継ぐので確実に結びつく）。
+/// 保存できない検索語（ラベルだけ・秘密情報・長すぎ）は結びつけない。
+/// 記録の失敗は文書の表示を止めない（CLI の get と同じ）。ロックが取れず保留になった分は、次に記録するときに書く。
+fn open_document(core: &DocsPlus, path: String, from_query: Option<&str>) -> CoreResult<GetResult> {
+    let params = GetParams {
         paths: vec![path],
         ..GetParams::default()
-    })?;
+    };
+    let (result, _) = core.get(&params)?;
+    let index = core.index()?;
+    let mut events = Vec::new();
+    for doc in result
+        .docs
+        .iter()
+        .filter(|doc| index.get(&doc.summary.path).is_some())
+    {
+        let path = doc.summary.path.clone();
+        if let Some(query) = from_query.and_then(query_key) {
+            events.push(Event::SearchOpen {
+                query,
+                path: path.clone(),
+            });
+        }
+        events.push(Event::Open { path });
+    }
+    if !events.is_empty()
+        && let RecordOutcome::Failed(message) =
+            core.record_events(Actor::Human, events, docs_plus::state::now_ms())
+    {
+        eprintln!("docs+: 検索の記録に失敗しました: {message}");
+    }
     Ok(result)
 }
 
@@ -217,8 +248,13 @@ async fn search_facets(core: State<'_, DesktopCore>) -> Result<Facets, String> {
 }
 
 #[tauri::command]
-async fn get_document(core: State<'_, DesktopCore>, path: String) -> Result<GetResult, String> {
-    core.query(move |core| read_document(core, path)).await
+async fn get_document(
+    core: State<'_, DesktopCore>,
+    path: String,
+    from_query: Option<String>,
+) -> Result<GetResult, String> {
+    core.query(move |core| open_document(core, path, from_query.as_deref()))
+        .await
 }
 
 #[tauri::command]

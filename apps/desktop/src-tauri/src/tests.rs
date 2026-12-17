@@ -104,16 +104,18 @@ fn searches_up_to_thirty_and_reads_related_documents() {
             .is_empty()
     );
 
-    let result = read_document(&core, "a.md".into()).unwrap();
+    let result = open_document(&core, "a.md".into(), None).unwrap();
     let doc = &result.docs[0];
     assert!(doc.body.contains("## 決済を開始する"));
     assert_eq!(doc.related[0].title.as_deref(), Some("関連"));
     assert!(doc.related[1].title.is_none());
     assert_eq!(doc.backlinks.len(), 31);
-    let linked = read_document(&core, doc.backlinks[0].path.clone()).unwrap();
+    let linked = open_document(&core, doc.backlinks[0].path.clone(), None).unwrap();
     assert_eq!(linked.docs[0].summary.title, "参考");
     assert_eq!(
-        read_document(&core, "missing.md".into()).unwrap().missing,
+        open_document(&core, "missing.md".into(), None)
+            .unwrap()
+            .missing,
         ["missing.md"]
     );
 }
@@ -377,4 +379,42 @@ fn previews_why_sync_is_blocked() {
 
     assert!(preview.check.is_none());
     assert!(preview.blocked.unwrap().contains("ff-only"));
+}
+
+#[test]
+fn records_documents_opened_from_screen_search_results() {
+    let (_repo, core) = filter_fixture();
+    let all = ScreenFilters::default();
+    let (before, _) = search_docs(&core, "デプロイ".into(), &all, 0).unwrap();
+    let note = before
+        .hits
+        .iter()
+        .find(|hit| hit.doc.path == "note.md")
+        .unwrap();
+    assert_eq!(note.signals.unwrap().reads_30d, 0.0);
+
+    open_document(&core, "note.md".into(), Some("デプロイ")).unwrap();
+
+    // 検索結果から開いたので、同じ検索語の Q と、直近 30 日の R の両方に加わる。
+    let (after, _) = search_docs(&core, "デプロイ".into(), &all, 0).unwrap();
+    let note = after
+        .hits
+        .iter()
+        .find(|hit| hit.doc.path == "note.md")
+        .unwrap();
+    let signals = note.signals.unwrap();
+    assert_eq!(signals.query_opens, 1.0);
+    assert_eq!(signals.reads_30d, 1.0);
+
+    // 検索結果からではなく開いた文書（関連文書のリンクなど）は、閲覧（R）だけに数える。
+    open_document(&core, "old.md".into(), None).unwrap();
+    let (again, _) = search_docs(&core, "デプロイ".into(), &all, 0).unwrap();
+    let old = again
+        .hits
+        .iter()
+        .find(|hit| hit.doc.path == "old.md")
+        .unwrap();
+    let signals = old.signals.unwrap();
+    assert_eq!(signals.query_opens, 0.0);
+    assert_eq!(signals.reads_30d, 1.0);
 }
