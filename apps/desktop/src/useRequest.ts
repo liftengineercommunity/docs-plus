@@ -4,7 +4,7 @@ type CompletedRequest<T> =
   | { status: "success"; data: T }
   | { status: "error"; message: string };
 
-type RequestState<T> =
+export type RequestState<T> =
   | { status: "idle" }
   | { status: "loading" }
   | CompletedRequest<T>;
