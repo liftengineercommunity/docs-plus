@@ -104,17 +104,20 @@ fn searches_up_to_thirty_and_reads_related_documents() {
             .is_empty()
     );
 
-    let result = open_document(&core, "a.md".into(), None).unwrap();
+    let result = open_document(&core, "a.md".into(), None).unwrap().0;
     let doc = &result.docs[0];
     assert!(doc.body.contains("## 決済を開始する"));
     assert_eq!(doc.related[0].title.as_deref(), Some("関連"));
     assert!(doc.related[1].title.is_none());
     assert_eq!(doc.backlinks.len(), 31);
-    let linked = open_document(&core, doc.backlinks[0].path.clone(), None).unwrap();
+    let linked = open_document(&core, doc.backlinks[0].path.clone(), None)
+        .unwrap()
+        .0;
     assert_eq!(linked.docs[0].summary.title, "参考");
     assert_eq!(
         open_document(&core, "missing.md".into(), None)
             .unwrap()
+            .0
             .missing,
         ["missing.md"]
     );
@@ -417,4 +420,28 @@ fn records_documents_opened_from_screen_search_results() {
     let signals = old.signals.unwrap();
     assert_eq!(signals.query_opens, 0.0);
     assert_eq!(signals.reads_30d, 1.0);
+}
+
+#[test]
+fn writes_records_deferred_by_the_lock_when_flushed() {
+    let (_repo, core) = filter_fixture();
+    // 別の docs+ が書き込みのロックを持っている間に、検索結果から文書を開く
+    let lock = core.cfg.state_dir().unwrap().join("write.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let (result, outcome) = open_document(&core, "note.md".into(), Some("デプロイ")).unwrap();
+    assert_eq!(result.docs.len(), 1, "記録が保留でも文書は開ける");
+    assert_eq!(outcome, RecordOutcome::Deferred);
+
+    // ロックが空いたあとに書き出せば、保留の記録が残る（アプリを閉じるときも同じ関数で書く）
+    std::fs::remove_file(&lock).unwrap();
+    flush_deferred_records(&core, Duration::from_secs(1));
+    let all = ScreenFilters::default();
+    let (after, _) = search_docs(&core, "デプロイ".into(), &all, 0).unwrap();
+    let note = after
+        .hits
+        .iter()
+        .find(|hit| hit.doc.path == "note.md")
+        .unwrap();
+    assert_eq!(note.signals.unwrap().query_opens, 1.0);
 }

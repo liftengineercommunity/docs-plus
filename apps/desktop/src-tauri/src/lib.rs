@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use docs_plus::analytics::link::query_key;
 use docs_plus::analytics::recorder::RecordOutcome;
@@ -163,14 +164,35 @@ fn facets(core: &DocsPlus) -> CoreResult<Facets> {
 /// 画面で文書を開く。開いた文書を人間の閲覧として記録する。検索結果から開いたなら `from_query` に
 /// その検索語を受け取り、検索語とも結びつける（SEARCH_ANALYTICS 3 章。画面は検索語を引き継ぐので確実に結びつく）。
 /// 保存できない検索語（ラベルだけ・秘密情報・長すぎ）は結びつけない。
-/// 記録の失敗は文書の表示を止めない（CLI の get と同じ）。ロックが取れず保留になった分は、次に記録するときに書く。
-fn open_document(core: &DocsPlus, path: String, from_query: Option<&str>) -> CoreResult<GetResult> {
+/// 記録の失敗は文書の表示を止めない（CLI の get と同じ）。ロックが取れず保留になったら `Deferred` を返すので、
+/// 呼び出し側が `flush_deferred_records` で書く（アプリを閉じるときにも書く）。
+fn open_document(
+    core: &DocsPlus,
+    path: String,
+    from_query: Option<&str>,
+) -> CoreResult<(GetResult, RecordOutcome)> {
     let params = GetParams {
         paths: vec![path],
         ..GetParams::default()
     };
     let (result, _) = core.get(&params)?;
-    let index = core.index()?;
+    let outcome = record_screen_open(core, &result, from_query);
+    if let RecordOutcome::Failed(message) = &outcome {
+        eprintln!("docs+: 検索の記録に失敗しました: {message}");
+    }
+    Ok((result, outcome))
+}
+
+/// 開いた文書の記録。索引の読み込みに失敗しても、記録の失敗として返すだけにする
+fn record_screen_open(
+    core: &DocsPlus,
+    result: &GetResult,
+    from_query: Option<&str>,
+) -> RecordOutcome {
+    let index = match core.index() {
+        Ok(index) => index,
+        Err(error) => return RecordOutcome::Failed(error.message),
+    };
     let mut events = Vec::new();
     for doc in result
         .docs
@@ -186,13 +208,22 @@ fn open_document(core: &DocsPlus, path: String, from_query: Option<&str>) -> Cor
         }
         events.push(Event::Open { path });
     }
-    if !events.is_empty()
-        && let RecordOutcome::Failed(message) =
-            core.record_events(Actor::Human, events, docs_plus::state::now_ms())
-    {
-        eprintln!("docs+: 検索の記録に失敗しました: {message}");
+    if events.is_empty() {
+        return RecordOutcome::Unchanged;
     }
-    Ok(result)
+    core.record_events(Actor::Human, events, docs_plus::state::now_ms())
+}
+
+/// ロックが取れず保留になった記録を、ロックを `wait` まで待って書く。
+/// 文書を開いたあとと、アプリを閉じるときに呼ぶ（CLI・MCP の終わりの flush_pending と同じ）
+fn flush_deferred_records(core: &DocsPlus, wait: Duration) {
+    match core.flush_pending(wait, docs_plus::state::now_ms()) {
+        RecordOutcome::Failed(message) => eprintln!("docs+: 検索の記録に失敗しました: {message}"),
+        RecordOutcome::Deferred => {
+            eprintln!("docs+: 別の docs+ がロックを持っているため、検索の記録を書けませんでした")
+        }
+        _ => {}
+    }
 }
 
 /// 文書のスター。ペインの ☆ は付ける・外すの切り替えなので、操作のあとの一覧を返して件数と表示をそろえる
@@ -253,8 +284,18 @@ async fn get_document(
     path: String,
     from_query: Option<String>,
 ) -> Result<GetResult, String> {
-    core.query(move |core| open_document(core, path, from_query.as_deref()))
-        .await
+    let (result, outcome) = core
+        .query(move |core| open_document(core, path, from_query.as_deref()))
+        .await?;
+    if outcome == RecordOutcome::Deferred
+        && let Ok(core) = core.0.clone()
+    {
+        // 文書の表示は待たせず、裏でロックが空くのを待って書く
+        tauri::async_runtime::spawn_blocking(move || {
+            flush_deferred_records(&core, DEFERRED_RECORD_WAIT)
+        });
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -332,6 +373,11 @@ async fn set_document_star(
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 保留になった記録を、裏でロックが空くのを待つ時間
+const DEFERRED_RECORD_WAIT: Duration = Duration::from_secs(30);
+/// アプリを閉じるときに、保留の記録のためにロックを待つ時間（MCP の終了時と同じ）
+const EXIT_RECORD_WAIT: Duration = Duration::from_secs(10);
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -355,8 +401,16 @@ pub fn run() {
             audit_documents,
             preview_sync
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // 閉じる前に、ロックが取れず保留になっていた記録を書く（best effort）
+            if let tauri::RunEvent::Exit = event
+                && let Ok(core) = &app.state::<DesktopCore>().0
+            {
+                flush_deferred_records(core, EXIT_RECORD_WAIT);
+            }
+        });
 }
 
 #[cfg(test)]
