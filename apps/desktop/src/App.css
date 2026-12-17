@@ -133,11 +133,13 @@ button {
   margin-left: var(--space-2);
   font-weight: normal;
   color: var(--text-sub);
+  /* リポジトリのパスには折り返せる位置が無いので、狭いウィンドウでは途中で折り返す */
+  overflow-wrap: anywhere;
 }
 
 /* 統計は脇役。小さく薄くして、検索と本文の邪魔をしない（階層） */
 .index-status {
-  /* 項目の区切りで折り返す。span は nowrap なので、flex で項目ごとに並べて折り返し位置を作る */
+  /* 項目の区切りで折り返す。flex で項目ごとに並べ、入りきらない項目は丸ごと次の行に送る */
   display: flex;
   flex: 1 1 24rem;
   flex-wrap: wrap;
@@ -150,9 +152,11 @@ button {
   text-align: right;
 }
 
-/* 項目は「・」でつなぎ、折り返しても項目の途中では切らない */
+/* 項目は「・」でつなぐ。flex の項目は入る行に丸ごと置かれるので、途中で切れるのは
+   項目 1 つが幅に収まらないとき（ウィンドウをごく狭めたとき）だけ。そのときは
+   はみ出さずに項目の中で折り返す（nowrap にすると横スクロールバーが出る） */
 .index-status span {
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* 区切りは前の項目の後ろに付ける。折り返した行が「・」で始まらないように */
@@ -207,7 +211,9 @@ button {
    色は件数があるときだけ付ける。要判断は人間の判断待ちなので一番強く（強調） */
 
 .attention-nav {
+  /* 狭いウィンドウではボタンごと次の行に送る。ボタンを縮めてラベルを途中で切らない */
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
@@ -221,6 +227,7 @@ button {
   background: var(--bg);
   font-size: var(--font-xs);
   color: var(--text-sub);
+  white-space: nowrap;
 }
 
 .attention-count {
