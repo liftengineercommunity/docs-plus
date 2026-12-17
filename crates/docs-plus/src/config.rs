@@ -114,9 +114,12 @@ pub struct Config {
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let d = dir.trim().trim_matches('/').to_string();
     // `C:/docs`・`C:\docs` のようなドライブ名付きの絶対パスは、`:` を消せではなく相対パスにするよう
-    // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）
-    let drive_absolute =
-        matches!(d.as_bytes(), [l, b':', b'/' | b'\\', ..] if l.is_ascii_alphabetic());
+    // 伝える（Windows で絶対パスを渡したときの案内。下の文字の検証より先に、どの OS でも同じに見る）。
+    // 末尾の `/` を落とす前の値で見る（`C:/` は `C:` になるので、落とした後では見分けられない）
+    let drive_absolute = matches!(
+        dir.trim().trim_start_matches('/').as_bytes(),
+        [l, b':', b'/' | b'\\', ..] if l.is_ascii_alphabetic()
+    );
     // `:` は Path に頼らず文字で見る。Windows では `a:b` を Path がドライブ名付きと読み、
     // `is_absolute` も偽になるので、下の相対パスの検証を通ってしまう
     if !drive_absolute && let Some(c) = d.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
@@ -139,12 +142,10 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         )));
     }
     for seg in d.split('/') {
-        // Windows は名前の後ろの空白を無視するので、`con /docs` の `con ` も `CON` に当たる
-        let base = seg.split('.').next().unwrap_or_default();
-        if is_windows_reserved_part(base.trim_end_matches(' ')) {
+        if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・\
-                 CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {dir}"
+                 COM¹〜COM³・LPT¹〜LPT³・CONIN$・CONOUT$ は、大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください）: {dir}"
             )));
         }
         if seg.ends_with(['.', ' ']) {
@@ -161,15 +162,30 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
 /// 制御文字を除いたもの。#69 の `paths::WINDOWS_INVALID_CHARS` と同じ。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
-/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
-/// 大文字小文字は問わない）。範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、
+/// パスの区切り 1 つ（そのまま渡す）が、git for Windows の扱えない予約名か。最初の `.` より前から
+/// 後ろの空白を落としたものが `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・
+/// `COM¹`〜`COM³`・`LPT¹`〜`LPT³`・`CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。
+/// Windows は名前の後ろの空白を無視するので、`con ` も `con .x` も `CON` に当たる。
+/// 範囲は git for Windows（2.55.0.windows.5）が index に入れるのを拒む名前と、index には入るが
+/// checkout でフォルダを作れない上付き数字（¹²³）に合わせた（`COM0` は index にも入り取り出せ、
 /// `LPT0` は拒まれる）。文書のパスに使う判定（#69 が `paths.rs` に足す `is_windows_reserved_part`）と
-/// 同じ中身。両方がマージされたら 1 つにまとめる。
+/// 同じ範囲にする。両方がマージされたら 1 つにまとめる。
 fn is_windows_reserved_part(part: &str) -> bool {
-    let base = part.split('.').next().unwrap_or_default();
+    let base = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if let Some(n) = base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        && matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+    {
+        return true;
+    }
     matches!(
-        base.to_ascii_uppercase().as_bytes(),
+        base.as_bytes(),
         b"CON"
             | b"PRN"
             | b"AUX"
@@ -471,7 +487,8 @@ mod tests {
     /// 文書フォルダが Windows で使えない名前なら、どの OS でも設定の読み込みで断る（#70。
     /// Windows では書き込みが全部 git の `invalid path` で失敗し、main を取り出せなくもなる）。
     /// 弾くもの・通すものは、Windows 11・git 2.55.0.windows.5 の `git update-index` が
-    /// 拒むか受け付けるかを確かめたもの
+    /// 拒むか受け付けるかを確かめたもの。上付き数字（`COM¹` など）は index には入るが checkout で
+    /// フォルダを作れないこと、`com0`・`COM10` は checkout で取り出せることも確かめた
     #[test]
     fn rejects_windows_invalid_docs_dir() {
         const RESERVED: &str = "Windows の予約名";
@@ -491,6 +508,10 @@ mod tests {
             ("conin$", RESERVED),
             ("CONOUT$", RESERVED),
             ("docs/Conin$.x", RESERVED),
+            // 上付き数字は git の index には入るが、Windows の checkout でフォルダを作れない
+            ("COM\u{b9}", RESERVED),
+            ("docs/LPT\u{b2}", RESERVED),
+            ("com\u{b3}.x", RESERVED),
             ("a:b", CHARS),
             ("docs/C:/x", CHARS),
             ("docs/a<b", CHARS),
@@ -544,6 +565,9 @@ mod tests {
             "C:/docs",
             "c:/Users/me/repo/documents",
             "C:\\Users\\me\\repo\\documents",
+            "C:/",
+            "C:\\",
+            "/C:/docs",
         ] {
             let repo = TestRepo::new();
             let e = Config::load(&Overrides {
@@ -554,7 +578,7 @@ mod tests {
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
             assert!(e.message.contains("相対パスにしてください"), "{dir:?}: {e}");
         }
-        // 近いが git for Windows が受け付ける名前は使える
+        // 近いが git for Windows が受け付け、取り出せる名前は使える
         let repo = TestRepo::new();
         for dir in [
             "documents",
@@ -574,6 +598,25 @@ mod tests {
             "a#b",
         ] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, dir);
+        }
+    }
+
+    /// 予約名の判定は区切りをそのまま受け取り、`.` より前の後ろの空白も関数の中で落とす
+    /// （呼び出し側で切り出さなくても `con ` が `CON` に当たる）
+    #[test]
+    fn windows_reserved_part_ignores_trailing_spaces_and_extension() {
+        for part in [
+            "con",
+            "con ",
+            "con .x",
+            "CON.txt",
+            "COM\u{b9}",
+            "lpt\u{b3}.md",
+        ] {
+            assert!(is_windows_reserved_part(part), "{part:?}");
+        }
+        for part in ["console", " con", "com0", "COM10", "com\u{b9}0", "con_"] {
+            assert!(!is_windows_reserved_part(part), "{part:?}");
         }
     }
 
