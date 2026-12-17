@@ -64,8 +64,13 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
         )))
     };
     // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
-    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる
-    if let Some(c) = path.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
+    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる。ただし Windows の
+    // 絶対パス（`C:/...`）は、`:` ではなく「相対パスに」と案内したいので validate_doc_path に任せる
+    if let Some(c) = path
+        .chars()
+        .find(|c| WINDOWS_INVALID_CHARS.contains(c))
+        .filter(|_| !Path::new(path).is_absolute())
+    {
         return bad(format!(
             "`{c}` は Windows で使えない文字なので、フォルダ名・ファイル名に使えません。\
              < > : \" | ? * を含まない名前にしてください"
@@ -311,6 +316,17 @@ mod tests {
             if !matches!(bad, "a:b.md" | "C:x.md") {
                 assert!(validate_doc_path(bad).is_ok(), "{bad}");
             }
+        }
+        // Windows の絶対パス（`C:/...`）は、`:` より先に「相対パスに」と案内する。ほかの OS では
+        // `C:` は普通のフォルダ名なので、使えない文字として断る
+        for abs in ["C:/x/a.md", "c:/docs/ops/a.md", "C:\\x\\a.md"] {
+            let e = validate_writable_doc_path(abs).unwrap_err();
+            let want = if cfg!(windows) {
+                "文書フォルダからの相対パス"
+            } else {
+                "Windows で使えない文字"
+            };
+            assert!(e.message.contains(want), "{abs}: {e}");
         }
         // `.` か空白で終わる区切り（最後の区切りは `.md` で終わるので、フォルダ名だけが当たる）
         for bad in [
