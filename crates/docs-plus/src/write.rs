@@ -1478,7 +1478,7 @@ impl DocsPlus {
     /// - 自分のほかの未マージのブランチ（別のマシンで push した分も）で追加したファイル
     ///
     /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
-    /// 返り値は、比べられずに飛ばした自分のブランチについての warnings。
+    /// 返り値は warnings（比べられずに飛ばした自分のブランチと、改名中の綴りに合わせて通したこと）。
     fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<Vec<String>> {
         use std::collections::HashSet;
         let git = &self.cfg.git;
@@ -1547,8 +1547,9 @@ impl DocsPlus {
         }
         // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
         let public_now = newer.unwrap_or(&prep.public);
-        let mut own_deleted: HashSet<String> = HashSet::new();
-        let mut skipped = Vec::new();
+        // 自分のほかのブランチが綴りを変える改名で消した、公開ブランチのファイル → そのブランチ
+        let mut own_deleted: std::collections::HashMap<String, String> = Default::default();
+        let mut notes = Vec::new();
         for (name, tip, refs) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
                 continue;
@@ -1564,7 +1565,7 @@ impl DocsPlus {
             let changes = match changes {
                 Ok(c) => c,
                 Err(e) => {
-                    skipped.push(format!(
+                    notes.push(format!(
                         "自分のブランチ {name} と、大文字小文字だけ違うパスかどうかを比べられませんでした（{}）",
                         e.message
                     ));
@@ -1584,7 +1585,8 @@ impl DocsPlus {
                 changes
                     .iter()
                     .filter(|(st, p)| *st == 'D' && renamed_to.contains(&fs_fold(p)))
-                    .filter_map(|(_, p)| doc_path(p)),
+                    .filter_map(|(_, p)| doc_path(p))
+                    .map(|p| (p, name.clone())),
             );
             existing.extend(added.iter().filter_map(|p| doc_path(p)).map(|p| {
                 (
@@ -1597,11 +1599,26 @@ impl DocsPlus {
             }));
         }
         // 除かないと、新しい綴りは公開ブランチの古い綴りと、古い綴りはそのブランチの新しい綴りと重なって、
-        // どちらの綴りでも書けなくなる
-        existing
-            .retain(|(p, s)| matches!(s, NameSource::OwnBranch { .. }) || !own_deleted.contains(p));
+        // どちらの綴りでも書けなくなる。ただし改名の PR が取り下げられると重なるので、そのときは warnings で伝える
+        let before_rename = existing.clone();
+        existing.retain(|(p, s)| {
+            matches!(s, NameSource::OwnBranch { .. }) || !own_deleted.contains_key(p)
+        });
         let Some(hit) = case_collision(path, &existing) else {
-            return Ok(skipped);
+            if let Some(old) = case_collision(path, &before_rename)
+                && let Some(branch) = own_deleted
+                    .iter()
+                    .find(|(p, _)| {
+                        **p == old.existing || p.starts_with(&format!("{}/", old.existing))
+                    })
+                    .map(|(_, b)| b)
+            {
+                notes.push(format!(
+                    "自分のブランチ {branch} が {} の大文字小文字を変えている前提で書きます。そのブランチの PR を取り下げるなら、{path} も {} の綴りに合わせ直してください",
+                    old.existing, old.existing
+                ));
+            }
+            return Ok(notes);
         };
         // 既にある文書を書き換えるときの手順は、見つけた場所で変わる
         let (place, update, stale) = match &hit.source {
@@ -1702,11 +1719,11 @@ impl DocsPlus {
             }
             None => {}
         }
-        let skipped = self.check_case_collision(&prep, &path)?;
+        let case_notes = self.check_case_collision(&prep, &path)?;
 
         let mut warnings = self.related_warnings(&prep.index, &meta.related);
         warnings.extend(self.tag_warnings(&prep.index, &meta.tags));
-        warnings.extend(skipped);
+        warnings.extend(case_notes);
         if a.body.trim().is_empty() {
             warnings.push("本文が空です".into());
         }
@@ -2681,8 +2698,15 @@ mod tests {
         let mut a = add("Ops/new.md", "新しい手順");
         a.tags = vec!["api".into()];
         a.summary = "支払い".into();
-        let r = dp.add_doc(a);
-        assert!(r.is_ok(), "{r:?}");
+        let r = dp.add_doc(a).unwrap();
+        // 改名の PR が取り下げられると重なるので、その前提で書いたことを伝える
+        assert!(
+            r.warnings.iter().any(|w| w.contains(&format!(
+                "自分のブランチ {group} が ops の大文字小文字を変えている前提で書きます"
+            ))),
+            "{:?}",
+            r.warnings
+        );
     }
 
     /// 自分のほかのブランチが文書を消しただけ（改名ではない）なら、公開ブランチの綴りとは比べたままにする
