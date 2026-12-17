@@ -38,12 +38,29 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
 /// ないこと（区切りが予約名でない・`< > : " | ? *` を含まない・区切りが `.` か空白で終わらない）。
 /// git for Windows はこうしたパスを index に入れられず（`Invalid path`）、ほかの OS で書いて main に
 /// マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
-/// `git update-index` が拒むものに合わせた（`\` と制御文字は [`validate_doc_path`] が既に断る）。
+/// `git update-index` が拒むものに、Microsoft の文書が予約名とする `COM0` と上付き数字の `¹²³` を
+/// 足したもの（[`is_windows_reserved_part`]。`\` と制御文字は [`validate_doc_path`] が既に断る）。
 /// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
+/// update には [`validate_updatable_doc_path`] を使う。
 pub fn validate_writable_doc_path(path: &str) -> Result<()> {
+    validate_writable_doc_path_with_hint(path, "")
+}
+
+/// update する文書パスの検証: [`validate_writable_doc_path`] と同じものを断る。ほかの OS で
+/// 書かれた既にある文書は、このパスのままでは直せないので、断る理由に「delete して別のパスで
+/// add し直す」案内を足す（[`validate_doc_path`] が断るものには足さない）。
+pub fn validate_updatable_doc_path(path: &str) -> Result<()> {
+    validate_writable_doc_path_with_hint(path, UPDATE_HINT)
+}
+
+/// update で、書き込み用の検証だけで断るときに足す案内。
+const UPDATE_HINT: &str = "。既にある文書なら、このパスのままでは update できないので、\
+                           delete してから、別のパスで add し直してください";
+
+fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
     let bad = |why: String| {
         Err(Error::invalid(format!(
-            "文書パスが不正です（{why}）: {path}"
+            "文書パスが不正です（{why}{hint}）: {path}"
         )))
     };
     // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
@@ -56,12 +73,11 @@ pub fn validate_writable_doc_path(path: &str) -> Result<()> {
     }
     validate_doc_path(path)?;
     for seg in path.split('/') {
-        // Windows は名前の後ろの空白を無視するので、`con .md` も `CON` に当たる
-        let base = seg.split('.').next().unwrap_or_default();
-        if is_windows_reserved_part(base.trim_end_matches(' ')) {
+        if is_windows_reserved_part(seg) {
             return bad(format!(
                 "`{seg}` は Windows の予約名なので、フォルダ名・ファイル名に使えません。\
-                 CON・PRN・AUX・NUL・COM1〜COM9・LPT0〜LPT9・CONIN$・CONOUT$ は、\
+                 CON・PRN・AUX・NUL・COM0〜COM9・COM¹〜COM³・LPT0〜LPT9・LPT¹〜LPT³・\
+                 CONIN$・CONOUT$ は、\
                  大文字小文字や `.` より後ろに関係なく使えないので、名前を変えてください"
             ));
         }
@@ -78,25 +94,30 @@ pub fn validate_writable_doc_path(path: &str) -> Result<()> {
 /// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
 const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つが、git for Windows の扱えない予約名か（最初の `.` より前が
-/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9`・`CONIN$`・`CONOUT$` のどれか。
-/// 大文字小文字は問わない）。範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、
-/// `LPT0` は拒まれる）。名前の後ろの空白（`con .md` の `con `）は落とさないので、空白が残りうる
-/// 文書パスでは呼び出し側で落としてから渡す（[`validate_writable_doc_path`]）。ref 名の区切りに
-/// 使う #66 の判定に、`CONIN$`・`CONOUT$` を足したもの（ref 名の区切りには `escape_ref_part` が
-/// `$` を残さない（`-` に置き換え、末尾なら落とす）ので、ref 名では #66 の判定と結果は変わらない）。
+/// パスの区切り 1 つが、Windows の予約名か（最初の `.` より前から後ろの空白を落としたものが
+/// `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`COM¹`〜`COM³`・`LPT0`〜`LPT9`・`LPT¹`〜`LPT³`・
+/// `CONIN$`・`CONOUT$` のどれか。大文字小文字は問わない）。Windows は名前の後ろの空白を無視する
+/// ので、`con .md` の `con ` も当たる。範囲は git for Windows が拒む名前に、Microsoft の文書が
+/// 予約名とする `COM0` と上付き数字の `¹²³` を足したもの（git 2.55.0.windows.5 はこれらを index に
+/// 入れるが、Windows 11 でも `com¹/a.md` のようなフォルダは checkout で作れない）。ref 名の区切りに
+/// 使う #66 の判定に、これらと `CONIN$`・`CONOUT$` を足したもの（ref 名の区切りには
+/// `escape_ref_part` が ASCII の英数字と `.` `_` `-` しか残さないので、ref 名で #66 の判定と
+/// 結果が変わるのは `COM0` だけ）。
 pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or_default();
+    // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
     matches!(
-        base.to_ascii_uppercase().as_bytes(),
+        base.trim_end_matches(' ').to_ascii_uppercase().as_bytes(),
         b"CON"
             | b"PRN"
             | b"AUX"
             | b"NUL"
             | b"CONIN$"
             | b"CONOUT$"
-            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'C', b'O', b'M', b'0'..=b'9']
             | [b'L', b'P', b'T', b'0'..=b'9']
+            | [b'C', b'O', b'M', 0xC2, 0xB9 | 0xB2 | 0xB3]
+            | [b'L', b'P', b'T', 0xC2, 0xB9 | 0xB2 | 0xB3]
     )
 }
 
@@ -220,6 +241,17 @@ mod tests {
             "conout$/a.md",
             "a/CONIN$.v2.md",
             "CONIN$ .md",
+            // Microsoft の文書が予約名とする COM0 と上付き数字の ¹²³（Windows 11 でも、
+            // `com¹/a.md` のようなフォルダは checkout で作れない）
+            "com0.md",
+            "COM0/a.md",
+            "com\u{b9}.md",
+            "COM\u{b2}.md",
+            "com\u{b3}.x.md",
+            "lpt\u{b9}.md",
+            "LPT\u{b2}/a.md",
+            "com\u{b9}/a.md",
+            "lpt\u{b3} .md",
         ] {
             let e = validate_writable_doc_path(bad).unwrap_err();
             assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad}");
@@ -230,7 +262,6 @@ mod tests {
         // git for Windows が受け付ける近い名前は書ける
         for ok in [
             "ops/oncall.md",
-            "com0.md",
             "COM10.md",
             "lpt10.md",
             "com.md",
@@ -241,7 +272,8 @@ mod tests {
             "aux_.v2.md",
             "a.con.md",
             " con.md",
-            "com\u{b9}.md",
+            "com\u{b9}0.md",
+            "com\u{b4}.md",
             "決済/con決済.md",
             "conin.md",
             "conin$x.md",
@@ -343,13 +375,31 @@ mod tests {
             "conin$",
             "CONOUT$",
             "Conout$.v2",
+            // 名前の後ろの空白は Windows が無視するので、落としてから比べる
+            "con ",
+            "con .md",
+            "CON  .v2",
+            "conin$ ",
+            // Microsoft の文書が予約名とする COM0 と上付き数字の ¹²³
+            "com0",
+            "COM0.md",
+            "lpt0",
+            "com\u{b9}",
+            "COM\u{b2}.md",
+            "com\u{b3}",
+            "lpt\u{b9}",
+            "LPT\u{b2}",
+            "lpt\u{b3}.x",
         ] {
             assert!(is_windows_reserved_part(s), "{s}");
         }
-        // git for Windows は COM0 を拒まない（LPT0 は拒む）
         for s in [
             "",
-            "com0",
+            " con",
+            "con x",
+            "com\u{b9}0",
+            "com\u{b4}",
+            "lpt\u{b0}",
             "COM10",
             "lpt10",
             "com",
