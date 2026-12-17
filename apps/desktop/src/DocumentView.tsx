@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Markdown from "react-markdown";
+import type { ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { loadDocument } from "./api";
 import type { DocDetail, DocRef, OpenDocument } from "./api";
+import MermaidDiagram from "./MermaidDiagram";
 import { DocBadges, Notice, formatDate } from "./presentation";
 import { errorMessage, useRequest } from "./useRequest";
 
@@ -165,6 +167,10 @@ function DocumentBody({ doc, openDocument, back, star }: {
               : <>{children}</>;
           },
           img: ({ alt }) => <>{alt}</>,
+          pre: ({ node, children }) => {
+            const source = node && mermaidSource(node);
+            return source === undefined ? <pre>{children}</pre> : <MermaidDiagram source={source} />;
+          },
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
@@ -194,6 +200,15 @@ function DocumentBody({ doc, openDocument, back, star }: {
       </details>
     </article>
   );
+}
+
+/** ```mermaid のコードブロックなら、その中身を返す */
+function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
+  const [code] = pre.children;
+  if (code?.type !== "element" || code.tagName !== "code") return;
+  const className = code.properties.className;
+  if (!Array.isArray(className) || !className.includes("language-mermaid")) return;
+  return code.children.map((child) => (child.type === "text" ? child.value : "")).join("");
 }
 
 function markdownDocPath(current: string, href: string): string | undefined {
