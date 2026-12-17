@@ -21,6 +21,9 @@ use super::log::UserLog;
 use super::store::{read_local, user_file};
 use super::{ANALYTICS_DIR, KEEP_DAYS, PUSH_ATTEMPTS, PUSH_INTERVAL_MS};
 
+/// 作り直して試すのは、最初の試みから数えてこの時間より前のときだけ（根拠は `push_inner` のループ）。
+const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// state_dir の下に置く、push の結果のファイル名。
 pub const PUSH_STATE_FILE: &str = "analytics-push.json";
 
@@ -357,7 +360,13 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
     let state_dir = cfg.state_dir()?;
     let mut last_error = String::new();
 
+    let started = std::time::Instant::now();
     for attempt in 1..=PUSH_ATTEMPTS {
+        // 2 回目以降は、始めて 60 秒以内のときだけ。push と取り込みはそれぞれ最大 60 秒かかるので、
+        // 区切らないと 3 回で書き込みのロックを 5 分より長く持ち、別の docs+ にロックが古いとみなされて消される
+        if attempt > 1 && started.elapsed() >= RETRY_WINDOW {
+            break;
+        }
         let Some(base) = git.resolve_commit(&origin_ref) else {
             return Ok(PushOutcome::Failed(format!(
                 "origin に公開ブランチ {public} がありません"
