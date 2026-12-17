@@ -398,12 +398,12 @@ async fn set_document_star(
     core.query(move |core| set_star(core, &path, starred)).await
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// 保留になった記録を、裏でロックが空くのを待つ時間
 const DEFERRED_RECORD_WAIT: Duration = Duration::from_secs(30);
 /// アプリを閉じるときに、保留の記録のためにロックを待つ時間（MCP の終了時と同じ）
 const EXIT_RECORD_WAIT: Duration = Duration::from_secs(10);
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
