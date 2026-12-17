@@ -63,14 +63,15 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
             "文書パスが不正です（{why}{hint}）: {path}"
         )))
     };
+    // Windows のドライブ付き絶対パス（`C:/...`・`C:\...`）は、どの OS でも「相対パスに」と案内する。
+    // `Path::is_absolute` は OS ごとに結果が違うので使わない（`:` を取った `C/x/a.md` に直される
+    // のを防ぐため、`:` の検査より先に断る）
+    if has_drive_prefix(path) {
+        return bad("文書フォルダからの相対パスにしてください".to_string());
+    }
     // validate_doc_path より先に見る。Windows では `a:b.md` を Path がドライブ名付きと読むので、
-    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる。ただし Windows の
-    // 絶対パス（`C:/...`）は、`:` ではなく「相対パスに」と案内したいので validate_doc_path に任せる
-    if let Some(c) = path
-        .chars()
-        .find(|c| WINDOWS_INVALID_CHARS.contains(c))
-        .filter(|_| !Path::new(path).is_absolute())
-    {
+    // 後にすると「`..` や `.` は使えません」という的外れな理由で断ることになる
+    if let Some(c) = path.chars().find(|c| WINDOWS_INVALID_CHARS.contains(c)) {
         return bad(format!(
             "`{c}` は Windows で使えない文字なので、フォルダ名・ファイル名に使えません。\
              < > : \" | ? * を含まない名前にしてください"
@@ -94,6 +95,12 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `C:/` や `C:\` のように、英字 1 文字と `:` と区切りで始まるか（どの OS でも同じ結果）。
+fn has_drive_prefix(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
 /// Windows のフォルダ名・ファイル名に使えない文字のうち、[`validate_doc_path`] が断らないもの。
@@ -317,17 +324,23 @@ mod tests {
                 assert!(validate_doc_path(bad).is_ok(), "{bad}");
             }
         }
-        // Windows の絶対パス（`C:/...`）は、`:` より先に「相対パスに」と案内する。ほかの OS では
-        // `C:` は普通のフォルダ名なので、使えない文字として断る
-        for abs in ["C:/x/a.md", "c:/docs/ops/a.md", "C:\\x\\a.md"] {
+        // ドライブ付きの絶対パスは、どの OS でも `:` より先に「相対パスに」と案内する
+        for abs in ["C:/x/a.md", "c:/docs/ops/a.md", "C:\\x\\a.md", "Z:/a.md"] {
             let e = validate_writable_doc_path(abs).unwrap_err();
-            let want = if cfg!(windows) {
-                "文書フォルダからの相対パス"
-            } else {
-                "Windows で使えない文字"
-            };
-            assert!(e.message.contains(want), "{abs}: {e}");
+            assert!(
+                e.message.contains("文書フォルダからの相対パス"),
+                "{abs}: {e}"
+            );
         }
+        // ドライブ付きでない `:` は使えない文字として断る（`C:x.md` はドライブ相対）
+        for bad in ["C:x.md", "a:b.md", "dir/C:/a.md", "1:/a.md"] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert!(e.message.contains("Windows で使えない文字"), "{bad}: {e}");
+        }
+        assert!(has_drive_prefix("C:/x") && has_drive_prefix("c:\\x"));
+        assert!(
+            !has_drive_prefix("C:x") && !has_drive_prefix("dir/C:/a") && !has_drive_prefix("C:")
+        );
         // `.` か空白で終わる区切り（最後の区切りは `.md` で終わるので、フォルダ名だけが当たる）
         for bad in [
             "a./b.md",
