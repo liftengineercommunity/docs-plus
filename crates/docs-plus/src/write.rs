@@ -1475,7 +1475,7 @@ impl DocsPlus {
 
     pub fn update_doc(&self, a: UpdateArgs) -> Result<WriteResult> {
         let path = a.path.trim().to_string();
-        paths::validate_writable_doc_path(&path)?;
+        paths::validate_updatable_doc_path(&path)?;
         let prep = self.prepare(&path, a.group.as_deref())?;
         let current_blob = self.check_base(&prep, &path, &a.base)?;
         let current = self
@@ -2005,10 +2005,15 @@ mod tests {
             ("ops/a?b.md", "Windows で使えない文字"),
             ("ops./a.md", "で終わる名前は Windows"),
             ("ops /a.md", "で終わる名前は Windows"),
+            ("ops/com0.md", "Windows の予約名"),
+            ("ops/com\u{b9}.md", "Windows の予約名"),
+            ("LPT\u{b2}/a.md", "Windows の予約名"),
         ] {
             let e = dp.add_doc(add(path, "Windows で使えない名前")).unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
             assert!(e.message.contains(why), "{path}: {e}");
+            // add では名前の直し方だけを案内する
+            assert!(!e.message.contains("delete"), "{path}: {e}");
             let e = dp
                 .update_doc(UpdateArgs {
                     path: path.into(),
@@ -2019,7 +2024,25 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.code, Code::InvalidArgument, "{path}: {e}");
             assert!(e.message.contains(why), "{path}: {e}");
+            // update では、ほかの OS で書かれた既にある文書を直すには、delete して別のパスで
+            // add し直すしかないことを案内する
+            assert!(
+                e.message.contains("delete してから")
+                    && e.message.contains("別のパスで add し直してください"),
+                "{path}: {e}"
+            );
         }
+        // パスのほかの不正は、update でも今までどおりの案内（delete は勧めない）
+        let e = dp
+            .update_doc(UpdateArgs {
+                path: "../x.md".into(),
+                base: "0".repeat(40),
+                body: Some("本文".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e.code, Code::InvalidArgument, "{e}");
+        assert!(!e.message.contains("delete"), "{e}");
         // ブランチも作らない
         for dir in [&repo.clone, &repo.origin] {
             assert_eq!(
