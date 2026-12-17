@@ -15,7 +15,6 @@ export function Notice({ error }: { error: string }) {
 export function StatusLine({ status, asOf }: { status: Status; asOf: AsOf }) {
   const fetchedAt = asOf.fetched_at ? formatDate(new Date(asOf.fetched_at)) : "未確認";
   const outcome = { ok: "確認済み", failed: "確認失敗", not_yet: "未確認" }[asOf.fetch_status];
-  const branch = asOf.ref?.replace(/^refs\/heads\//, "") ?? "公開ブランチなし";
   const ahead = status.origin_ahead;
   const mine = status.my_branches;
   const stages = ([
@@ -27,9 +26,12 @@ export function StatusLine({ status, asOf }: { status: Status; asOf: AsOf }) {
   return (
     <p className="index-status">
       <span>
-        {branch}
-        {asOf.commit && <> @ <code title={asOf.commit}>{asOf.commit.slice(0, 8)}</code></>}
+        公開ブランチ {status.public_branch}
+        {asOf.commit
+          ? <> @ <code title={asOf.commit}>{asOf.commit.slice(0, 8)}</code></>
+          : "（手元になし）"}
       </span>
+      <span>文書フォルダ {status.docs_dir ? status.docs_dir + "/" : "リポジトリ全体"}</span>
       <span className={asOf.fetch_status === "failed" ? "is-issue" : undefined}>
         origin {outcome}（{fetchedAt}）
       </span>
@@ -37,11 +39,14 @@ export function StatusLine({ status, asOf }: { status: Status; asOf: AsOf }) {
       <span className={status.docs.with_issues > 0 ? "is-issue" : undefined}>
         問題のある文書 {status.docs.with_issues} 件
       </span>
+      {ahead === null && <span>origin との差分は確認できません</span>}
       {ahead && ahead.commits > 0 && (
-        <span className="is-stale" title={"文書を変えたコミット " + ahead.doc_commits + " 件"}>
-          origin が {ahead.commits} コミット先{asOf.fetch_status === "failed" && "（前回の確認時点）"}
+        <span className="is-stale">
+          origin が {ahead.commits} コミット先（文書を変えたもの {ahead.doc_commits}）
+          {asOf.fetch_status === "failed" && "・前回の確認時点"}
         </span>
       )}
+      {ahead && ahead.local_only_commits > 0 && <span>手元だけのコミット {ahead.local_only_commits}</span>}
       <span>
         自分のブランチ {stages.length === 0 ? "なし" : stages.map(([label, count]) => label + " " + count).join("・")}
       </span>
