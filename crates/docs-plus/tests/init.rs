@@ -778,8 +778,9 @@ mod checks_prereqs_and_guides {
         let r = sb.docs_plus(&["init"]);
         let m = msg(&r);
         assert!(
-            r.stdout
-                .contains(".gitignore を退避してから sync し、もう一度 docs-plus init"),
+            r.stdout.contains(
+                ".gitignore、.docs-plus/config.toml を退避してから sync し、もう一度 docs-plus init"
+            ),
             "{m}"
         );
         sb.git(&["fetch", "-q", "origin"]);
@@ -790,8 +791,13 @@ mod checks_prereqs_and_guides {
         assert_ne!(s.code, Some(0), "{}", msg(&s));
         assert!(s.stderr.contains(".gitignore"), "{}", msg(&s));
 
-        // もし: .gitignore を退避して sync し、もう一度 init する
+        // もし: .gitignore を退避して sync し、もう一度 init する（init が作った config.toml も案内どおり退避する）
         std::fs::rename(sb.work.join(".gitignore"), sb.work.join("gitignore.bak")).unwrap();
+        std::fs::rename(
+            sb.work.join(".docs-plus/config.toml"),
+            sb.work.join("config.toml.bak"),
+        )
+        .unwrap();
         let s = sb.docs_plus(&["sync"]);
         assert_eq!(s.code, Some(0), "{}", msg(&s));
         let again = sb.docs_plus(&["init"]);
@@ -810,5 +816,126 @@ mod checks_prereqs_and_guides {
             Some("target/\n.docs-plus/config.local.toml\n"),
             "{m}"
         );
+    }
+
+    #[test]
+    fn fetch_hint_with_config_on_origin_keeps_the_github_config() {
+        // 前提: origin に README と .docs-plus/config.toml があり、ローカルは `git init` と `git remote add origin` をしただけ
+        let theirs = "[docs]\ndirs = [\"team-docs\"]\n";
+        let seed = Sandbox::repo("main");
+        seed.write("README.md", "# r\n");
+        seed.write(".docs-plus/config.toml", theirs);
+        seed.commit("init");
+        seed.add_origin("main");
+        let origin = seed.work.parent().unwrap().join("origin.git");
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+
+        // もし: init の案内のとおり fetch して init し、sync する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert!(
+            r.stdout
+                .contains(".docs-plus/config.toml を退避してから sync し、もう一度 docs-plus init"),
+            "{m}"
+        );
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.docs_plus(&["init"]);
+        let s = sb.docs_plus(&["sync"]);
+
+        // ならば: init が作った config.toml で sync が止まる（案内のとおり）
+        assert_ne!(s.code, Some(0), "{}", msg(&s));
+        assert!(s.stderr.contains("config.toml"), "{}", msg(&s));
+
+        // もし: 案内された退避（.gitignore と config.toml）をして sync し、もう一度 init する
+        std::fs::rename(sb.work.join(".gitignore"), sb.work.join("gitignore.bak")).unwrap();
+        std::fs::rename(
+            sb.work.join(".docs-plus/config.toml"),
+            sb.work.join("config.toml.bak"),
+        )
+        .unwrap();
+        let s = sb.docs_plus(&["sync"]);
+        assert_eq!(s.code, Some(0), "{}", msg(&s));
+        let again = sb.docs_plus(&["init"]);
+
+        // ならば: 前提が済んでいて、GitHub 側の config.toml の中身が残る
+        let m = msg(&again);
+        assert!(again.stdout.contains("前提は済んでいます"), "{m}");
+        assert_eq!(
+            sb.read(".docs-plus/config.toml").as_deref(),
+            Some(theirs),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn guides_to_create_public_branch_from_origin_when_head_has_no_commit() {
+        // 前提: origin には master だけがあり、ローカルは `git init -b main` と remote add と fetch だけ。公開ブランチは main
+        let seed = Sandbox::repo("master");
+        seed.write("README.md", "# r\n");
+        seed.commit("init");
+        seed.add_origin("master");
+        let origin = seed.work.parent().unwrap().join("origin.git");
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[docs]\npublic_branch = \"main\"\n",
+        );
+
+        // もし: init する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+
+        // ならば: そのままでは失敗する git branch main を案内せず、origin のブランチから作る道を案内する
+        assert!(
+            !r.stdout.contains("作る手順（今のブランチから作る場合）"),
+            "{m}"
+        );
+        assert!(r.stdout.contains("git switch -c main origin/master"), "{m}");
+
+        // もし: 案内のコマンドを実行する
+        sb.git(&["switch", "-c", "main", "origin/master"]);
+        sb.git(&["push", "-q", "-u", "origin", "main"]);
+        let again = sb.docs_plus(&["init"]);
+
+        // ならば: 前提が済んでいる
+        assert!(
+            again.stdout.contains("前提は済んでいます"),
+            "{}",
+            msg(&again)
+        );
+    }
+
+    #[test]
+    fn broken_config_error_is_shown_once_with_or_without_docs_dir() {
+        // 前提: config.toml の dirs がリポジトリの外を指している
+        let sb = Sandbox::repo("main");
+        sb.write("documents/a.md", "# a\n");
+        sb.write(".docs-plus/config.toml", "[docs]\ndirs = [\"../x\"]\n");
+        sb.commit("init");
+        sb.add_origin("main");
+
+        // もし: --docs-dir を付けても付けなくても init する
+        let plain = sb.docs_plus(&["init"]);
+        let with_arg = sb.docs_plus(&["init", "--docs-dir", "documents"]);
+
+        // ならば: どちらも同じエラーを 1 回だけ知らせ、「注意:」は出ない
+        for r in [&plain, &with_arg] {
+            let m = msg(r);
+            assert_eq!(r.code, Some(0), "{m}");
+            assert!(r.stdout.contains("設定の読み込みに失敗しました"), "{m}");
+            assert_eq!(
+                r.stdout
+                    .matches("直さないと、status や search などがこのエラーで止まります")
+                    .count(),
+                1,
+                "{m}"
+            );
+        }
+        assert!(!plain.stdout.contains("注意: "), "{}", msg(&plain));
+        assert!(!with_arg.stdout.contains("注意: "), "{}", msg(&with_arg));
     }
 }
