@@ -163,19 +163,35 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     Ok(d)
 }
 
-/// 表示できない文字（制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなど、std の
-/// `char::escape_debug` が `\u{..}` にする文字）を見える形にする。共有の設定に書いた ESC などで
-/// 読み込んだ人の端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` が
-/// エラーに出す値に使う。`"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、そのまま出す
-/// （そのため、`\u{1b}` と文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、
-/// 読みやすさを選んだ）
+/// 表示できない文字（制御文字・書式文字（Unicode の Cf。文字の向きを変える文字・ゼロ幅の文字・
+/// ZWJ・タグ文字・ソフトハイフン・U+FEFF など）・行区切りと段落区切り）を `\u{..}` の見える形に
+/// する。共有の設定に書いた ESC などで読み込んだ人の端末を操作させず、U+202E などで実際と違う値に
+/// 見せないため、`clean_dir` がエラーに出す値に使う。濁点を分けた形（NFD）の日本語や異体字セレクタ
+/// などの結合文字は、断られた値を読めるよう、そのまま出す（`char::escape_debug` は結合文字も
+/// `\u{..}` にするので使わない）。`"`・`'`・`\` は、`C:\Users\…` を書いたとおりに読めるよう、
+/// そのまま出す（そのため、`\u{1b}` と文字で書いた値と ESC を含む値は同じに見える。どちらも断る値
+/// なので、読みやすさを選んだ）
 fn escape_hidden(s: &str) -> String {
     s.chars()
-        .map(|c| match c {
-            '"' | '\'' | '\\' => c.to_string(),
-            _ => c.escape_debug().to_string(),
+        .map(|c| {
+            if is_hidden(c) {
+                c.escape_debug().to_string()
+            } else {
+                c.to_string()
+            }
         })
         .collect()
+}
+
+/// `escape_hidden` が見える形にする文字か。Cf は標準ライブラリに判定が無いので、Unicode の
+/// 一覧（DerivedGeneralCategory）の範囲を書く。
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+            | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// Windows のフォルダ名に使えない文字のうち、`\`（`clean_dir` が相対パスの検証で断る）と
@@ -561,6 +577,9 @@ mod tests {
             ("a:b\u{200b}", CHARS),
             ("a:b\u{2028}c", CHARS),
             ("a:b\u{2060}c\u{e0061}\u{ad}", CHARS),
+            ("a:b\u{200d}\u{feff}c", CHARS),
+            ("設計/カ\u{3099}イト\u{3099}.", ENDS),
+            ("a:メモ\u{fe0f}", CHARS),
             ("con.\u{202e}x", RESERVED),
             ("a\u{202e}b./x", ENDS),
         ];
@@ -593,7 +612,7 @@ mod tests {
             // 値と区切りは、制御文字・文字の向きを変える文字・ゼロ幅の文字・行区切りなどの
             // 表示できない文字を見える形にして出す（設定に書いた ESC などで端末を操作させない・
             // 実際と違う値に見せない）
-            const HIDDEN: [(char, &str); 9] = [
+            const HIDDEN: [(char, &str); 11] = [
                 ('\u{1}', "\\u{1}"),
                 ('\t', "\\t"),
                 ('\u{1b}', "\\u{1b}"),
@@ -603,6 +622,8 @@ mod tests {
                 ('\u{2060}', "\\u{2060}"),
                 ('\u{e0061}', "\\u{e0061}"),
                 ('\u{ad}', "\\u{ad}"),
+                ('\u{200d}', "\\u{200d}"),
+                ('\u{feff}', "\\u{feff}"),
             ];
             assert!(
                 !e.message.contains(|c| HIDDEN.iter().any(|(h, _)| *h == c)),
