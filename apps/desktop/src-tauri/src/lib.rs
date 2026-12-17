@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use docs_plus::app::{AsOf, DocsPlus, Status};
+use docs_plus::audit::AuditReport;
 use docs_plus::config::Overrides;
 use docs_plus::docs::{GetParams, GetResult};
 use docs_plus::error::Result as CoreResult;
@@ -225,6 +226,17 @@ async fn review_documents(core: State<'_, DesktopCore>) -> Result<Vec<ReviewDocu
     core.query(DocsPlus::documents_to_review).await
 }
 
+/// 監査の画面。MCP の audit と同じく、ローカルの公開ブランチの文書を調べる
+fn audit_docs(core: &DocsPlus) -> CoreResult<AuditReport> {
+    let (report, _) = core.audit(None)?;
+    Ok(report)
+}
+
+#[tauri::command]
+async fn audit_documents(core: State<'_, DesktopCore>) -> Result<AuditReport, String> {
+    core.query(audit_docs).await
+}
+
 #[tauri::command]
 async fn stars(core: State<'_, DesktopCore>) -> Result<Vec<StarredDoc>, String> {
     core.query(starred_docs).await
@@ -259,7 +271,8 @@ pub fn run() {
             get_document,
             review_documents,
             stars,
-            set_document_star
+            set_document_star,
+            audit_documents
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

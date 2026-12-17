@@ -302,3 +302,29 @@ fn stars_and_unstars_a_document_from_the_pane() {
     assert!(set_star(&core, "note.md", false).unwrap().is_empty());
     assert!(set_star(&core, "missing.md", true).is_err());
 }
+
+#[test]
+fn audits_the_local_public_branch() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-qb", "main"]);
+    fs::create_dir(root.join("documents")).unwrap();
+    fs::write(
+        root.join("documents/a.md"),
+        "---\ntitle: A\nsummary: a\ntags: [ops]\nrelated: [missing.md]\n---\n本文\n",
+    )
+    .unwrap();
+    commit(root);
+    let core = open_core(Some(root.into())).unwrap();
+
+    let report = audit_docs(&core).unwrap();
+    assert_eq!(report.doc_count, 1);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.path == "a.md" && finding.kind == "related"),
+        "{:?}",
+        report.findings
+    );
+}
