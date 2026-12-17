@@ -15,7 +15,7 @@ use crate::error::{Code, Error, Result};
 
 /// `push` の上限時間。push はロックを持ったまま行うので、そのあいだ書き込みを待たせてよい上限として決めた。
 /// ふつうの push は数秒で終わり、重めの pre-push フックや遅いネットワークにも足りる一方、ログイン画面の
-/// 入力待ちなどで止まったときにロックを持ち続けない長さ。
+/// 入力待ちなどで止まったときにロックを持ち続けない長さ。（ssh の鍵のパスフレーズは `BatchMode` で待たずに失敗させるので、ここまで待つのは、それ以外の理由で止まったとき）
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// push が終わったかを確かめる間隔。push は数秒かかるので、終わってから気づくまでの遅れ（最大でこの値）は
@@ -168,10 +168,8 @@ fn batch_ssh_command(
         base.split_whitespace().next().unwrap_or("")
     };
     let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     if stem != "ssh" || base.contains("BatchMode") {
         return None;
     }
@@ -192,7 +190,7 @@ fn with_auth_hint(message: String) -> String {
     }
     format!(
         "{message}\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。\
-         ssh なら鍵を ssh-agent に登録し（ssh-add）、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
+         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
          記録はローカルに残っており、次回に送り直します"
     )
 }
@@ -1282,6 +1280,10 @@ mod tests {
         assert_eq!(batch_ssh_command(None, None, true), None);
         // ssh 以外のプログラムは `-o` を知らないかもしれない
         assert_eq!(batch_ssh_command(Some("plink -batch"), None, false), None);
+        assert_eq!(
+            batch_ssh_command(None, Some("C:/x/SSH.EXE -v"), false).as_deref(),
+            Some("C:/x/SSH.EXE -v -o BatchMode=yes")
+        );
         assert_eq!(batch_ssh_command(None, Some("my-ssh-wrapper"), false), None);
         // 利用者が BatchMode を自分で決めていれば触らない
         assert_eq!(
@@ -1294,6 +1296,7 @@ mod tests {
     fn auth_hint_is_added_only_for_auth_failures() {
         let hinted = with_auth_hint("git@host: Permission denied (publickey).".to_string());
         assert!(hinted.contains("ssh-add"), "{hinted}");
+        assert!(hinted.contains("ホストの鍵"), "{hinted}");
         assert!(hinted.contains("Permission denied"), "{hinted}");
         let plain = "remote: hook declined".to_string();
         assert_eq!(with_auth_hint(plain.clone()), plain);
