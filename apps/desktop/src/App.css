@@ -38,6 +38,16 @@
   --stale-text: #8a4a07;
   --issue-bg: #fde2e2;
   --issue-text: #9b1c1c;
+  /* Mermaid の図。面（--bg-sub）の上にノードを一段浮かせ、まとまりは一段沈める（図と地）。
+     枠と線は面に対して 3:1 以上。強調はノートの黄だけにして、色を増やさない */
+  --diagram-surface: #f5f6f8;
+  --diagram-node: #ffffff;
+  --diagram-border: #80868f;
+  --diagram-line: #5f6670;
+  --diagram-text: #1d1f23;
+  --diagram-group: #eceef2;
+  --diagram-note: #fff6cc;
+  --diagram-note-border: #b89b2a;
 
   font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", sans-serif;
   font-size: var(--font-sm);
@@ -65,6 +75,15 @@
     --stale-text: #ffd6a3;
     --issue-bg: #4d1f1f;
     --issue-text: #ffc4c4;
+    /* 黒い地に既定の配色の図を置くと、線と文字が沈む。面より明るいノードと、明るい線で描く */
+    --diagram-surface: #23262b;
+    --diagram-node: #30343b;
+    --diagram-border: #7d848f;
+    --diagram-line: #a1a7b0;
+    --diagram-text: #e6e8eb;
+    --diagram-group: #1e2125;
+    --diagram-note: #4a4015;
+    --diagram-note-border: #a89140;
   }
 }
 
@@ -845,6 +864,108 @@ mark {
 .doc-body td {
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--border);
+}
+
+/* Mermaid の図。コードブロックと同じ面に載せ、本文の流れの中の図版として見せる（類似）。
+   図が主役で、種類と操作は下に小さく薄く置く（階層） */
+.doc-body .diagram {
+  margin: 1.6em 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--diagram-surface);
+}
+
+.diagram-canvas {
+  padding: var(--space-4);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.diagram-canvas svg {
+  display: block;
+  height: auto;
+  margin-inline: auto;
+}
+
+/* はみ出すときは左から並べる。中央寄せだと、はみ出した左側へスクロールできない */
+.diagram-canvas[data-scrolls] svg {
+  margin-inline: 0;
+}
+
+.diagram-placeholder {
+  display: block;
+  padding: var(--space-6) 0;
+  color: var(--text-faint);
+  font-size: var(--font-sm);
+  text-align: center;
+}
+
+.diagram-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.diagram-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.diagram-action {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-sub);
+  font-size: var(--font-xs);
+}
+
+.diagram-action:hover {
+  background: var(--chip-bg);
+  color: var(--text-strong);
+}
+
+.diagram-action[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+.doc-body .diagram-source {
+  margin: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius) var(--radius);
+  background: var(--bg);
+}
+
+.diagram-error {
+  padding: var(--space-3) var(--space-4);
+}
+
+.diagram-error-message {
+  margin: 0 0 var(--space-2);
+  color: var(--issue-text);
+  font-size: var(--font-sm);
+  font-weight: 700;
+}
+
+.doc-body .diagram-error .diagram-error-detail {
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  background: none;
+  color: var(--text-sub);
+  font-size: var(--font-xs);
+  white-space: pre-wrap;
+}
+
+.doc-body .diagram-error pre {
+  margin: 0;
+  background: var(--bg);
 }
 
 .doc-body blockquote {
