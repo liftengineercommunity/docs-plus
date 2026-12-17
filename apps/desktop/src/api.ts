@@ -14,7 +14,8 @@ export interface Status {
   repo: string;
   docs_dir: string;
   public_branch: string;
-  docs: { total: number };
+  docs: { total: number; with_issues: number; archived: number };
+  open_conflicts: Conflict[];
   origin_ahead: { commits: number; doc_commits: number; local_only_commits: number } | null;
   my_branches: {
     local_only: number;
@@ -22,6 +23,19 @@ export interface Status {
     merged_on_origin: number;
     synced: number;
   };
+}
+
+/** 未解決の食い違い。判断は各自の AI クライアントで行い、画面では見るだけ */
+export interface Conflict {
+  id: number;
+  /** 新しく書こうとした側 */
+  path_new: string;
+  /** 既存の側 */
+  path_old: string;
+  description: string;
+  /** 保留なら "defer"。判断待ちなら null */
+  decision: string | null;
+  created_at_ms: number;
 }
 
 interface DocSummary {
@@ -64,13 +78,24 @@ export interface ReviewDocument {
   changed_paths: string[];
 }
 
-let startupStatus: Promise<{ status: Status; asOf: AsOf }> | undefined;
+let startupStatus: Promise<Repository> | undefined;
 
 export function loadStartupStatus() {
   // React StrictMode で起動時の effect が再実行されても fetch は一度だけ行う。
   startupStatus ??= invoke<[Status, AsOf]>("status")
     .then(([status, asOf]) => ({ status, asOf }));
   return startupStatus;
+}
+
+export interface Repository {
+  status: Status;
+  asOf: AsOf;
+}
+
+/** ウィンドウに戻ったときの読み直し（毎回は fetch しない） */
+export async function refreshStatus(): Promise<Repository> {
+  const [status, asOf] = await invoke<[Status, AsOf]>("refresh_status");
+  return { status, asOf };
 }
 
 export async function searchDocuments({ query }: { query: string }) {

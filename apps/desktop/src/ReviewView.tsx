@@ -1,12 +1,13 @@
-import { loadReviewDocuments } from "./api";
-import type { OpenDocument } from "./api";
-import { useRequest } from "./useRequest";
+import type { OpenDocument, ReviewDocument } from "./api";
+import type { RequestState } from "./useRequest";
 
-export default function ReviewView({ openDocument, selectedPath, back }: {
-  openDocument: OpenDocument; selectedPath?: string; back: () => void;
+/** 確認が要る文書の一覧。読み込みはヘッダーの件数と共有するので、App が持つ */
+export default function ReviewView({ review, openDocument, selectedPath, back }: {
+  review: RequestState<ReviewDocument[]>;
+  openDocument: OpenDocument;
+  selectedPath?: string;
+  back: () => void;
 }) {
-  const review = useRequest("review", loadReviewDocuments);
-
   return (
     <section aria-labelledby="review-heading">
       <div className="attention-head">
@@ -14,7 +15,7 @@ export default function ReviewView({ openDocument, selectedPath, back }: {
         <h2 id="review-heading">確認が要る文書</h2>
         <p className="hint">関連する文書が変わったので、古くなっていないか確かめてください。</p>
       </div>
-      {review.status === "loading" && <div className="placeholder" role="status">変更を確認中…</div>}
+      {(review.status === "loading" || review.status === "idle") && <div className="placeholder" role="status">変更を確認中…</div>}
       {review.status === "error" && (
         <div className="placeholder" role="alert">
           <p>確認が要る文書を読み込めませんでした。</p>

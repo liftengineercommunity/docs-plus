@@ -145,6 +145,36 @@ button {
   text-align: right;
 }
 
+/* 項目は「・」でつなぎ、折り返しても項目の途中では切らない */
+.index-status span {
+  white-space: nowrap;
+}
+
+.index-status span + span::before {
+  content: "・";
+  margin: 0 var(--space-1);
+  color: var(--text-faint);
+}
+
+/* 気にかけることのある数字だけ、要判断のボタンと同じ色で知らせる（類同） */
+.index-status .is-issue {
+  font-weight: 600;
+  color: var(--issue-text);
+}
+
+.index-status .is-stale {
+  font-weight: 600;
+  color: var(--stale-text);
+}
+
+.banner {
+  padding: var(--space-2) var(--space-4) 0;
+}
+
+.attention-item .chip {
+  margin-left: var(--space-2);
+}
+
 .index-status code {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -241,6 +271,68 @@ button {
   background: none;
   font-size: var(--font-xs);
   color: var(--accent);
+}
+
+.attention-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.attention-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.attention-desc {
+  margin: 0;
+  font-weight: 600;
+}
+
+.attention-item .meta-date {
+  margin: 0;
+  font-size: var(--font-xs);
+}
+
+.attention-pair {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+/* 項目の中の文書は、本文の「関連文書」と同じ形の小さなボタンにする（類同） */
+.pair-doc {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sub);
+  text-align: left;
+}
+
+.pair-doc:hover {
+  border-color: var(--accent);
+}
+
+.pair-doc[aria-current="true"] {
+  background: var(--bg-selected);
+  border-left-color: var(--accent);
+}
+
+.pair-doc .result-title {
+  font-size: var(--font-sm);
+}
+
+.pair-label {
+  font-size: var(--font-xs);
+  font-weight: 700;
+  color: var(--text-sub);
 }
 
 /* ---- 検索条件 ---- */

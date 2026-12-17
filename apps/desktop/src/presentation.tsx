@@ -1,4 +1,4 @@
-import type { AsOf } from "./api";
+import type { AsOf, Status } from "./api";
 
 const dateFormatter = new Intl.DateTimeFormat("ja-JP", {
   dateStyle: "medium",
@@ -11,16 +11,40 @@ export function Notice({ error }: { error: string }) {
   return <p role="alert" className="notice">{error}</p>;
 }
 
-/** ヘッダーの状態行。手元の commit と、origin を確認した時刻と成否を小さく出す */
-export function Freshness({ asOf }: { asOf: AsOf }) {
+/** ヘッダーの状態行。脇役なので小さく薄く出し、気にかけることのある数字だけ色を付ける */
+export function StatusLine({ status, asOf }: { status: Status; asOf: AsOf }) {
   const fetchedAt = asOf.fetched_at ? formatDate(new Date(asOf.fetched_at)) : "未確認";
   const outcome = { ok: "確認済み", failed: "確認失敗", not_yet: "未確認" }[asOf.fetch_status];
   const branch = asOf.ref?.replace(/^refs\/heads\//, "") ?? "公開ブランチなし";
+  const ahead = status.origin_ahead;
+  const mine = status.my_branches;
+  const stages = ([
+    ["未 push", mine.local_only],
+    ["レビュー待ち", mine.pushed],
+    ["マージ済み", mine.merged_on_origin],
+    ["取り込み済み", mine.synced],
+  ] as const).filter(([, count]) => count > 0);
   return (
     <p className="index-status">
-      {branch}
-      {asOf.commit && <> @ <code title={asOf.commit}>{asOf.commit.slice(0, 8)}</code></>}
-      {" ・ "}origin {outcome}（{fetchedAt}）
+      <span>
+        {branch}
+        {asOf.commit && <> @ <code title={asOf.commit}>{asOf.commit.slice(0, 8)}</code></>}
+      </span>
+      <span className={asOf.fetch_status === "failed" ? "is-issue" : undefined}>
+        origin {outcome}（{fetchedAt}）
+      </span>
+      <span>文書 {status.docs.total} 件</span>
+      <span className={status.docs.with_issues > 0 ? "is-issue" : undefined}>
+        問題のある文書 {status.docs.with_issues} 件
+      </span>
+      {ahead && ahead.commits > 0 && (
+        <span className="is-stale" title={"文書を変えたコミット " + ahead.doc_commits + " 件"}>
+          origin が {ahead.commits} コミット先{asOf.fetch_status === "failed" && "（前回の確認時点）"}
+        </span>
+      )}
+      <span>
+        自分のブランチ {stages.length === 0 ? "なし" : stages.map(([label, count]) => label + " " + count).join("・")}
+      </span>
     </p>
   );
 }
