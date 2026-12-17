@@ -14,7 +14,7 @@
 //! 5. 秘密情報が文書・reason・コミットメッセージにあれば書かない（SPEC 5.6）。
 //! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・`mktree`・
 //!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。一時 index は使わない
-//!    （Windows で使えない名前のパスが木にあると、git for Windows の `read-tree` が拒むため。#71）。
+//!    （Windows で使えない名前のパスが木にあると、git for Windows の `read-tree` が拒むため）。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -1092,7 +1092,7 @@ impl DocsPlus {
         message: &str,
     ) -> Result<(WriteState, bool)> {
         let git = &self.cfg.git;
-        // 一時 index は使わない（Windows で使えない名前のパスが木にあると read-tree が拒むため。#71）
+        // 一時 index は使わない（Windows で使えない名前のパスが木にあると read-tree が拒むため）
         let mut blobs = Vec::with_capacity(changes.len());
         for (repo_path, content) in changes {
             let oid = match content {
@@ -2426,6 +2426,59 @@ mod tests {
         assert!(origin_file(&repo, "main", "documents/日本語/con.md").is_some());
     }
 
+    /// 一時 index をやめても、git が `.git` とみなす名前（`git~1`・末尾の `.` や空白・HFS の見えない文字を
+    /// 挟んだもの）のパスへの add は、書く前に invalid_argument で断る。ブランチも ref も作らない。
+    /// 文書フォルダがルートでも、`documents` の下でも同じ。
+    #[test]
+    fn add_refuses_dotgit_alias_paths() {
+        let repo = base_repo();
+        for (docs_dir, path) in [
+            ("", "git~1/a.md"),
+            ("", "GIT~1 /a.md"),
+            ("", "\u{200c}.git/a.md"),
+            ("documents", "ops/git~1/a.md"),
+            ("documents", "ops/\u{feff}.g\u{200d}it/a.md"),
+        ] {
+            let dp = DocsPlus::open(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(docs_dir.to_string()),
+            })
+            .unwrap();
+            let refs_before = git(&repo.clone, &["for-each-ref"]);
+            let remote_before = git(&repo.origin, &["for-each-ref"]);
+            let e = match dp.add_doc(add(path, "別名の手順")) {
+                Ok(first) if first.status == "needs_review" => {
+                    let mut a = add(path, "別名の手順");
+                    a.check_token = first.check_token.clone();
+                    a.review = ok_all(&first);
+                    dp.add_doc(a).unwrap_err()
+                }
+                other => other.unwrap_err(),
+            };
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
+            assert!(
+                e.message.contains("git が `.git` とみなす名前"),
+                "{path}: {e:?}"
+            );
+            assert_eq!(git(&repo.clone, &["for-each-ref"]), refs_before, "{path}");
+            assert_eq!(
+                git(&repo.origin, &["for-each-ref"]),
+                remote_before,
+                "{path}"
+            );
+        }
+        // 近い名前は今までどおり書ける
+        let dp = open(&repo);
+        let first = dp.add_doc(add("ops/git~2/a.md", "近い名前の手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/git~2/a.md", "近い名前の手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        assert!(origin_file(&repo, &r.branch.unwrap(), "documents/ops/git~2/a.md").is_some());
+    }
+
     /// 確認を求められたら、候補を全部 ok にしてもう一度書く。
     fn written(
         first: WriteResult,
@@ -2442,7 +2495,7 @@ mod tests {
     }
 
     /// Windows で使えない名前（予約名・`:` を含む名前）の文書がほかの OS から main に入っていても、
-    /// Windows でもその文書を読めて delete でき、関係の無い文書の add もできる（#71）。
+    /// Windows でもその文書を読めて delete でき、関係の無い文書の add もできる。
     /// 書き込みが一時 index を使っていると、git for Windows の `read-tree` がこうしたパスを拒んでいた。
     #[test]
     fn writes_succeed_when_public_branch_has_windows_unsafe_paths() {
@@ -2522,7 +2575,7 @@ mod tests {
 
     /// 文書フォルダがリポジトリのルートのとき、git が `.git` とみなす名前（`git~1`）のフォルダの文書が
     /// ほかの手段で main に入っていても、関係の無い文書の add・delete と、その文書の delete ができる。
-    /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（#71 と同じ仕組み）。
+    /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（Windows で使えない名前と同じ仕組み）。
     /// その文書に書く（update）のは、`.git` とみなされる名前を木に入れることになるので断る。
     #[test]
     fn writes_succeed_in_root_docs_dir_when_public_branch_has_dotgit_alias() {
