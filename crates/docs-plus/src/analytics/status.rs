@@ -36,8 +36,8 @@ pub struct AnalyticsStatus {
     /// `unpushed` は数えない（null）。結果は次の status に出る。
     pub pushing: bool,
     /// origin の公開ブランチの自分のファイルに、ローカルの記録を比べて足りない件数。
-    /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・opt-out）は null。
-    /// opt-out のほかは、数えられない理由が `warnings` に出る。
+    /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・push が動いている間・opt-out）は null。
+    /// push が動いている間と opt-out のほかは、数えられない理由が `warnings` に出る。
     pub unpushed: Option<usize>,
     /// 状態を読めない・件数を数えられないなどの理由（1 件 1 行）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
