@@ -1646,6 +1646,9 @@ mod tests {
             "documents/\u{200c}.git/a.md",
             "a/.g\u{200d}IT/b.md",
             "\u{feff}.git\u{206a}/x.md",
+            "documents/\u{200c}git~1/a.md",
+            "documents/git\u{200c}~1/a.md",
+            "documents/GIT~1\u{feff}/a.md",
             // `\` の後ろ（git は `\` も区切りとみなす）
             "documents/a\\.git/b.md",
             "x\\GIT~1/a.md",
