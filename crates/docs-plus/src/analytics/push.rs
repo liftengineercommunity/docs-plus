@@ -101,7 +101,9 @@ pub fn redact_url_credentials(raw: &str) -> String {
     out
 }
 
-/// last_error に保存する最大の文字数（status・docs+ status に 1 行で出せる長さ）。変えると、`classify_push_error` が `gh013` で見分ける前提（300 文字で切ると `[remote rejected]` の行が残らない）と、`failure_reason_is_one_line_within_300_chars` がずれる。
+/// last_error に保存する最大の文字数。status・docs+ status に 1 行で出せる長さの目安で、測った値ではない。
+/// 大きくしても分類は変わらない。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
+/// 切れて、分類できなくなる。
 const ERROR_MAX_CHARS: usize = 300;
 
 /// 失敗の理由を、保存・表示できる形に整える。
@@ -203,7 +205,7 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "forbidden",
         "403",
         "gh006",
-        // GitHub のルールセットの拒否。前置きの行が長く、300 文字で切ると `[remote rejected]` が残らない
+        // GitHub のルールセットの拒否。前置きの行が長く、`[remote rejected]` の行は文末に近いので、先頭の語で見分ける
         "gh013",
         "rule violation",
         "not allowed",
@@ -695,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_reason_is_one_line_within_300_chars() {
+    fn failure_reason_is_one_line_and_truncated() {
         assert_eq!(
             sanitize_push_error("remote: a\r\nremote: b\n\n  c  \n"),
             "remote: a / remote: b / c"
@@ -868,8 +870,12 @@ mod tests {
         assert!(c("! [rejected] abc -> main (non-fast-forward)").contains("重なりました"));
         // フックやブランチ保護での拒否は、これまでどおり権限
         assert!(c("! [remote rejected] abc -> main (pre-receive hook declined)").contains("権限"));
-        // GitHub のルールセット（GH013）の拒否。前置きの remote: の行が長く、300 文字で切ると
-        // `[remote rejected]` の行は残らないので、先頭の行だけで分かること
+        // GitHub のルールセット（GH013）の拒否は、前置きの行が長く `[remote rejected]` の行が後ろにあるので、
+        // 先頭の行だけで権限と分かること
+        assert!(
+            c("main への push に失敗しました: remote: error: GH013: Repository rule violations found for refs/heads/main.")
+                .contains("権限")
+        );
         let ruleset = sanitize_push_error(
             "main への push に失敗しました: remote: error: GH013: Repository rule violations found for refs/heads/main.        \n\
              remote: Review all repository rules at https://github.com/liftengineercommunity/docs-plus/rules?ref=refs%2Fheads%2Fmain        \n\
@@ -880,7 +886,6 @@ mod tests {
              ! [remote rejected] abc -> main (push declined due to repository rule violations)\n\
              error: failed to push some refs to 'https://github.com/liftengineercommunity/docs-plus.git'",
         );
-        assert!(!ruleset.contains("remote rejected"), "{ruleset}");
         assert!(c(&ruleset).contains("権限"), "{}", c(&ruleset));
         // 分類名に元の文言は入らない
         assert!(!c("secret-token-xyz").contains("secret"));
