@@ -110,12 +110,13 @@ pub fn redact_url_credentials(raw: &str) -> String {
 
 /// last_error に保存する最大の文字数。status・docs+ status に 1 行で出せる長さの目安で、測った値ではない。
 /// 大きくしても分類は変わらない。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
-/// 切れて、分類できなくなる。
-const ERROR_MAX_CHARS: usize = 300;
+/// 切れて、分類できなくなる。利用者名を直す案内は、名前の最大の長さの例でも末尾の手順まで切れずに出す
+/// （案内の末尾が切れると、直したあとの記録の行き先が読めない）。
+const ERROR_MAX_CHARS: usize = 400;
 
 /// 失敗の理由を、保存・表示できる形に整える。
 /// URL の userinfo（`https://user:TOKEN@host` の `user:TOKEN@`）を取り除き、改行（LF・CR）を「 / 」で 1 行にし、
-/// ほかの制御文字を空白にして、300 文字に切る。何度かけても同じ結果になる。
+/// ほかの制御文字を空白にして、`ERROR_MAX_CHARS` に切る。何度かけても同じ結果になる。
 pub fn sanitize_push_error(raw: &str) -> String {
     let out = redact_url_credentials(raw);
     // リモートのフックの出力は CR や端末の制御（ESC など）をそのまま含むことがあるので、
@@ -445,6 +446,12 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     outcome
 }
 
+/// 新しい名前を選ぶ指示に添える一文。利用者名がそのまま main のファイル名になるので、別の人と同じ名前に直すと、
+/// 重複の検出も引き継ぎも無いまま、その人のファイルへ記録が混ざる。名前を一意にするのは利用者に任せる運用のため、
+/// 検出はせず、案内で言う
+const UNIQUE_NAME_HINT: &str =
+    "ほかのメンバーと重ならない名前にしてください（重なると記録が混ざります）。";
+
 /// 利用者名を直す案内に添える。ローカルの記録は今の利用者名のファイルしか読まないので、
 /// 直す前の記録は、直したあとの名前では送られない。ファイルを新しい名前へ移さないのは、
 /// 新しい名前が同じ人のものとは限らず（大文字小文字の衝突の相手は別の人のことがある）、移すと別の人の記録と混ざるため
@@ -465,7 +472,7 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     if user == "unknown" {
         return Some(format!(
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
-             config.local.toml の [user] name か git の user.name を設定してください。{}",
+             config.local.toml の [user] name か git の user.name を設定してください。{UNIQUE_NAME_HINT}{}",
             old_name_records_note(user)
         ));
     }
@@ -473,7 +480,7 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
         return Some(format!(
             "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません\
              （こうした名前の人どうしで記録が混ざるため）。利用者名: {user:?}。\
-             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{}",
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{UNIQUE_NAME_HINT}{}",
             old_name_records_note(user)
         ));
     }
@@ -483,7 +490,7 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
         return Some(format!(
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: {user:?}。\
-             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{}",
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{UNIQUE_NAME_HINT}{}",
             old_name_records_note(user)
         ));
     }
@@ -1290,6 +1297,7 @@ mod push_tests {
             m,
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
              config.local.toml の [user] name か git の user.name を設定してください。\
+             ほかのメンバーと重ならない名前にしてください（重なると記録が混ざります）。\
              名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの unknown.json に残りますが、新しい名前では読まれず、送られません"
         );
     }
@@ -1302,7 +1310,32 @@ mod push_tests {
             assert!(m.starts_with("利用者名からファイル名を作れない"), "{m}");
             assert!(!m.contains("既定値"), "{m}");
             assert!(m.contains(&format!("{name:?}")), "{m}");
+            assert!(
+                m.contains("英数字の名前（GitHub のアカウント名など）を設定してください。ほかのメンバーと重ならない名前にしてください（重なると記録が混ざります）。名前を変える前の記録は、"),
+                "{m}"
+            );
+            assert!(m.ends_with("新しい名前では読まれず、送られません"), "{m}");
+            assert_eq!(m.lines().count(), 1, "{m}");
         }
+    }
+
+    /// 利用者名がファイル名で、同じ名前の人とは 1 つのファイルを共有する。名前を重複させないのは運用（案内）に任せる
+    #[test]
+    fn same_name_as_another_member_shares_one_file_on_main() {
+        let repo = repo();
+        let bob = "{\n  \"schema\": 1,\n  \"user\": \"taro\",\n  \"days\": {\n    \"2026-12-10\": { \"human\": { \"open\": [\"bob.md\"] } }\n  }\n}\n";
+        repo.push_from_other(&[(".docs-plus/analytics/taro.json", bob)], "bob");
+        git(&repo.clone, &["config", "user.name", "taro"]);
+        let dp = open(&repo);
+        record(&dp, vec![open_event("mine.md")], NOW);
+        let l = lock(&dp);
+        assert!(
+            matches!(dp.push_analytics(&l, NOW), PushOutcome::Pushed { .. }),
+            "taro"
+        );
+        let shared = origin_show(&repo, ".docs-plus/analytics/taro.json");
+        assert!(shared.contains("bob.md"), "{shared}");
+        assert!(shared.contains("mine.md"), "{shared}");
     }
 
     #[test]
@@ -1319,6 +1352,7 @@ mod push_tests {
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: \"山田 taro\"。\
              config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。\
+             ほかのメンバーと重ならない名前にしてください（重なると記録が混ざります）。\
              名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの taro.json に残りますが、新しい名前では読まれず、送られません"
         );
         // ASCII だけの名前は、これまでどおり送る
