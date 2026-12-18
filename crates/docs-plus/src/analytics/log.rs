@@ -111,6 +111,22 @@ impl UserLog {
         }
     }
 
+    /// 人間が `day`（`day_key` の形）に `queries` を 0 件で探した記録（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn with_zero_queries(user: &str, day: &str, queries: &[&str]) -> Self {
+        let mut l = Self::new(user);
+        for q in queries {
+            l.add(
+                day,
+                Actor::Human,
+                &Event::Zero {
+                    query: (*q).to_string(),
+                },
+            );
+        }
+        l
+    }
+
     /// BOM を外し、schema が 1 であることを確かめてから型にする。
     pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);

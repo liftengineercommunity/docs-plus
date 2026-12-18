@@ -200,21 +200,27 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
             _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
         }
     };
-    if !a.zero_queries.is_empty() {
-        use docs_plus::analytics::WINDOW_DAYS;
-        use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
-        lines.push(format!(
-            "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
-        ));
-        lines.extend(a.zero_queries.iter().map(|z| {
-            format!(
-                "  {}（{} 人日）",
-                docs_plus::analytics::status::one_line(&z.query),
-                z.person_days
-            )
-        }));
-    }
     lines.extend(a.warnings.iter().map(|w| format!("  警告: {w}")));
+    lines
+}
+
+/// `docs+ status` の「探されているのに 0 件だった語」の行。無ければ空。
+fn knowledge_gap_lines(gaps: &[docs_plus::analytics::signals::ZeroQuery]) -> Vec<String> {
+    use docs_plus::analytics::WINDOW_DAYS;
+    use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
+    )];
+    lines.extend(gaps.iter().map(|z| {
+        format!(
+            "  {}（{} 人日）",
+            docs_plus::analytics::status::one_line(&z.query),
+            z.person_days
+        )
+    }));
     lines
 }
 
@@ -491,7 +497,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
-                for line in analytics_lines(&s.analytics) {
+                for line in analytics_lines(&s.analytics)
+                    .into_iter()
+                    .chain(knowledge_gap_lines(&s.knowledge_gaps))
+                {
                     println!("{line}");
                 }
             }
@@ -643,7 +652,6 @@ mod tests {
             last_attempt_at: None,
             pushing: false,
             unpushed: Some(0),
-            zero_queries: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -775,10 +783,9 @@ mod tests {
     }
 
     #[test]
-    fn analytics_lines_list_zero_queries_with_person_days_before_warnings() {
+    fn knowledge_gap_lines_list_queries_with_person_days() {
         use docs_plus::analytics::signals::ZeroQuery;
-        let mut a = status("ok");
-        a.zero_queries = vec![
+        let gaps = vec![
             ZeroQuery {
                 query: "カナリア".into(),
                 person_days: 2.0,
@@ -788,19 +795,15 @@ mod tests {
                 person_days: 2.5,
             },
         ];
-        a.warnings = vec!["bob.json を読めません".into()];
-        let lines = analytics_lines(&a);
         assert_eq!(
-            lines,
+            knowledge_gap_lines(&gaps),
             vec![
-                "検索の記録: push 成功（最後に push: なし / 未 push 0 件）",
                 "探されているのに 0 件だった語（直近 30 日・2 人以上・2 人日以上）:",
                 "  カナリア（2 人日）",
                 "  夜間 [31m（2.5 人日）",
-                "  警告: bob.json を読めません",
             ]
         );
         // 無ければ見出しも出さない
-        assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        assert!(knowledge_gap_lines(&[]).is_empty());
     }
 }

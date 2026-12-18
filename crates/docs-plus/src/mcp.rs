@@ -152,7 +152,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "status",
             format!(
-                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、zero_queries=直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERIES_MAX} 件）。探されているのに書かれていない知識の候補、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。"
+                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）、knowledge_gaps（直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5）。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERIES_MAX} 件。探されているのに書かれていない知識の候補。あれば、作業の中で関係する知見を得たときに文書として書くことを提案する。その語の文書を書いたあとも、探された記録が {WINDOW_DAYS} 日の窓から外れるまでは残る）を返す。最初に呼ぶ。"
             ),
             json!({ "type": "object", "properties": {} }),
             read_only(),
@@ -414,10 +414,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                     "検索の行動の記録を main に push できていません（{class}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。{advice}"
                 ));
             }
-            if !s.analytics.zero_queries.is_empty() {
+            if !s.knowledge_gaps.is_empty() {
                 steps.push(format!(
-                    "直近 {WINDOW_DAYS} 日に、{ZERO_QUERY_MIN_USERS} 人以上が探して 0 件だった語が {} 件あります（analytics.zero_queries）。関係する知見をメンバーが持っていないか聞き、文書として書くことを提案してください",
-                    s.analytics.zero_queries.len()
+                    "直近 {WINDOW_DAYS} 日に、{ZERO_QUERY_MIN_USERS} 人以上が探して 0 件だった語が {} 件あります（knowledge_gaps）。作業の中でこれらに関係する知見を得たら、文書として書くことを提案してください",
+                    s.knowledge_gaps.len()
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -697,6 +697,25 @@ mod tests {
     use crate::git::testutil::TestRepo;
 
     #[test]
+    fn status_description_names_knowledge_gaps_with_the_limits_in_force() {
+        let t = tools();
+        let d = t
+            .iter()
+            .find(|t| t.name == "status")
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(
+            d.contains("knowledge_gaps（直近 30 日")
+                && d.contains("2 人以上が探していて、かつ 2 人日以上")
+                && d.contains("最大 20 件")
+                && !d.contains("zero_queries"),
+            "{d}"
+        );
+    }
+
+    #[test]
     fn tools_have_explicit_hints() {
         let tools = tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
@@ -815,19 +834,10 @@ mod tests {
     fn status_lists_queries_with_no_hits_searched_by_two_people_and_hides_secrets() {
         use crate::analytics::day::{day_index, day_key};
         use crate::analytics::log::UserLog;
-        use crate::analytics::{Actor, Event};
         let (repo, dp) = analytics_repo();
         let today = day_index(crate::state::now_ms());
         let team_log = |user: &str, queries: &[&str], ago: i64| {
-            let mut l = UserLog::new(user);
-            for q in queries {
-                l.add(
-                    &day_key(today - ago),
-                    Actor::Human,
-                    &Event::Zero { query: (*q).into() },
-                );
-            }
-            l.to_json()
+            UserLog::with_zero_queries(user, &day_key(today - ago), queries).to_json()
         };
         repo.commit_files(
             &[
@@ -860,15 +870,15 @@ mod tests {
 
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         assert_eq!(
-            v["result"]["analytics"]["zero_queries"],
+            v["result"]["knowledge_gaps"],
             serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
         );
+        assert!(v["result"]["analytics"].get("zero_queries").is_none());
+        let next = v["next_step"].as_str().unwrap();
         assert!(
-            v["next_step"]
-                .as_str()
-                .is_some_and(|n| n.contains("0 件だった語が 1 件あります")),
-            "{}",
-            v["next_step"]
+            next.contains("0 件だった語が 1 件あります（knowledge_gaps）")
+                && next.contains("関係する知見を得たら、文書として書くことを提案"),
+            "{next}"
         );
         assert!(!v.to_string().contains(&token), "{v}");
     }
