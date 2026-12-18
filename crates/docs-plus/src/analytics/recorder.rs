@@ -100,6 +100,23 @@ impl DocsPlus {
         }
     }
 
+    /// 記録が保留（`Deferred`）になったとき、CLI が終わる前に書き切る。まず別スレッドの push の終わりを待つ
+    /// （lazy fetch が始めた push は記録のロックを持ち、ロックの待ち時間より長引くことがある）。
+    /// そのうえでロックを `wait` まで待って書く。それでも書けなければ `Deferred` を返す（保留は残る）。
+    /// `Deferred` 以外はそのまま返す。
+    pub fn settle_record(
+        &self,
+        outcome: RecordOutcome,
+        wait: std::time::Duration,
+        now_ms: i64,
+    ) -> RecordOutcome {
+        if outcome != RecordOutcome::Deferred {
+            return outcome;
+        }
+        self.wait_background_push();
+        self.flush_pending(wait, now_ms)
+    }
+
     /// get の結果から、本文を返した文書（索引にあるものだけ）を Open として記録する。
     /// `ref` つきの get でも、索引（ローカル公開ブランチ）にあるパスなら数える。
     pub fn record_get(
@@ -507,6 +524,26 @@ mod tests {
         ));
         assert!(log_json(&repo).contains("ops/release.md"));
         assert!(dp.analytics().pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settle_record_returns_other_outcomes_untouched_and_stays_deferred_while_locked() {
+        let repo = repo();
+        let dp = open(&repo);
+        assert_eq!(
+            dp.settle_record(RecordOutcome::Unchanged, Duration::from_millis(10), NOW),
+            RecordOutcome::Unchanged
+        );
+        let held = WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
+        let (p, r) = get(&dp, &["ops/release.md"], None);
+        let deferred = dp.record_get(Actor::Human, &p, &r, NOW);
+        assert_eq!(deferred, RecordOutcome::Deferred);
+        assert_eq!(
+            dp.settle_record(deferred, Duration::from_millis(50), NOW),
+            RecordOutcome::Deferred
+        );
+        assert_eq!(dp.analytics().pending.lock().unwrap().len(), 1);
+        drop(held);
     }
 
     #[test]

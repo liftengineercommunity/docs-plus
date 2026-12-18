@@ -214,17 +214,17 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     lines
 }
 
-/// 記録の結果を片づける。ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
-/// 失敗しても検索・閲覧の結果と終了コードは変えない。CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
+/// 記録の結果を片づける。保留になったときは、CLI は終わると保留が消えるので書き切るまで待つ（`settle_record`）。
+/// 書けなくても検索・閲覧の結果と終了コードは変えない。CLI には tracing の購読が無いので、書けなかったことは
+/// stderr に 1 行出す（黙って消すと、記録されたと思い込む）。
 fn settle_record(dp: &DocsPlus, outcome: docs_plus::analytics::recorder::RecordOutcome, now: i64) {
     use docs_plus::analytics::recorder::RecordOutcome;
-    let outcome = if outcome == RecordOutcome::Deferred {
-        dp.flush_pending(std::time::Duration::from_secs(10), now)
-    } else {
-        outcome
-    };
-    if let RecordOutcome::Failed(msg) = outcome {
-        eprintln!("docs+: 検索の記録に失敗しました: {msg}");
+    match dp.settle_record(outcome, std::time::Duration::from_secs(10), now) {
+        RecordOutcome::Failed(msg) => eprintln!("docs+: 検索の記録に失敗しました: {msg}"),
+        RecordOutcome::Deferred => {
+            eprintln!("docs+: 検索の記録を書けませんでした（別の docs+ がロックを持っています）");
+        }
+        _ => {}
     }
 }
 
@@ -336,7 +336,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             // 0 件だった語の記録。結果を出したあとに書く。0 件でない検索は何も書かないので、
-            // 記録の push の終わりは待たない（ロックが取れなければ settle_record が待つ）。
+            // push の終わりは先に待たない（保留になったときだけ settle_record が待つ）。
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let now = docs_plus::state::now_ms();
             settle_record(
