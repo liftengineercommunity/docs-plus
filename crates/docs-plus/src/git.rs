@@ -70,8 +70,8 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// 時間切れのエラーの文言に入れる印。`is_timeout` で見分ける。
-const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
+/// 時間切れのエラーの文言に入れる印。`is_timeout` と、push の失敗の分類（analytics）が見分けに使う。
+pub(crate) const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
 
 /// `push`・`fetch_branch` が時間切れで止められたときのエラーか（同じ原因で続けて試しても、
 /// ロックを持ったまま待つ時間が増えるだけなので、呼び出し側はやり直さない）。
@@ -215,6 +215,10 @@ impl SshEnv {
     }
 }
 
+/// https で資格情報が保存されていないときの手順。`git push` を手で打つ案内にしないのは、上流のないブランチでは
+/// 通信の前に失敗して資格情報が保存されず、上流を付けると origin にブランチができ、公開ブランチに未 push のコミットがあればそれを送るため。
+pub(crate) const HTTPS_CREDENTIAL_GUIDE: &str = "https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください";
+
 /// push の失敗の文言に、認証が通らなかったときの次の手順を足す（該当しなければそのまま）。
 fn with_auth_hint(message: String) -> String {
     let lower = message.to_lowercase();
@@ -231,7 +235,7 @@ fn with_auth_hint(message: String) -> String {
     }
     format!(
         "{message}\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。\
-         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、パスワードだけで入れるサーバーは鍵認証に切り替え（docs+ はパスワードを聞かない）、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
+         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、パスワードだけで入れるサーバーは鍵認証に切り替え（docs+ はパスワードを聞かない）、{HTTPS_CREDENTIAL_GUIDE}。\
          記録はローカルに残っており、次回に送り直します"
     )
 }

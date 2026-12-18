@@ -147,7 +147,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed）を返す。最初に呼ぶ。",
+            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。",
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -380,13 +380,29 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                     a.commits, a.doc_commits
                 ));
             }
-            if s.analytics.enabled && s.analytics.last_push_status == "failed" {
+            if s.analytics.enabled
+                && s.analytics.last_push_status == "failed"
+                && s.analytics.pushing
+            {
+                // 前回の失敗は、いま動いている push で解消するかもしれない。メンバーに伝える前に、結果を待つ
+                steps.push("検索の行動の記録を、いま送り直しています。前回は失敗していましたが、結果は次の status で分かります。それまでメンバーに伝えなくて構いません".to_string());
+            } else if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
+                use crate::analytics::push::{CREDENTIAL_CLASS, PERMISSION_CLASS};
+                let class = crate::analytics::push::classify_push_error(
+                    s.analytics.last_push_error.as_deref().unwrap_or(""),
+                );
+                let advice = match class {
+                    // 書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動く。拒否されるのが普通なので、伝える必要は無い
+                    PERMISSION_CLASS => "書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動くので、この失敗は想定どおりで、伝える必要はありません。書き込めるはずの人で出ているとき（ブランチ保護で拒否されている場合など）は、管理者に伝えてください".to_string(),
+                    CREDENTIAL_CLASS => format!(
+                        "メンバーに伝えてください。{}",
+                        crate::git::HTTPS_CREDENTIAL_GUIDE
+                    ),
+                    _ => "認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください".to_string(),
+                };
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
-                    crate::analytics::push::classify_push_error(
-                        s.analytics.last_push_error.as_deref().unwrap_or("")
-                    )
+                    "検索の行動の記録を main に push できていません（{class}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。{advice}"
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -736,7 +752,7 @@ mod tests {
             docs_dir: None,
         })
         .unwrap();
-        // 記録の時刻は今にする。固定の日付だと、push が 90 日より古い日を落とす（push.rs の KEEP_DAYS）ので、
+        // 記録の時刻は今にする。固定の日付だと、push が 90 日より古い日を落とす（KEEP_DAYS）ので、
         // その日から 90 日たったあとのテストでは送るものが無くなり、push の結果を確かめるテストが通らなくなる
         let out = dp.record_events(
             crate::analytics::Actor::Human,
@@ -793,6 +809,8 @@ mod tests {
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         let a = &v["result"]["analytics"];
         assert_eq!(a["last_push_status"], "failed");
+        // 前回の送信から 1 時間たっていないので push は始まらず、保存した状態がそのまま出る
+        assert_eq!(a["pushing"], false);
         assert!(
             a["last_push_error"]
                 .as_str()
@@ -807,6 +825,99 @@ mod tests {
         assert!(next.contains("ローカルに残っており"), "{next}");
         assert!(next.contains("検索・閲覧のときの fetch"), "{next}");
         assert!(next.contains("1 時間たっていれば"), "{next}");
+        // 書き込み権限が無いメンバーには想定どおりで、書き込めるはずの人には管理者へ伝えるよう言う
+        assert!(
+            next.contains("書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動くので、この失敗は想定どおりで、伝える必要はありません"),
+            "{next}"
+        );
+        assert!(next.contains("書き込めるはずの人で出ているとき"), "{next}");
+        assert!(next.contains("管理者に伝えてください"), "{next}");
+    }
+
+    /// 権限の拒否で push が失敗したまま 2 時間たち、次の読み取りで push が送り直される状態にする。
+    fn failed_two_hours_ago(repo: &TestRepo, dp: &DocsPlus) {
+        repo.reject_pushes("権限がありません");
+        let lock = crate::write::WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
+        let out = dp.push_analytics(&lock, crate::state::now_ms() - 2 * 3_600_000);
+        assert!(
+            matches!(out, crate::analytics::push::PushOutcome::Failed(_)),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn status_during_a_background_push_shows_in_progress_and_not_the_old_failure() {
+        let (repo, dp) = analytics_repo();
+        failed_two_hours_ago(&repo, &dp);
+        // 原因が直った。push は遅い（status を呼ぶ間は終わらない）
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 3\n");
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["pushing"], true);
+        assert!(a["unpushed"].is_null(), "{a}");
+        let next = v["next_step"].as_str().unwrap();
+        assert!(!next.contains("main に push できていません"), "{next}");
+        assert!(!next.contains("管理者に伝えてください"), "{next}");
+        assert!(next.contains("結果は次の status で分かります"), "{next}");
+        // push が終わると、次の status は成功を出す
+        assert!(matches!(
+            dp.wait_background_push(),
+            Some(crate::analytics::push::PushOutcome::Pushed { .. })
+        ));
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["pushing"], false);
+        assert_eq!(a["last_push_status"], "ok");
+        assert_eq!(a["unpushed"], 0);
+        let next = v["next_step"].as_str().unwrap_or("");
+        assert!(!next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_after_a_background_push_that_fails_shows_the_failure() {
+        let (repo, dp) = analytics_repo();
+        failed_two_hours_ago(&repo, &dp);
+        // 原因は直っていない
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 2\n");
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        assert_eq!(v["result"]["analytics"]["pushing"], true);
+        assert!(matches!(
+            dp.wait_background_push(),
+            Some(crate::analytics::push::PushOutcome::Failed(_))
+        ));
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["pushing"], false);
+        assert_eq!(a["last_push_status"], "failed");
+        let next = v["next_step"].as_str().unwrap();
+        assert!(next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_next_step_for_missing_credentials_has_no_git_push_command() {
+        let (_repo, dp) = analytics_repo();
+        // 前回の試みは今なので、status の lazy fetch は push を始めない
+        crate::analytics::push::save_push_state(
+            &dp.cfg.state_dir().unwrap(),
+            &crate::analytics::push::PushState {
+                last_attempt_at_ms: Some(crate::state::now_ms()),
+                last_outcome: Some("failed".into()),
+                last_error: Some(
+                    "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let next = v["next_step"].as_str().unwrap();
+        assert!(next.contains("資格情報が保存されていません"), "{next}");
+        assert!(next.contains(crate::git::HTTPS_CREDENTIAL_GUIDE), "{next}");
+        // 上流の無いブランチでは通信の前に失敗して資格情報が保存されず、上流を付けると origin にブランチができる
+        assert!(!next.contains("git push"), "{next}");
+        assert!(!next.contains("set-upstream"), "{next}");
     }
 
     #[test]

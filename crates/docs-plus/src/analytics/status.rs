@@ -1,37 +1,45 @@
-//! status の analytics の節（#33）。
+//! status の analytics の節。
 //!
-//! push の結果（PushState、#31）と、まだ main に無い記録の件数を、`status` に載せる形にする。
-//! push できないことが黙って続くのが一番危険なので、失敗は理由つきで見えるようにする（SPEC 原則 7）。
-//! status は Err にしない。数えられないものは null にする。
+//! push の結果（PushState）と、まだ main に無い記録の件数を、`status` に載せる形にする。
+//! push できないことが黙って続くのが一番危険なので、失敗は理由つきで見えるようにする。
+//! status は Err にしない。読めない・数えられないものは既定値・null にし、理由を `warnings` に出す。
 
 use serde::Serialize;
 
 use crate::app::{DocsPlus, iso8601};
+use crate::error::Error;
 
+use super::KEEP_DAYS;
 use super::day::day_index;
-use super::log::UserLog;
-use super::push::{PushState, load_push_state, sanitize_push_error, user_push_refusal};
-use super::store::{read_local, user_file};
-use super::{ANALYTICS_DIR, KEEP_DAYS};
+use super::push::{
+    PushState, read_main_own_log, read_push_state, sanitize_push_error, user_push_refusal,
+};
+use super::store::read_local;
 
-/// `status` の `analytics`。
 #[derive(Debug, Clone, Serialize)]
 pub struct AnalyticsStatus {
-    /// 記録を取っているか（`[user] analytics = false` なら false）。
+    /// `[user] analytics = false` のとき false。そのとき git は呼ばず、`unpushed` は null。
     pub enabled: bool,
     /// 最後に記録を main に送れた（Pushed になった）時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
     /// 「送るものが無かった」push では進まない（`last_push_status` は ok でも、この時刻は古いままのことがある）。
     pub last_push_at: Option<String>,
-    /// `ok`（最後の試みが成功、または送るものが無かった）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
+    /// `ok`（push できたことがあり、そのあと失敗していない）・`failed`（最後の試みが失敗）・`not_yet`（まだ push できていない）。
+    /// 一度も push できていなければ、送るものが無かった試みがあっても `not_yet`。
     pub last_push_status: &'static str,
-    /// `failed` のときの理由。
+    /// URL の資格情報を除いた 1 行の理由。
     pub last_push_error: Option<String>,
     /// 最後に記録を送ろうとした（Pushed か Failed になった）時刻。成否は問わない。
     /// 「送るものが無かった」push では進まない。次の push はここから 1 時間後から。
     pub last_attempt_at: Option<String>,
+    /// この docs+ が読み取りの fetch のあとに始めた push が、まだ動いている。status は push の終わりを待たないので、
+    /// 動いている間の `last_push_*` は前回までの結果で（失敗が残っていても、いまの push が成功することがある）、
+    /// `unpushed` は数えない（null）。結果は次の status に出る。
+    pub pushing: bool,
     /// origin の公開ブランチの自分のファイルに、ローカルの記録を比べて足りない件数。
-    /// 数えられないとき（origin に公開ブランチが無い・読めない・opt-out）は null。
+    /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・push が動いている間・opt-out）は null。
+    /// push が動いている間と opt-out のほかは、数えられない理由が `warnings` に出る。
     pub unpushed: Option<usize>,
+    /// 状態を読めない・件数を数えられないなどの理由（1 件 1 行）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -48,11 +56,13 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
         last_push_at: s.last_success_at_ms.map(iso8601),
         last_push_status,
         last_push_error: if last_push_status == "failed" {
+            // 保存の前に整えるようになる前の版が書いた理由は、複数行や制御文字、URL の資格情報を含みうるので、読むときにも整える
             s.last_error.as_deref().map(sanitize_push_error)
         } else {
             None
         },
         last_attempt_at: s.last_attempt_at_ms.map(iso8601),
+        pushing: false,
         unpushed: None,
         warnings: Vec::new(),
     }
@@ -96,70 +106,75 @@ pub fn one_line(s: &str) -> String {
 }
 
 impl DocsPlus {
-    /// push の状況。Err にしない（読めないものは既定値・null に落とす）。
+    /// push の状況。Err にしない（読めないものは既定値・null に落とし、理由を `warnings` に出す）。
     pub fn analytics_status(&self) -> AnalyticsStatus {
         self.analytics_status_at(crate::state::now_ms())
     }
 
     /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
     pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
+        let mut warnings = Vec::new();
+        // push の結果を読む前に調べる。終わっていれば、結果は保存されたあとなので、読む状態は新しい
+        let pushing = self.cfg.analytics && self.background_push_running();
         let state = match self.cfg.state_dir() {
-            Ok(dir) => load_push_state(&dir),
-            Err(_) => PushState::default(),
+            Ok(dir) => read_push_state(&dir).unwrap_or_else(|e| {
+                warnings.push(format!(
+                    "push の結果を読めないため、まだ push していないものとして出しています（{e}）"
+                ));
+                PushState::default()
+            }),
+            Err(e) => {
+                warnings.push(format!(
+                    "状態フォルダを決められないため、push の結果を読めません（{e}）"
+                ));
+                PushState::default()
+            }
         };
         let mut st = from_push_state(self.cfg.analytics, &state);
+        st.pushing = pushing;
+        // push の途中は、push が origin の参照を更新するので、数えない
+        if self.cfg.analytics && !pushing {
+            match self.count_unpushed(now_ms) {
+                Ok(n) => st.unpushed = Some(n),
+                Err(e) => warnings.push(format!("未 push の件数を数えられません（{e}）")),
+            }
+        }
         if self.cfg.analytics {
-            st.unpushed = self.count_unpushed(now_ms);
             // 順位の表を作って、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
             // 読み直す。キャッシュが当たれば git は 3 回まで。ツリー ID に 2 回・ローカルの先頭に 1 回）。
             let _ = self.ranking_signals(now_ms);
-            st.warnings = self
-                .analytics_warnings()
-                .iter()
-                .map(|w| one_line(w))
-                .collect();
+            warnings.extend(self.analytics_warnings().iter().map(|w| one_line(w)));
         }
+        // 理由には git の出力などが入るので、push の失敗の理由と同じ整え方で 1 行にする
+        st.warnings = warnings.iter().map(|w| sanitize_push_error(w)).collect();
         st
     }
 
     /// origin の公開ブランチの自分のファイルに無い、ローカルの記録の件数（git は 4 回前後）。
-    /// origin に公開ブランチが無い・読み込みに失敗した・ファイルが壊れている・ローカルが読めない・
-    /// push しない利用者名（unknown・ASCII 以外など）のときは None
+    /// 数えられないとき（origin に公開ブランチが無い・読み込みに失敗した・ファイルが壊れている・
+    /// ローカルが読めない・push しない利用者名）は、その理由を Err にする
     /// （git の失敗を「全部未 push」と見せない）。ファイルが本当に無いときだけ空と比べる。
     /// push と同じ規則で、90 日より古い日は数えない。
     /// まだ書かれていない保留分は数えない（ロックを取らず、書き込みもしない）。
-    fn count_unpushed(&self, now_ms: i64) -> Option<usize> {
+    fn count_unpushed(&self, now_ms: i64) -> crate::error::Result<usize> {
         // push しない名前（unknown・ASCII 以外など）は、main に自分のファイルが書かれない。`山田 taro` は
         // `taro.json` に、`山田太郎` は `user.json` に落ちて、ほかの人のファイルと比べてしまうので、数えない
-        if user_push_refusal(&self.cfg.user).is_some() {
-            return None;
+        if let Some(reason) = user_push_refusal(&self.cfg.user) {
+            return Err(Error::invalid(reason));
         }
-        let git = &self.cfg.git;
-        let mut local = read_local(git, &self.cfg.user).ok()?.log;
+        let mut local = read_local(&self.cfg.git, &self.cfg.user)?.log;
         local.prune(day_index(now_ms), KEEP_DAYS);
-        let base = git.resolve_commit(&self.cfg.origin_public_ref())?;
-        let file = format!("{ANALYTICS_DIR}/{}", user_file(&self.cfg.user));
-        let entries = git.ls_tree(&base, ANALYTICS_DIR).ok()?;
-        let oid = entries
-            .iter()
-            .find(|e| e.path == file && e.is_file())
-            .map(|e| e.oid.clone());
-        let remote = match oid {
-            None => UserLog::new(&crate::write::user_slug(&self.cfg.user)),
-            Some(oid) => {
-                let blobs = git.read_blobs(std::slice::from_ref(&oid)).ok()?;
-                UserLog::parse(blobs.get(&oid)?).ok()?
-            }
-        };
-        Some(local.count_missing_from(&remote))
+        let main = read_main_own_log(&self.cfg)?;
+        Ok(local.count_missing_from(&main.log))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::log::UserLog;
     use crate::analytics::push::PushOutcome;
-    use crate::analytics::{Actor, Event};
+    use crate::analytics::{ANALYTICS_DIR, Actor, Event};
     use crate::config::Overrides;
     use crate::git::testutil::{TestRepo, git};
     use crate::write::WriteLock;
@@ -341,6 +356,91 @@ mod tests {
         crate::git::testutil::git(&repo.clone, &["fetch", "origin"]);
         let s = dp.analytics_status_at(NOW);
         assert_eq!(s.unpushed, None);
+        // 件数を数えられない理由と、順位に使う全員分の読み込みで読めなかった理由が、別々に出る
+        assert_eq!(s.warnings.len(), 2, "{s:?}");
+        assert!(
+            s.warnings[0].starts_with("未 push の件数を数えられません（main の .docs-plus/analytics/Test-User.json を読めないため"),
+            "{s:?}"
+        );
+        assert!(
+            s.warnings[1].contains("Test-User.json を読めないため"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn missing_public_branch_on_origin_gives_null_unpushed_with_a_warning() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        crate::git::testutil::git(
+            &repo.clone,
+            &["update-ref", "-d", "refs/remotes/origin/main"],
+        );
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.unpushed, None);
+        assert_eq!(
+            s.warnings,
+            vec!["未 push の件数を数えられません（origin に公開ブランチ main がありません）"]
+        );
+    }
+
+    #[test]
+    fn case_colliding_file_on_main_gives_null_unpushed_with_a_warning() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        repo.push_from_other(
+            &[(
+                ".docs-plus/analytics/test-user.json",
+                "{\"schema\":1,\"user\":\"test-user\",\"days\":{}}\n",
+            )],
+            "小文字",
+        );
+        crate::git::testutil::git(&repo.clone, &["fetch", "-q", "origin"]);
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.unpushed, None);
+        assert_eq!(s.warnings.len(), 1, "{s:?}");
+        assert!(
+            s.warnings[0].starts_with("未 push の件数を数えられません（main に大文字小文字だけ違う記録ファイル（.docs-plus/analytics/test-user.json）"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_push_state_is_not_yet_with_a_warning() {
+        let repo = repo();
+        let dp = open(&repo);
+        let state_dir = dp.cfg.state_dir().unwrap();
+        let file = state_dir.join(crate::analytics::push::PUSH_STATE_FILE);
+        // 壊れているとき
+        std::fs::write(&file, "{ not json").unwrap();
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.last_push_status, "not_yet");
+        assert_eq!(s.warnings.len(), 1, "{s:?}");
+        assert!(
+            s.warnings[0].starts_with(
+                "push の結果を読めないため、まだ push していないものとして出しています（analytics-push.json が壊れています"
+            ),
+            "{s:?}"
+        );
+        // 読めないとき（ファイルのかわりにフォルダがある）
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.last_push_status, "not_yet");
+        assert_eq!(s.warnings.len(), 1, "{s:?}");
+        assert!(
+            s.warnings[0].starts_with(
+                "push の結果を読めないため、まだ push していないものとして出しています（analytics-push.json を読めません"
+            ),
+            "{s:?}"
+        );
+        // ファイルが無いだけなら警告は出ない
+        std::fs::remove_dir(&file).unwrap();
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.last_push_status, "not_yet");
+        assert!(s.warnings.is_empty(), "{s:?}");
     }
 
     #[test]
@@ -387,14 +487,18 @@ mod tests {
             perm.set_readonly(false);
             std::fs::set_permissions(&obj, perm).unwrap();
             std::fs::write(&obj, b"broken").unwrap();
-            assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+            let s = dp.analytics_status_at(NOW);
+            assert_eq!(s.unpushed, None);
+            assert_eq!(s.warnings.len(), 1, "{s:?}");
         } else {
             // pack に入っているときは、origin への参照を消して読めない状態にする
             crate::git::testutil::git(
                 &repo.clone,
                 &["update-ref", "-d", "refs/remotes/origin/main"],
             );
-            assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+            let s = dp.analytics_status_at(NOW);
+            assert_eq!(s.unpushed, None);
+            assert_eq!(s.warnings.len(), 1, "{s:?}");
         }
     }
 
@@ -435,20 +539,20 @@ mod tests {
     }
 
     #[test]
-    fn ok_after_nothing_to_push() {
+    fn nothing_to_push_after_failure_without_any_push_is_not_yet() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
         repo.reject_pushes("権限がありません");
         assert!(matches!(push(&dp, NOW), PushOutcome::Failed(_)));
         assert_eq!(dp.analytics_status_at(NOW).last_push_status, "failed");
-        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、NothingToPush で ok に戻る
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、失敗は消える。一度も push できていないので ok にはならない
         let hook = repo.origin.join("hooks").join("pre-receive");
         std::fs::remove_file(hook).unwrap();
         let later = NOW + 100 * 86_400_000;
         assert_eq!(push(&dp, later), PushOutcome::NothingToPush);
         let s = dp.analytics_status_at(later);
-        assert_eq!(s.last_push_status, "ok");
+        assert_eq!(s.last_push_status, "not_yet");
         assert_eq!(s.last_push_error, None);
         // 何も送っていないので、時刻は進まない（最後に送ろうとしたのは失敗のとき。成功した時刻は無いまま）
         assert_eq!(s.last_push_at, None);
@@ -456,10 +560,39 @@ mod tests {
     }
 
     #[test]
+    fn first_get_with_nothing_to_push_is_not_yet_with_unpushed() {
+        // 初めての利用者の最初の get は、記録を書く前に push が走る（送るものが無い）
+        let repo = repo();
+        let dp = open(&repo);
+        assert_eq!(push(&dp, NOW), PushOutcome::NothingToPush);
+        record(&dp, &["ops/release.md"]);
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.last_push_status, "not_yet");
+        assert_eq!(s.last_push_at, None);
+        assert_eq!(s.last_push_error, None);
+        assert_eq!(s.unpushed, Some(1));
+    }
+
+    #[test]
+    fn nothing_to_push_after_a_push_keeps_ok_and_the_push_time() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        assert!(matches!(push(&dp, NOW), PushOutcome::Pushed { .. }));
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(push(&dp, later), PushOutcome::NothingToPush);
+        let s = dp.analytics_status_at(later);
+        assert_eq!(s.last_push_status, "ok");
+        assert_eq!(s.last_push_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+        assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+    }
+
+    #[test]
     fn unpushed_is_null_for_names_that_push_refuses() {
         // push しない名前（ASCII 以外・unknown）は、main の自分のファイルが書かれない。
         // `山田 taro` は taro.json に落ちるので、同じ名前の別の人（taro）のファイルと比べてしまう。
-        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、0 件と数えてしまっていた
+        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、
+        // 比べると 0 件になるが、他人のファイルとの比較なので、件数を出さない
         let shared = repo();
         git(&shared.clone, &["config", "user.name", "taro"]);
         let taro = open(&shared);
@@ -489,6 +622,13 @@ mod tests {
             record(&dp, &["ops/release.md", "ops/oncall.md"]);
             let s = dp.analytics_status_at(NOW);
             assert_eq!(s.unpushed, None, "{name}: {s:?}");
+            // 数えられない理由は、push が出す理由と同じ文（利用者名の設定を直す案内を含む）で 1 行出る
+            assert_eq!(s.warnings.len(), 1, "{name}: {s:?}");
+            assert!(
+                s.warnings[0].starts_with("未 push の件数を数えられません（利用者名"),
+                "{name}: {s:?}"
+            );
+            assert!(s.warnings[0].contains("[user] name"), "{name}: {s:?}");
         }
     }
 
@@ -561,6 +701,7 @@ mod tests {
         assert_eq!(v["last_push_status"], "not_yet");
         assert!(v["last_push_at"].is_null());
         assert_eq!(v["unpushed"], 0);
+        assert_eq!(v["pushing"], false);
         assert!(v.get("warnings").is_none());
     }
 }
