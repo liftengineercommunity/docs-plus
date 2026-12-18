@@ -421,7 +421,7 @@ fn push_with_config(cfg: &Config, lock: &WriteLock, now_ms: i64) -> PushOutcome 
     finish_push(cfg, outcome, now_ms)
 }
 
-/// 失敗の理由から URL の資格情報を伏せ、ログに出し、Pushed か Failed なら PushState を保存して返す。
+/// 失敗の理由から URL の資格情報を伏せ、ログに出し、Pushed・NothingToPush・Failed なら PushState を保存して返す。
 fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     // push・fetch の失敗の文言には、URL の資格情報が入りうる（git やリモートのフックの出力）。
     // ログにも `.git` の下のファイルにも残さない
@@ -1464,7 +1464,7 @@ mod push_tests {
 
     #[test]
     fn push_timeout_reason_is_classified_as_network() {
-        // git.rs が時間切れで止めたときの、実際のエラーの文言
+        // git を時間切れで止めたときの、実際のエラーの文言
         let repo = repo();
         repo.set_pre_push_hook("#!/bin/sh\nsleep 20\n");
         let e = crate::git::Git::discover(&repo.clone)

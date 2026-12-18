@@ -752,7 +752,7 @@ mod tests {
             docs_dir: None,
         })
         .unwrap();
-        // 記録の時刻は今にする。固定の日付だと、push が 90 日より古い日を落とす（push.rs の KEEP_DAYS）ので、
+        // 記録の時刻は今にする。固定の日付だと、push が 90 日より古い日を落とす（KEEP_DAYS）ので、
         // その日から 90 日たったあとのテストでは送るものが無くなり、push の結果を確かめるテストが通らなくなる
         let out = dp.record_events(
             crate::analytics::Actor::Human,

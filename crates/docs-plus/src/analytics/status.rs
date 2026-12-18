@@ -533,7 +533,8 @@ mod tests {
     fn unpushed_is_null_for_names_that_push_refuses() {
         // push しない名前（ASCII 以外・unknown）は、main の自分のファイルが書かれない。
         // `山田 taro` は taro.json に落ちるので、同じ名前の別の人（taro）のファイルと比べてしまう。
-        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、0 件と数えてしまっていた
+        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、
+        // 比べると 0 件になるが、他人のファイルとの比較なので、件数を出さない
         let shared = repo();
         git(&shared.clone, &["config", "user.name", "taro"]);
         let taro = open(&shared);
