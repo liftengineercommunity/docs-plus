@@ -185,7 +185,9 @@ impl DocsPlus {
         if !r.hits.is_empty() || r.offset > 0 || narrowed {
             return RecordOutcome::Unchanged;
         }
-        match query_key(&p.query) {
+        // 保存した語は、一覧にするときに `query_key` をもう一度かけて同じ形になるものだけを使う。
+        // 保存の側で同じ条件にしないと、書いたのに一覧に出ない語ができる。
+        match query_key(&p.query).filter(|k| query_key(k).as_deref() == Some(k.as_str())) {
             Some(query) => self.record_events(actor, vec![Event::Zero { query }], now_ms),
             None => RecordOutcome::Unchanged,
         }
@@ -1048,6 +1050,38 @@ mod tests {
             );
         }
         assert_eq!(tip(&repo), None);
+    }
+
+    #[test]
+    fn zero_hit_search_saves_only_words_that_key_to_themselves() {
+        // 保存した語を読むとき（一覧）は、その語がもう一度同じ形になるものだけを使う。保存の側も同じ条件にして、
+        // 保存したものが一覧に出ないことがないようにする
+        let repo = spec_repo();
+        let dp = open(&repo);
+        // 「b] [a」は「[a b]」に、「İ」64 個は小文字にすると 128 文字になり、保存しても読み直せない形になる
+        for q in ["b] [a".to_string(), "İ".repeat(64)] {
+            assert_eq!(
+                zero_search(&dp, Actor::Human, query(&q), NOW),
+                RecordOutcome::Unchanged,
+                "{q}"
+            );
+        }
+        assert_eq!(tip(&repo), None);
+        assert!(matches!(
+            zero_search(&dp, Actor::Human, query("展開 カナリア"), NOW),
+            RecordOutcome::Written(_)
+        ));
+        let saved = day_json(&repo, "human")["zero"].clone();
+        let saved: Vec<&str> = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q.as_str().unwrap())
+            .collect();
+        assert_eq!(saved, ["カナリア 展開"]);
+        for q in saved {
+            assert_eq!(query_key(q).as_deref(), Some(q));
+        }
     }
 
     #[test]
