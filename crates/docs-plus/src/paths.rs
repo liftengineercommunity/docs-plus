@@ -3,8 +3,6 @@
 //! 文書の ID は「文書フォルダからの相対パス」（例: `ops/oncall.md`）。パスは AI の入力なので、
 //! 検証はプロンプトインジェクション対策も兼ねる（SPEC 5.8）。
 
-use std::path::Path;
-
 use crate::error::{Error, Result};
 
 /// 文書パスの検証: 文書フォルダからの相対パスで、`.md` で終わり、外に出ないこと。
@@ -18,8 +16,10 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
             "文書パスが不正です（{why}）: {path}"
         )))
     };
-    let p = Path::new(path);
-    if path.is_empty() || p.is_absolute() || path.contains('\\') || path.starts_with('/') {
+    // `Path::is_absolute` は使わない。Windows の `Path` だけ `C:/x.md` を絶対パスと読み、ほかの OS では
+    // `C:` というフォルダの下の文書と読むので、OS で通る・通らないが変わる（#75）。git のパスとしては
+    // どちらも同じなので、`/` で始まるかだけを見る（書き込みは別に `C:/...` を断る）
+    if path.is_empty() || path.contains('\\') || path.starts_with('/') {
         return bad("文書フォルダからの相対パスにしてください");
     }
     // `Path::components` ではなく区切りを文字列で見る。Windows の `Path` は `a:b.md` を
@@ -485,17 +485,12 @@ mod tests {
             let e = validate_writable_doc_path(name).unwrap_err();
             assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
         }
-        // `C:/x.md` は、Windows では絶対パスなので相対パスにするよう断る（ほかの OS では
-        // `C:` というフォルダとして読み、書き込みでは `:` を断る。どちらも今までどおり）
+        // `C:/x.md` は、読み取りの検証はどの OS でも通り（git のパスとしては `C:` というフォルダの下の
+        // 文書。Windows の `Path::is_absolute` に引きずられない #75）、書き込みでは `:` を断る
         for name in ["C:/x.md", "c:/a/b.md"] {
-            if cfg!(windows) {
-                let e = validate_doc_path(name).unwrap_err();
-                assert!(e.message.contains("相対パスにしてください"), "{name}: {e}");
-            } else {
-                assert!(validate_doc_path(name).is_ok(), "{name}");
-                let e = validate_writable_doc_path(name).unwrap_err();
-                assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
-            }
+            assert!(validate_doc_path(name).is_ok(), "{name}");
+            let e = validate_writable_doc_path(name).unwrap_err();
+            assert!(e.message.contains("相対パスにしてください"), "{name}: {e}");
         }
         for (bad, why) in [
             ("../x.md", "`..` や `.`"),
