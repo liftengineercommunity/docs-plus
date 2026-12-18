@@ -246,19 +246,19 @@ pub(crate) fn user_slug(user: &str) -> String {
     }
 }
 
-/// 利用者の名前空間の区切り（`docs+/` より後ろ）。ASCII 以外を含む名前には、`user_slug` で落ちた文字を
-/// 補うため、元の名前（NFC にそろえる）の短いハッシュを付ける（`田中` → `user-xxxxxx`）。
+/// 利用者の名前空間の区切り（`docs+/` より後ろ）。ASCII 以外を含む名前は、まず NFC にそろえ、その名前から
+/// slug とハッシュの両方を作る（`é` の合成形と `e` + 結合文字の分解形が、別の名前空間にならないようにする）。
+/// ハッシュは `user_slug` で落ちた文字を補うための、短いものを付ける（`田中` → `user-xxxxxx`）。
 /// 落ちた文字が違うだけの別の人（`田中` と `佐藤`）が、同じ名前空間を共有しないようにするため。
 ///
 /// 記録のファイル名（`user_slug`）にはハッシュを付けない。ASCII 以外を含む名前の記録は main に push せず
 /// （SEARCH_ANALYTICS 4.3）、ファイルはその人の手元にしか無いので混ざらない。付けると手元の記録が読めなくなる。
 fn user_namespace_part(user: &str) -> String {
-    let slug = user_slug(user);
     if user.is_ascii() {
-        slug
+        user_slug(user)
     } else {
         let nfc: String = user.nfc().collect();
-        format!("{slug}-{}", short_hash(&nfc))
+        format!("{}-{}", user_slug(&nfc), short_hash(&nfc))
     }
 }
 
@@ -2094,6 +2094,16 @@ mod tests {
         // 濁点が分かれた形（NFD）でも、同じ人は同じ名前空間
         assert_eq!(user_namespace("が"), "docs+/user-e3b219");
         assert_eq!(user_namespace("か\u{3099}"), "docs+/user-e3b219");
+    }
+
+    /// 合成形と分解形で slug が変わらない（`é` は slug で落ちるが `e` + 結合文字は `e` が残る、を避ける）
+    #[test]
+    fn nfd_and_nfc_user_names_share_namespace() {
+        assert_eq!(user_namespace("Jose\u{301}"), user_namespace("José"));
+        assert!(user_namespace("José").starts_with("docs+/Jos-"));
+        assert_eq!(user_namespace("か\u{3099}"), user_namespace("が"));
+        // 記録のファイル名の slug は NFC にそろえない
+        assert_eq!(user_slug("Moto Chi/寺"), "Moto-Chi");
     }
 
     #[test]
