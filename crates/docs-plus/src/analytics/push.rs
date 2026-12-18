@@ -161,11 +161,27 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "user interactivity has been disabled",
     ]) {
         "資格情報が保存されていません。git push を一度手で実行して保存してください"
+    } else if !e.contains("remote:")
+        && has(&[
+            // 自分の側のファイルを書けない失敗。io::Error の文言（`入出力に失敗しました: Permission denied (os error 13)`）と、
+            // git が .git に書けないときの文言。どれも「permission」「denied」を含むが、権限・認証ではない
+            // （リモートが同じ語を出すときは `remote:` の行なので除く）
+            "入出力に失敗しました",
+            "os error 13",
+            "insufficient permission",
+            "unable to create '",
+        ])
+    {
+        "ローカルのファイルを書けませんでした（.git・状態フォルダの書き込み権限と、別の git の実行を確かめてください）"
     } else if has(&[
         // 認証が通らない（ssh の鍵・ホストの鍵、https のトークンや保存された資格情報）。権限・ブランチ保護とは
         // 次の手順が違う（鍵や資格情報を直す）ので分ける。GitHub の権限の拒否（`Permission to o/r denied`・403）は
-        // ここに入れない（`permission denied (` は ssh の認証の失敗だけが出す）
-        "permission denied (",
+        // ここに入れない。ssh の認証の失敗は `Permission denied (publickey,password).` のように方式を括弧で付けるので、
+        // 括弧の中の語まで見る（`Permission denied (os error 13)` のような io::Error は認証ではない）
+        "permission denied (publickey",
+        "permission denied (password",
+        "permission denied (keyboard-interactive",
+        "permission denied (gssapi",
         "authentication failed",
         "host key verification failed",
         "invalid username or password",
@@ -711,6 +727,29 @@ mod tests {
             "Host key verification failed.",
             "git@github.com: Permission denied (publickey).\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。ssh なら鍵を ssh-agent に登録し（ssh-add）、",
             "remote: Invalid username or password.",
+        ] {
+            assert_eq!(c(e), AUTH, "{e}");
+        }
+        // ローカルの書き込みの失敗（io::Error・git が .git に書けない）は、認証でも権限・ブランチ保護でもない
+        // （直す場所が違う: 鍵や管理者への依頼ではなく、自分の .git の権限）
+        const LOCAL: &str = "ローカルのファイルを書けませんでした（.git・状態フォルダの書き込み権限と、別の git の実行を確かめてください）";
+        for e in [
+            "入出力に失敗しました: Permission denied (os error 13)",
+            "error: insufficient permission for adding an object to repository database .git/objects",
+            "fatal: Unable to create 'C:/r/.git/refs/heads/docs-plus-analytics.lock': Permission denied",
+            "main への push に失敗しました: error: insufficient permission for adding an object to repository database .git/objects\nfatal: failed to write commit object",
+        ] {
+            assert_eq!(c(e), LOCAL, "{e}");
+        }
+        // リモートが出す同じ語は、ローカルではなく権限（remote: の行）
+        assert!(
+            c("remote: error: insufficient permission for adding an object to repository database ./objects")
+                .contains("権限")
+        );
+        // ssh の認証の失敗は、どの方式でも認証
+        for e in [
+            "user@host: Permission denied (publickey,password).",
+            "user@host: Permission denied (keyboard-interactive).",
         ] {
             assert_eq!(c(e), AUTH, "{e}");
         }
