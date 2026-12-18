@@ -227,7 +227,7 @@ pub fn classify_push_error(error: &str) -> &'static str {
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
 /// NothingToPush は「main に全部ある」ので、状態（last_outcome・last_error）だけ ok にして、前の失敗を消す。
 /// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
-/// NotDue になり、SEARCH_ANALYTICS 4.6 の「前回の push から 1 時間」より送るのが遅れる。
+/// NotDue になり、設計の「前回の push から 1 時間」より送るのが遅れる。
 /// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
@@ -751,6 +751,8 @@ mod tests {
         const LOCAL: &str = "ローカルのファイルを書けませんでした（.git・状態フォルダの書き込み権限と、別の git の実行を確かめてください）";
         for e in [
             "入出力に失敗しました: Permission denied (os error 13)",
+            // Windows では OS の言語で出る（日本語の環境では os error 5）
+            "入出力に失敗しました: アクセスが拒否されました。 (os error 5)",
             "error: insufficient permission for adding an object to repository database .git/objects",
             "fatal: Unable to create 'C:/r/.git/refs/heads/docs-plus-analytics.lock': Permission denied",
             "main への push に失敗しました: error: insufficient permission for adding an object to repository database .git/objects\nfatal: failed to write commit object",

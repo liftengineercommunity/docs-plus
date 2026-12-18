@@ -403,8 +403,22 @@ mod tests {
     #[test]
     fn unpushed_is_null_for_names_that_push_refuses() {
         // push しない名前（ASCII 以外・unknown）は、main の自分のファイルが書かれない。
-        // `山田 taro` は taro.json、`山田太郎` は user.json に落ちるので、別の人のファイルと比べて少なく数えてしまう
-        for name in ["山田 taro", "山田太郎", "unknown"] {
+        // `山田 taro` は taro.json に落ちるので、同じ名前の別の人（taro）のファイルと比べてしまう。
+        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、0 件と数えてしまっていた
+        let shared = repo();
+        git(&shared.clone, &["config", "user.name", "taro"]);
+        let taro = open(&shared);
+        record(&taro, &["ops/release.md", "ops/oncall.md"]);
+        assert!(matches!(push(&taro, NOW), PushOutcome::Pushed { .. }));
+        git(&shared.clone, &["config", "user.name", "山田 taro"]);
+        let dp = open(&shared);
+        assert_eq!(dp.cfg.user, "山田 taro");
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+        // 近い入力: ASCII の名前（taro）は今までどおり数える
+        git(&shared.clone, &["config", "user.name", "taro"]);
+        assert_eq!(open(&shared).analytics_status_at(NOW).unpushed, Some(0));
+        // ほかの push しない名前も null
+        for name in ["山田太郎", "unknown"] {
             let repo = repo();
             git(&repo.clone, &["config", "user.name", name]);
             repo.push_from_other(

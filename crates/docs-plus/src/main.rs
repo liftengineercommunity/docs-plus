@@ -181,6 +181,10 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     };
     let last = a.last_push_at.as_deref().unwrap_or("なし");
     match a.last_push_status {
+        // 一度も送れていないのに ok なのは、送るものが無かったとき（status.rs の last_push_at を参照）
+        "ok" if a.last_push_at.is_none() => vec![format!(
+            "検索の記録: 送る記録はありませんでした（最後に push: なし / {unpushed}）"
+        )],
         "ok" => vec![format!(
             "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
         )],
@@ -624,6 +628,15 @@ mod tests {
         assert!(lines[0].contains("push 成功"), "{lines:?}");
         assert!(lines[0].contains("2026-12-11T12:00:00Z"), "{lines:?}");
         assert!(lines[0].contains("未 push 0 件"), "{lines:?}");
+    }
+
+    #[test]
+    fn analytics_lines_ok_without_any_push_says_nothing_to_send() {
+        let a = status("ok");
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("push 成功"), "{lines:?}");
+        assert!(lines[0].contains("送る記録はありませんでした"), "{lines:?}");
     }
 
     #[test]
