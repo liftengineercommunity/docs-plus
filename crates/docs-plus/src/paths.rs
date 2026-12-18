@@ -96,7 +96,7 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
     for seg in path.split('/') {
         if is_dot_git_alias(seg) {
             return bad(format!(
-                "`{seg}` は git が `.git` の別名とみなす名前なので、フォルダ名・ファイル名に\
+                "`{seg}` は git が `.git` とみなす名前（`.git` の別名）なので、フォルダ名・ファイル名に\
                  使えません。名前を変えてください"
             ));
         }
@@ -123,24 +123,30 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
 /// `\` と制御文字は、どちらの呼び出し側も別の検査で断るので含めない。
 pub(crate) const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
-/// （`.GIT`・`.git.` など）は [`validate_doc_path`] が既に断るので、それ以外の次の 2 つ。
-/// 範囲は git の `verify_path`（`is_ntfs_dotgit`・`is_hfs_dotgit`）に合わせ、git 2.55.0.windows.5 と
-/// 2.43.0（Linux）で 1 つずつ確かめた。
-/// - `git~1`（NTFS の短縮名。大文字小文字は問わず、後ろに `.` と空白だけが続いてもよい）。
-///   `core.protectNTFS` は git 2.24.1 から全 OS で既定オン
-/// - HFS+ が無視する文字（[`HFS_IGNORABLE_CHARS`]）を除くと `.git` になる名前（`\u{200C}.git` など。
-///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オン
-fn is_dot_git_alias(seg: &str) -> bool {
-    let ntfs_short = seg
-        .get(..5)
-        .is_some_and(|head| head.eq_ignore_ascii_case("git~1"))
-        && seg[5..].chars().all(|c| c == '.' || c == ' ');
-    let hfs: String = seg
+/// パスの区切り 1 つを、git が `.git` の別名とみなすか。文書パスの検証（[`validate_writable_doc_path`]）と
+/// ツリーの書き換え（`git.rs` の `edit_tree`）が使う。範囲は git の `verify_path`
+/// （`is_ntfs_dotgit`・`is_hfs_dotgit`）に合わせ、git 2.55.0.windows.5 と 2.43.0（Linux）で 1 つずつ確かめた。
+/// - NTFS の名前: `.git` と短縮名 `git~1`。大文字小文字は問わず、`:` 以降（代替データストリーム）と、
+///   末尾の `.` と空白は無視する。`core.protectNTFS` は git 2.24.1 から全 OS で既定オン
+/// - HFS+ の名前: 無視される文字（[`HFS_IGNORABLE_CHARS`]）を除くと `.git` になる名前（`\u{200C}.git` など。
+///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オンだが、`git fsck` は OS を問わず
+///   `hasDotgit` とするので、受け取る側が fsck していると push が断られる。そのため OS を問わず断る
+///
+/// `git~1` に見えない文字を挟んだ名前（`\u{200C}git~1`）は、git が受け付けるので断らない。
+pub(crate) fn is_dot_git_alias(part: &str) -> bool {
+    let ntfs = part
+        .split(':')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(['.', ' ']);
+    if ntfs.eq_ignore_ascii_case(".git") || ntfs.eq_ignore_ascii_case("git~1") {
+        return true;
+    }
+    let hfs: String = part
         .chars()
         .filter(|c| !HFS_IGNORABLE_CHARS.contains(c))
         .collect();
-    ntfs_short || hfs.eq_ignore_ascii_case(".git")
+    hfs.eq_ignore_ascii_case(".git")
 }
 
 /// HFS+ がファイル名の比較で無視する文字（git の `next_hfs_char` と同じもの）。

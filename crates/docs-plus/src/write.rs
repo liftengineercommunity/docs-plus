@@ -3367,7 +3367,12 @@ mod tests {
             other => other.unwrap_err(),
         };
         assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
-        assert!(e.message.contains("ツリーに入れられないパス"), "{e:?}");
+        // edit_tree に届く前の文書パスの検証が、理由と次の手順（delete して別のパスで add）を出して断る
+        assert!(
+            e.message.contains("git が `.git` とみなす名前")
+                && e.message.contains("delete してから"),
+            "{e:?}"
+        );
 
         // その文書の delete
         let branch = delete("git~1/x.md").branch.unwrap();
