@@ -26,7 +26,7 @@ use serde::Deserialize;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
-use crate::git::Git;
+use crate::git::{Git, is_dotgit_name};
 use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
@@ -113,10 +113,9 @@ pub struct Config {
 /// git for Windows はこうしたフォルダの中の文書を取り出せず、上付き数字の予約名のほかは書き込みも
 /// 全部 `invalid path` で失敗する。設定はチームで共有するので、どの OS でも断る。
 ///
-/// git がどの OS でも index に入れない名前（空の区切り・`.git` とその別名）と、`.` で始まる区切りも
-/// 断る（#76）。前者は書き込みが全部 `invalid path` で失敗する。後者は、文書のパスに `.` で始まる
-/// フォルダ（`.git`・`.docs-plus` など）を含めない SPEC 5.8 の規則に、文書フォルダもそろえたもの。
-/// 範囲は #73 の文書のパスの検証（`paths::validate_writable_doc_path`）と同じ。
+/// 次も断る。空の区切り、`.git` とその別名（書き込みの `edit_tree` が断るものと同じ範囲）、
+/// 先頭の区切りが `.docs-plus`（docs+ 自身の置き場所）。`.` で始まる区切りは、`.github/docs` のように
+/// 使われているので、これらを除いて断らない。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let trimmed = dir.trim();
     let d = trimmed.trim_matches('/').to_string();
@@ -157,16 +156,17 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
             "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {shown}"
         )));
     }
+    // 入れ子の `docs/.docs-plus` は断らない。docs+ の記録の置き場所はリポジトリ直下の `.docs-plus` だけ
+    if d.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(".docs-plus"))
+    {
+        return Err(Error::invalid(format!(
+            "文書フォルダに docs+ 自身の置き場所 `.docs-plus` は使えません。名前を変えてください: {shown}"
+        )));
+    }
     for seg in d.split('/') {
-        // `.git`・`.GIT`・`.git.` などの `.git` の別名も、ここで断る
-        if seg.starts_with('.') {
-            return Err(Error::invalid(format!(
-                "文書フォルダに `.` で始まるフォルダ名は使えません（`{seg}`。`.git`・`.docs-plus` のような \
-                 `.` で始まるフォルダは文書の置き場所にしないので、名前を変えてください）: {shown}",
-                seg = escape_hidden(seg)
-            )));
-        }
-        if is_dot_git_alias(seg) {
+        if is_dotgit_name(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
                  名前を変えてください）: {shown}",
@@ -213,34 +213,6 @@ fn escape_hidden(s: &str) -> String {
         })
         .collect()
 }
-
-/// パスの区切り 1 つを、git が `.git` の別名とみなして index に入れないか。`.` で始まる別名
-/// （`.GIT`・`.git.` など）は `clean_dir` が `.` で始まる区切りとして断るので、それ以外の次の 2 つ。
-/// - `git~1`（NTFS の短縮名。大文字小文字は問わず、後ろに `.` と空白だけが続いてもよい）。
-///   `core.protectNTFS` は git 2.24.1 から全 OS で既定オン
-/// - HFS+ が無視する文字（[`HFS_IGNORABLE_CHARS`]）を除くと `.git` になる名前（`\u{200C}.git` など。
-///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オン
-///
-/// 文書のパスに使う判定（#73 が `paths.rs` に足す `is_dot_git_alias`）と同じ中身。#73 はまだ
-/// マージされていない別ブランチなので、`paths.rs` に触らずここに置いた。両方がマージされたら 1 つにまとめる。
-fn is_dot_git_alias(seg: &str) -> bool {
-    let ntfs_short = seg
-        .get(..5)
-        .is_some_and(|head| head.eq_ignore_ascii_case("git~1"))
-        && seg[5..].chars().all(|c| c == '.' || c == ' ');
-    let hfs: String = seg
-        .chars()
-        .filter(|c| !HFS_IGNORABLE_CHARS.contains(c))
-        .collect();
-    ntfs_short || hfs.eq_ignore_ascii_case(".git")
-}
-
-/// HFS+ がファイル名の比較で無視する文字（git の `next_hfs_char` と同じもの）。
-/// #73 の `paths::HFS_IGNORABLE_CHARS` と同じ。
-const HFS_IGNORABLE_CHARS: [char; 16] = [
-    '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
-    '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
-];
 
 /// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
 /// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
@@ -789,26 +761,23 @@ mod tests {
         }
     }
 
-    /// 文書フォルダが git の拒む名前（空の区切り・`.git` とその別名）か `.` で始まるフォルダなら、
-    /// 設定の読み込みで断る（#76。git の拒む名前では書き込みが全部 `invalid path` で失敗する）。
-    /// 弾くもの・通すものは、Windows 11・git 2.55.0.windows.5 の `git update-index` が
-    /// 拒むか受け付けるかを確かめたもの（HFS+ の別名は `core.protectHFS=true` のとき拒む）
+    /// 文書フォルダが git の拒む名前（空の区切り・`.git` とその別名）か先頭が `.docs-plus` なら、
+    /// 設定の読み込みで断る。`.` で始まるだけのフォルダ（`.github/docs` など）は使える
     #[test]
-    fn rejects_docs_dir_git_rejects_or_hidden() {
+    fn rejects_docs_dir_git_rejects_or_docs_plus_dir() {
         const EMPTY: &str = "空のフォルダ名";
-        const DOT: &str = "`.` で始まるフォルダ名";
+        const OWN: &str = "`.docs-plus`";
         const ALIAS: &str = "`.git` の別名";
         let bad = [
             ("a//b", EMPTY),
             ("docs///x", EMPTY),
             ("a//b/", EMPTY),
-            (".git", DOT),
-            ("docs/.GIT", DOT),
-            (".git.", DOT),
-            (".git /x", DOT),
-            (".docs-plus", DOT),
-            (".docs", DOT),
-            ("docs/.hidden", DOT),
+            (".git", ALIAS),
+            ("docs/.GIT", ALIAS),
+            (".git.", ALIAS),
+            (".git /x", ALIAS),
+            (".docs-plus", OWN),
+            (".DOCS-PLUS/x", OWN),
             ("git~1", ALIAS),
             ("GIT~1", ALIAS),
             ("docs/git~1", ALIAS),
@@ -816,6 +785,9 @@ mod tests {
             ("git~1 /x", ALIAS),
             ("\u{200c}.git", ALIAS),
             ("docs/\u{feff}.GIT\u{200d}", ALIAS),
+            ("\u{200c}git~1", ALIAS),
+            ("git\u{200c}~1", ALIAS),
+            ("docs/GIT~1\u{feff}", ALIAS),
         ];
         for (dir, why) in bad {
             let shown = escape_hidden(dir);
@@ -879,7 +851,10 @@ mod tests {
             "docs.d/x",
             "\u{200c}.gitx",
             "\u{200b}git",
-            "\u{200c}git~1",
+            ".github/docs",
+            ".docs",
+            "docs/.hidden",
+            "docs/.docs-plus",
         ] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, dir, "{dir:?}");
         }

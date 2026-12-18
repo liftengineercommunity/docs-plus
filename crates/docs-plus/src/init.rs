@@ -680,14 +680,18 @@ mod tests {
         }
     }
 
-    /// `--docs-dir` が git の拒む名前か `.` で始まるフォルダなら、設定ファイルを作る前に断る（#76）
+    /// `--docs-dir` が git の拒む名前か先頭が `.docs-plus` なら、設定ファイルを作る前に断る
     #[test]
-    fn rejects_docs_dir_option_git_rejects_or_hidden() {
+    fn rejects_docs_dir_option_git_rejects_or_docs_plus_dir() {
         for (dir, why) in [
             ("a//b", "空のフォルダ名"),
-            (".git", "`.` で始まるフォルダ名"),
-            (".docs-plus", "`.` で始まるフォルダ名"),
+            (".git", "`.git` の別名"),
+            (".GIT.", "`.git` の別名"),
+            (".docs-plus", "`.docs-plus`"),
             ("git~1", "`.git` の別名"),
+            ("\u{200c}git~1", "`.git` の別名"),
+            ("git\u{200c}~1", "`.git` の別名"),
+            ("docs/GIT~1\u{feff}", "`.git` の別名"),
         ] {
             let bad = TestRepo::new();
             let e = run(&Overrides {
