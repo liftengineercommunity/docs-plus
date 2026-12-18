@@ -445,6 +445,16 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     outcome
 }
 
+/// 利用者名を直す案内に添える。ローカルの記録は今の利用者名のファイルしか読まないので、
+/// 直す前の記録は、直したあとの名前では送られない。ファイルを新しい名前へ移さないのは、
+/// 新しい名前が同じ人のものとは限らず（大文字小文字の衝突の相手は別の人のことがある）、移すと別の人の記録と混ざるため
+fn old_name_records_note(user: &str) -> String {
+    format!(
+        "名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの {} に残りますが、新しい名前では読まれず、送られません",
+        user_file(user)
+    )
+}
+
 /// 利用者名のせいで、記録を main に push しない理由（push できる名前なら None）。
 /// push と、status の未 push の数え方（`count_unpushed`）が同じ名前の扱いになるよう、ここだけに置く
 /// （push しない名前の main のファイルは、別の人のものか、書かれていないので、比べても意味が無い）。
@@ -453,17 +463,18 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     // 理由は分けて出す（日本語だけの名前は既定値ではない）。文頭は固定の文言にし、利用者名は後ろに置く
     // （status で理由を分類するときに文頭で見分けられ、名前に何が入っていても分類がずれないように）
     if user == "unknown" {
-        return Some(
+        return Some(format!(
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
-             config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
-                .to_string(),
-        );
+             config.local.toml の [user] name か git の user.name を設定してください。{}",
+            old_name_records_note(user)
+        ));
     }
     if crate::write::escape_ref_part(user).is_empty() {
         return Some(format!(
             "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません\
              （こうした名前の人どうしで記録が混ざるため）。利用者名: {user:?}。\
-             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{}",
+            old_name_records_note(user)
         ));
     }
     // ファイル名にするときに ASCII 以外の文字（日本語など）は落ちるので、`山田 taro` と `佐藤 taro` が
@@ -472,7 +483,8 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
         return Some(format!(
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: {user:?}。\
-             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。{}",
+            old_name_records_note(user)
         ));
     }
     None
@@ -517,8 +529,9 @@ pub(super) fn read_main_own_log(cfg: &Config) -> Result<MainOwnLog> {
             format!(
                 "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
                  同じ人なら利用者名（user）の大文字小文字を main にあるファイルの名前にそろえ、\
-                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）",
-                other.path
+                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）。{}",
+                other.path,
+                old_name_records_note(&cfg.user)
             ),
         ));
     }
@@ -1217,7 +1230,8 @@ mod push_tests {
         assert!(
             matches!(out, PushOutcome::Failed(ref m)
                 if m.contains("大文字小文字") && m.contains("test-user.json")
-                    && m.contains("同じ人なら") && m.contains("別の人なら")),
+                    && m.contains("同じ人なら") && m.contains("別の人なら")
+                    && m.ends_with("名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの Test-User.json に残りますが、新しい名前では読まれず、送られません")),
             "{out:?}"
         );
         assert_eq!(origin_head(&repo), head);
@@ -1262,6 +1276,8 @@ mod push_tests {
         assert_eq!(origin_head(&repo), head, "{name}");
         let saved = load_push_state(&dp.cfg.state_dir().unwrap());
         assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
+        // status に出る保存された理由は、長さの上限で切れておらず、末尾の案内まで読める
+        assert_eq!(saved.last_error.as_deref(), Some(reason.as_str()), "{name}");
         reason
     }
 
@@ -1270,6 +1286,12 @@ mod push_tests {
         let m = skipped_push_reason("unknown");
         assert!(m.starts_with("利用者名が既定値"), "{m}");
         assert!(m.contains("\"unknown\""), "{m}");
+        assert_eq!(
+            m,
+            "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
+             config.local.toml の [user] name か git の user.name を設定してください。\
+             名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの unknown.json に残りますが、新しい名前では読まれず、送られません"
+        );
     }
 
     #[test]
@@ -1296,7 +1318,8 @@ mod push_tests {
             skipped_push_reason("山田 taro"),
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: \"山田 taro\"。\
-             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
+             config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。\
+             名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの taro.json に残りますが、新しい名前では読まれず、送られません"
         );
         // ASCII だけの名前は、これまでどおり送る
         let repo = repo();
