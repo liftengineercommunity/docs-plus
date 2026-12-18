@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::app::{DocsPlus, iso8601};
 use crate::config::{Config, REMOTE};
@@ -109,11 +110,13 @@ const ERROR_MAX_CHARS: usize = 300;
 pub fn sanitize_push_error(raw: &str) -> String {
     let out = redact_url_credentials(raw);
     // リモートのフックの出力は CR や端末の制御（ESC など）をそのまま含むことがあるので、
-    // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）
+    // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）。
+    // 書式文字（Cf）は取り除く。U+202E などは見えないまま表示の向きを入れ替え、実際と違う理由に見せられる
     let lines: Vec<String> = out
         .split(['\n', '\r'])
         .map(|l| {
             l.chars()
+                .filter(|&c| get_general_category(c) != GeneralCategory::Format)
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect::<String>()
                 .trim()
@@ -713,6 +716,23 @@ mod tests {
             e,
             "remote: a / remote: b [31mred [0m / To ../origin.git / ! [remote rejected]"
         );
+        assert_eq!(sanitize_push_error(&e), e);
+    }
+
+    #[test]
+    fn failure_reason_has_no_bidi_format_chars() {
+        // 向きを変える文字（U+202A〜202E・2066〜2069・200E・200F）は取り除かれ、日本語と全角の記号は残る
+        let bidi = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}";
+        let e = sanitize_push_error(&format!("拒否{bidi}されました（権限）：ＮＧ！"));
+        assert_eq!(e, "拒否されました（権限）：ＮＧ！");
+        for c in bidi.chars() {
+            assert_eq!(
+                sanitize_push_error(&format!("a{c}b")),
+                "ab",
+                "{:x}",
+                c as u32
+            );
+        }
         assert_eq!(sanitize_push_error(&e), e);
     }
 
