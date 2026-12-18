@@ -149,6 +149,7 @@ impl UserLog {
                 .entry(query.clone())
                 .or_default()
                 .insert(path.clone()),
+            Event::Zero { query } => a.zero.insert(query.clone()),
         }
     }
 

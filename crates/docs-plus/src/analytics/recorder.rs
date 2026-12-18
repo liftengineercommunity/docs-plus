@@ -1,4 +1,4 @@
-//! 記録の入口（`record_events`・`record_get`）と、ロックを持つ人が保留分を書く関数。
+//! 記録の入口（`record_events`・`record_get`・`record_zero`）と、ロックを持つ人が保留分を書く関数。
 //!
 //! 入口は `Err` を返さず `RecordOutcome` にする。失敗は `tracing::warn!`（stderr）に出す。
 //! 記録のロックは `RECORD_LOCK_WAIT` だけ待ち、取れなければプロセス内の保留に残す。
@@ -8,7 +8,10 @@ use crate::docs::{GetParams, GetResult};
 use crate::error::{Error, Result};
 use crate::write::WriteLock;
 
+use crate::search::{SearchParams, SearchResult};
+
 use super::day::{day_index, day_key};
+use super::link::query_key;
 use super::log::UserLog;
 use super::store::{is_broken_log_error, read_local, write_local};
 use super::{Actor, Event, KEEP_DAYS, Pending, RECORD_LOCK_WAIT};
@@ -145,6 +148,30 @@ impl DocsPlus {
             return RecordOutcome::Unchanged;
         }
         self.record_events(actor, events, now_ms)
+    }
+
+    /// 検索が 0 件だったとき、その検索語を `zero` に記録する（保存してよい語だけ。`query_key`）。
+    /// タグ・フォルダ・ラベルで絞った検索と、ページ送りの先が空なだけの検索は、語そのものの
+    /// 文書が無いとは言えないので記録しない。
+    pub fn record_zero(
+        &self,
+        actor: Actor,
+        p: &SearchParams,
+        r: &SearchResult,
+        now_ms: i64,
+    ) -> RecordOutcome {
+        if !self.cfg.analytics {
+            return RecordOutcome::Disabled;
+        }
+        let narrowed =
+            !p.filters.tags.is_empty() || p.filters.folder.is_some() || !r.labels.is_empty();
+        if !r.hits.is_empty() || r.offset > 0 || narrowed {
+            return RecordOutcome::Unchanged;
+        }
+        match query_key(&p.query) {
+            Some(query) => self.record_events(actor, vec![Event::Zero { query }], now_ms),
+            None => RecordOutcome::Unchanged,
+        }
     }
 
     /// 保留分を全部ローカルの記録に書く。呼び出し側が `WriteLock` を持っていること。
@@ -895,6 +922,112 @@ mod tests {
         let (p, g) = get(&dp, &["spec/payment-errors.md"], None);
         dp.record_get(Actor::Ai, &p, &g, NOW + 2000);
         assert_eq!(day_json(&repo, "ai")["search_open"], serde_json::json!({}));
+    }
+
+    fn zero_search(
+        dp: &DocsPlus,
+        actor: Actor,
+        p: crate::search::SearchParams,
+        now_ms: i64,
+    ) -> RecordOutcome {
+        let r = search_with(dp, p.clone(), now_ms);
+        dp.record_zero(actor, &p, &r, now_ms)
+    }
+
+    fn query(q: &str) -> crate::search::SearchParams {
+        crate::search::SearchParams {
+            query: q.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zero_hit_search_records_the_normalized_query_for_each_actor() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        assert!(matches!(
+            zero_search(&dp, Actor::Human, query("展開 カナリア"), NOW),
+            RecordOutcome::Written(_)
+        ));
+        assert!(matches!(
+            zero_search(&dp, Actor::Ai, query("存在しない"), NOW + 1000),
+            RecordOutcome::Written(_)
+        ));
+        assert_eq!(
+            day_json(&repo, "human")["zero"],
+            serde_json::json!(["カナリア 展開"])
+        );
+        assert_eq!(
+            day_json(&repo, "ai")["zero"],
+            serde_json::json!(["存在しない"])
+        );
+        // 同じ語を語順・空白を変えて探し直しても、同じ日に 1 つのまま（書くものが無い）
+        assert_eq!(
+            zero_search(&dp, Actor::Human, query("カナリア　展開"), NOW + 2000),
+            RecordOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn searches_that_are_not_gaps_or_not_savable_record_nothing() {
+        let repo = spec_repo();
+        let dp = open(&repo);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let with = |f: crate::search::Filters| crate::search::SearchParams {
+            query: "カナリア".into(),
+            filters: f,
+            ..Default::default()
+        };
+        let cases = [
+            // 当たる検索
+            query("決済 エラー"),
+            // 絞り込みのせいで 0 件になりうる検索
+            with(crate::search::Filters {
+                tags: vec!["ops".into()],
+                ..Default::default()
+            }),
+            with(crate::search::Filters {
+                folder: Some("ops".into()),
+                ..Default::default()
+            }),
+            query("[ops] カナリア"),
+            // ページ送りの先が空なだけの検索
+            with(crate::search::Filters {
+                offset: Some(5),
+                ..Default::default()
+            }),
+            // 保存できない語
+            query(&token),
+            query(&format!("カナリア {token}")),
+            query("[ops]"),
+            query("   "),
+            query(&"あ".repeat(65)),
+        ];
+        for p in cases {
+            assert_eq!(
+                zero_search(&dp, Actor::Ai, p.clone(), NOW),
+                RecordOutcome::Unchanged,
+                "{p:?}"
+            );
+        }
+        assert_eq!(tip(&repo), None);
+    }
+
+    #[test]
+    fn zero_hit_search_is_not_recorded_on_opt_out() {
+        let repo = spec_repo();
+        std::fs::create_dir_all(repo.clone.join(".docs-plus")).unwrap();
+        std::fs::write(
+            repo.clone.join(crate::config::LOCAL_CONFIG_FILE),
+            "[user]\nanalytics = false\n",
+        )
+        .unwrap();
+        let dp = open(&repo);
+        assert_eq!(
+            zero_search(&dp, Actor::Human, query("カナリア"), NOW),
+            RecordOutcome::Disabled
+        );
+        assert_eq!(tip(&repo), None);
     }
 
     #[test]

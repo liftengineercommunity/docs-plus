@@ -14,6 +14,7 @@ use super::day::day_index;
 use super::push::{
     PushState, read_main_own_log, read_push_state, sanitize_push_error, user_push_refusal,
 };
+use super::signals::ZeroQuery;
 use super::store::read_local;
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +40,10 @@ pub struct AnalyticsStatus {
     /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・push が動いている間・opt-out）は null。
     /// push が動いている間と opt-out のほかは、数えられない理由が `warnings` に出る。
     pub unpushed: Option<usize>,
+    /// 直近 30 日で 0 件だった語のうち、2 人日以上のもの（人日の多い順に最大 20 件。全員分と自分の
+    /// ローカルの記録から数える）。探されているのに書かれていない知識の候補。opt-out のときと無いときは出さない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub zero_queries: Vec<ZeroQuery>,
     /// 状態を読めない・件数を数えられないなどの理由（1 件 1 行）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -64,6 +69,7 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
         last_attempt_at: s.last_attempt_at_ms.map(iso8601),
         pushing: false,
         unpushed: None,
+        zero_queries: Vec::new(),
         warnings: Vec::new(),
     }
 }
@@ -140,9 +146,9 @@ impl DocsPlus {
             }
         }
         if self.cfg.analytics {
-            // 順位の表を作って、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
+            // 順位の表を作って、0 件だった語と、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
             // 読み直す。キャッシュが当たれば git は 3 回まで。ツリー ID に 2 回・ローカルの先頭に 1 回）。
-            let _ = self.ranking_signals(now_ms);
+            st.zero_queries = self.ranking_signals(now_ms).zero_queries();
             warnings.extend(self.analytics_warnings().iter().map(|w| one_line(w)));
         }
         // 理由には git の出力などが入るので、push の失敗の理由と同じ整え方で 1 行にする
@@ -675,6 +681,51 @@ mod tests {
         assert!(v["warnings"][0].as_str().unwrap().contains("bob.json"));
     }
 
+    fn zero_json(user: &str, queries: &[&str]) -> String {
+        let mut l = UserLog::new(user);
+        for q in queries {
+            l.add(
+                &crate::analytics::day::day_key(day_index(NOW) - 1),
+                Actor::Human,
+                &Event::Zero { query: (*q).into() },
+            );
+        }
+        l.to_json()
+    }
+
+    #[test]
+    fn zero_queries_count_team_and_own_local_records() {
+        let repo = repo();
+        repo.commit_files(
+            &[(
+                ".docs-plus/analytics/alice.json",
+                &zero_json("alice", &["カナリア", "ひとり"]),
+            )],
+            "alice",
+        );
+        let mut dp = open(&repo);
+        // 自分のまだ push していない記録も数える。alice と別の人・別の日に探した「カナリア」で 2 人日になる
+        let out = dp.record_events(
+            Actor::Human,
+            vec![Event::Zero {
+                query: "カナリア".into(),
+            }],
+            NOW,
+        );
+        assert!(
+            matches!(out, super::super::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+        let v = serde_json::to_value(dp.analytics_status_at(NOW)).unwrap();
+        assert_eq!(
+            v["zero_queries"],
+            serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
+        );
+        // opt-out では出さない
+        dp.cfg.analytics = false;
+        assert!(dp.analytics_status_at(NOW).zero_queries.is_empty());
+    }
+
     #[test]
     fn warnings_empty_without_issues_and_on_opt_out() {
         let repo = repo();
@@ -703,5 +754,6 @@ mod tests {
         assert_eq!(v["unpushed"], 0);
         assert_eq!(v["pushing"], false);
         assert!(v.get("warnings").is_none());
+        assert!(v.get("zero_queries").is_none());
     }
 }

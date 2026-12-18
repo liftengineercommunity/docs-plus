@@ -200,8 +200,32 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
             _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
         }
     };
+    if !a.zero_queries.is_empty() {
+        lines.push("探されているのに 0 件だった語（直近 30 日・2 人日以上）:".to_string());
+        lines.extend(a.zero_queries.iter().map(|z| {
+            format!(
+                "  {}（{} 人日）",
+                docs_plus::analytics::status::one_line(&z.query),
+                z.person_days
+            )
+        }));
+    }
     lines.extend(a.warnings.iter().map(|w| format!("  警告: {w}")));
     lines
+}
+
+/// 記録の結果を片づける。ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
+/// 失敗しても検索・閲覧の結果と終了コードは変えない。CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
+fn settle_record(dp: &DocsPlus, outcome: docs_plus::analytics::recorder::RecordOutcome, now: i64) {
+    use docs_plus::analytics::recorder::RecordOutcome;
+    let outcome = if outcome == RecordOutcome::Deferred {
+        dp.flush_pending(std::time::Duration::from_secs(10), now)
+    } else {
+        outcome
+    };
+    if let RecordOutcome::Failed(msg) = outcome {
+        eprintln!("docs+: 検索の記録に失敗しました: {msg}");
+    }
 }
 
 /// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
@@ -311,6 +335,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("（続きは --offset {next}）");
                 }
             }
+            // 0 件だった語の記録。結果を出したあとに書く。0 件でない検索は何も書かないので、
+            // 記録の push の終わりは待たない（ロックが取れなければ settle_record が待つ）。
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let now = docs_plus::state::now_ms();
+            settle_record(
+                &dp,
+                dp.record_zero(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::List {
             filters,
@@ -379,21 +412,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            // 開いた文書の記録。失敗しても get の結果・終了コードは変えない。
-            // 結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
-            // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
-            // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
+            // 開いた文書の記録。結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
             // lazy fetch が別スレッドで始めた記録の push がロックを持っていると、記録が保留になったまま
             // 終わってしまうので、先に push が終わるのを待つ（結果はもう出してある）。
             dp.wait_background_push();
             let now = docs_plus::state::now_ms();
-            let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
-            if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
-                outcome = dp.flush_pending(std::time::Duration::from_secs(10), now);
-            }
-            if let docs_plus::analytics::recorder::RecordOutcome::Failed(msg) = outcome {
-                eprintln!("docs+: 検索の記録に失敗しました: {msg}");
-            }
+            settle_record(
+                &dp,
+                dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::Status { json: as_json } => {
             let (s, as_of) = dp.status()?;
@@ -611,6 +639,7 @@ mod tests {
             last_attempt_at: None,
             pushing: false,
             unpushed: Some(0),
+            zero_queries: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -739,5 +768,35 @@ mod tests {
                 "検索の記録: push 成功（最後に push: 2026-12-11T12:00:00Z / 未 push 件数は数えられません）"
             ]
         );
+    }
+
+    #[test]
+    fn analytics_lines_list_zero_queries_with_person_days_before_warnings() {
+        use docs_plus::analytics::signals::ZeroQuery;
+        let mut a = status("ok");
+        a.zero_queries = vec![
+            ZeroQuery {
+                query: "カナリア".into(),
+                person_days: 2.0,
+            },
+            ZeroQuery {
+                query: "夜間\u{1b}[31m".into(),
+                person_days: 2.5,
+            },
+        ];
+        a.warnings = vec!["bob.json を読めません".into()];
+        let lines = analytics_lines(&a);
+        assert_eq!(
+            lines,
+            vec![
+                "検索の記録: push 成功（最後に push: なし / 未 push 0 件）",
+                "探されているのに 0 件だった語（直近 30 日・2 人日以上）:",
+                "  カナリア（2 人日）",
+                "  夜間 [31m（2.5 人日）",
+                "  警告: bob.json を読めません",
+            ]
+        );
+        // 無ければ見出しも出さない
+        assert_eq!(analytics_lines(&status("ok")).len(), 1);
     }
 }

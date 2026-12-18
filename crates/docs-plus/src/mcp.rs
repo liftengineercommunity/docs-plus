@@ -147,7 +147,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。",
+            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、zero_queries=直近 30 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5。2 人日以上のものだけ、多い順に最大 20 件）。探されているのに書かれていない知識の候補、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。",
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -335,7 +335,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 .map_err(Into::into)
                 .and_then(|v| envelope(dp, v, Some(next)))
                 .inspect_err(|_| dp.forget_search())?;
-            dp.remember_search(&p, &r, crate::state::now_ms());
+            let now = crate::state::now_ms();
+            dp.remember_search(&p, &r, now);
+            // 失敗しても search の結果は変えない（warn ログだけ）。
+            dp.record_zero(crate::analytics::Actor::Ai, &p, &r, now);
             Ok(out)
         }
         "list" => {
@@ -403,6 +406,12 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 };
                 steps.push(format!(
                     "検索の行動の記録を main に push できていません（{class}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。{advice}"
+                ));
+            }
+            if !s.analytics.zero_queries.is_empty() {
+                steps.push(format!(
+                    "チームで繰り返し探されているのに 0 件だった語が {} 件あります（analytics.zero_queries）。関係する知見をメンバーが持っていないか聞き、文書として書くことを提案してください",
+                    s.analytics.zero_queries.len()
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -794,6 +803,68 @@ mod tests {
         assert_eq!(a["unpushed"], 0);
         let next = v["next_step"].as_str().unwrap_or("");
         assert!(!next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_lists_queries_with_no_hits_searched_by_two_people_and_hides_secrets() {
+        use crate::analytics::day::{day_index, day_key};
+        use crate::analytics::log::UserLog;
+        use crate::analytics::{Actor, Event};
+        let (repo, dp) = analytics_repo();
+        let today = day_index(crate::state::now_ms());
+        let team_log = |user: &str, queries: &[&str], ago: i64| {
+            let mut l = UserLog::new(user);
+            for q in queries {
+                l.add(
+                    &day_key(today - ago),
+                    Actor::Human,
+                    &Event::Zero { query: (*q).into() },
+                );
+            }
+            l.to_json()
+        };
+        repo.commit_files(
+            &[
+                (
+                    ".docs-plus/analytics/alice.json",
+                    &team_log("alice", &["カナリア", "ひとり"], 1),
+                ),
+                (
+                    ".docs-plus/analytics/bob.json",
+                    &team_log("bob", &["カナリア"], 2),
+                ),
+            ],
+            "team",
+        );
+        // AI が 0 件の検索をする（ひとり は alice の 1 人日と合わせて 1.5。トークンは記録しない）
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for q in ["ひとり", token.as_str()] {
+            let args = serde_json::json!({ "query": q })
+                .as_object()
+                .unwrap()
+                .clone();
+            let v = call(&dp, "search", &args).unwrap();
+            assert!(v["result"]["hits"].as_array().unwrap().is_empty());
+        }
+        dp.wait_background_push();
+        let local =
+            crate::git::testutil::git(&repo.clone, &["show", "docs-plus-analytics:Test-User.json"]);
+        assert!(local.contains("ひとり"), "{local}");
+        assert!(!local.contains(&token), "{local}");
+
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        assert_eq!(
+            v["result"]["analytics"]["zero_queries"],
+            serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
+        );
+        assert!(
+            v["next_step"]
+                .as_str()
+                .is_some_and(|n| n.contains("0 件だった語が 1 件あります")),
+            "{}",
+            v["next_step"]
+        );
+        assert!(!v.to_string().contains(&token), "{v}");
     }
 
     #[test]

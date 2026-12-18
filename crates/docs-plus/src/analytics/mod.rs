@@ -49,11 +49,20 @@ pub enum Actor {
     Ai,
 }
 
-/// 記録する行動。`Zero`（0 件の検索）は #34 で足す。
+/// 記録する行動。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Open { path: String },
-    SearchOpen { query: String, path: String },
+    Open {
+        path: String,
+    },
+    SearchOpen {
+        query: String,
+        path: String,
+    },
+    /// 結果が 0 件だった検索。`query` は保存用の正規形（`link::query_key` の結果）。
+    Zero {
+        query: String,
+    },
 }
 
 /// まだ書けていない記録（ロックが取れなかったとき）。
