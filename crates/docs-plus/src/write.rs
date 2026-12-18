@@ -2816,6 +2816,9 @@ mod tests {
             ("ops/git~1/a.md", "`.git` の別名"),
             ("GIT~1/a.md", "`.git` の別名"),
             ("\u{200c}.git/a.md", "`.git` の別名"),
+            ("\u{200c}git~1/a.md", "`.git` の別名"),
+            ("ops/git\u{200c}~1/a.md", "`.git` の別名"),
+            ("GIT~1\u{feff}/a.md", "`.git` の別名"),
             ("ops//a.md", "空のフォルダ名"),
         ] {
             let e = dp.add_doc(add(path, "git が扱えない名前")).unwrap_err();

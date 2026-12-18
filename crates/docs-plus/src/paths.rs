@@ -133,21 +133,20 @@ pub(crate) const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?
 ///   大文字小文字は問わない）。`core.protectHFS` は macOS で既定オンだが、`git fsck` は OS を問わず
 ///   `hasDotgit` とするので、受け取る側が fsck していると push が断られる。そのため OS を問わず断る
 ///
-/// `git~1` に見えない文字を挟んだ名前（`\u{200C}git~1`）は、git が受け付けるので断らない。
+/// 見えない文字を先に除いてから `.git`・`git~1` の両方を判定する。git が受け付ける
+/// `\u{200C}git~1` や `.git\u{200C}.` まで断るのは、`edit_tree` と同じ範囲にそろえて断りすぎる向きに
+/// 倒すため（そうした名前の文書は要らない）。
 pub(crate) fn is_dot_git_alias(part: &str) -> bool {
-    let ntfs = part
-        .split(':')
-        .next()
-        .unwrap_or(part)
-        .trim_end_matches(['.', ' ']);
-    if ntfs.eq_ignore_ascii_case(".git") || ntfs.eq_ignore_ascii_case("git~1") {
-        return true;
-    }
-    let hfs: String = part
+    let visible: String = part
         .chars()
         .filter(|c| !HFS_IGNORABLE_CHARS.contains(c))
         .collect();
-    hfs.eq_ignore_ascii_case(".git")
+    let core = visible
+        .split(':')
+        .next()
+        .unwrap_or(&visible)
+        .trim_end_matches(['.', ' ']);
+    core.eq_ignore_ascii_case(".git") || core.eq_ignore_ascii_case("git~1")
 }
 
 /// HFS+ がファイル名の比較で無視する文字（git の `next_hfs_char` と同じもの）。
@@ -534,6 +533,19 @@ mod tests {
                 assert!(validate_doc_path(&bad).is_ok(), "{bad:?}");
             }
         }
+        // 見えない文字を挟んだ `git~1` も断る
+        for bad in [
+            "\u{200c}git~1/x.md",
+            "git\u{200c}~1/x.md",
+            "GIT~1\u{feff}/x.md",
+            "\u{200d}git~1./x.md",
+            "a/git~1\u{206a} /x.md",
+        ] {
+            let e = validate_writable_doc_path(bad).unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{bad:?}");
+            assert!(e.message.contains("`.git` の別名"), "{bad:?}: {e}");
+            assert!(validate_doc_path(bad).is_ok(), "{bad:?}");
+        }
         // git が受け付ける近い名前は書ける
         for ok in [
             "git~1.md",
@@ -553,7 +565,6 @@ mod tests {
             "\u{200c}.gitx/x.md",
             "\u{200c}.gitmodules/x.md",
             "\u{200c}.foo/x.md",
-            "\u{200c}git~1/x.md",
         ] {
             assert!(validate_writable_doc_path(ok).is_ok(), "{ok:?}");
         }
