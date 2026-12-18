@@ -13,7 +13,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::app::{DocsPlus, iso8601};
 use crate::config::{Config, REMOTE};
-use crate::error::{Error, Result};
+use crate::error::{Code, Error, Result};
 use crate::write::WriteLock;
 
 use super::day::{day_index, day_key};
@@ -59,13 +59,20 @@ pub enum PushOutcome {
     Failed(String),
 }
 
-/// 読む。無い・壊れている・読めないときは既定値（エラーにしない）。BOM は外す。
-pub fn load_push_state(state_dir: &Path) -> PushState {
-    let Ok(bytes) = std::fs::read(state_dir.join(PUSH_STATE_FILE)) else {
-        return PushState::default();
+/// 読む。ファイルが無いときは既定値。読めない・壊れているときは Err（理由の文）。BOM は外す。
+pub fn read_push_state(state_dir: &Path) -> std::result::Result<PushState, String> {
+    let bytes = match std::fs::read(state_dir.join(PUSH_STATE_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PushState::default()),
+        Err(e) => return Err(format!("{PUSH_STATE_FILE} を読めません: {e}")),
     };
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(body).unwrap_or_default()
+    serde_json::from_slice(body).map_err(|e| format!("{PUSH_STATE_FILE} が壊れています: {e}"))
+}
+
+/// 読む。無い・壊れている・読めないときは既定値（push の判断では、状態が無いのと同じに扱う）。
+pub fn load_push_state(state_dir: &Path) -> PushState {
+    read_push_state(state_dir).unwrap_or_default()
 }
 
 /// `fsutil::write_replace`（一時ファイルに書いてから、やり直し付きで rename）で置き換える。
@@ -461,15 +468,92 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     None
 }
 
+/// origin の公開ブランチの先頭と、そこにある自分の記録ファイル。
+pub(super) struct MainOwnLog {
+    /// 読んだ時点の origin の公開ブランチの先頭。
+    pub base: String,
+    /// 自分の記録ファイルのパス（リポジトリのルートから）。
+    pub file: String,
+    /// ファイルに書く利用者名。
+    pub slug: String,
+    /// 自分のファイルの blob。ファイルが無ければ None。
+    pub oid: Option<String>,
+    /// 自分のファイルの中身。ファイルが無ければ空。
+    pub log: UserLog,
+}
+
+/// origin の公開ブランチにある自分の記録ファイルを読む。push と、status の未 push の件数が同じ読み方になるよう、
+/// ここだけに置く。ファイルが本当に無いときだけ空の記録にする（git の失敗や壊れたファイルを「無い」にすると、
+/// push が main の記録を上書きし、status が全部未 push と出す）。失敗は、そのまま利用者に出せる理由の文にする。
+pub(super) fn read_main_own_log(cfg: &Config) -> Result<MainOwnLog> {
+    let git = &cfg.git;
+    let slug = crate::write::user_slug(&cfg.user);
+    let file = format!("{ANALYTICS_DIR}/{}", user_file(&cfg.user));
+    let Some(base) = git.resolve_commit(&cfg.origin_public_ref()) else {
+        return Err(Error::new(
+            Code::Git,
+            format!("origin に公開ブランチ {} がありません", cfg.public_branch),
+        ));
+    };
+    let entries = git.ls_tree(&base, ANALYTICS_DIR)?;
+    // 大文字小文字だけ違う別のファイルがあれば、Windows で並べて持てないので push しない
+    let prefix = format!("{ANALYTICS_DIR}/");
+    let file_lower = file.to_lowercase();
+    if let Some(other) = entries.iter().find(|e| {
+        e.path != file && e.path.to_lowercase() == file_lower && e.path.starts_with(&prefix)
+    }) {
+        return Err(Error::new(
+            Code::Git,
+            format!(
+                "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
+                 同じ人なら利用者名（user）の大文字小文字を main にあるファイルの名前にそろえ、\
+                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）",
+                other.path
+            ),
+        ));
+    }
+    let oid = entries
+        .iter()
+        .find(|e| e.path == file && e.is_file())
+        .map(|e| e.oid.clone());
+    let log = match &oid {
+        None => UserLog::new(&slug),
+        Some(oid) => {
+            let blobs = git.read_blobs(std::slice::from_ref(oid))?;
+            let Some(bytes) = blobs.get(oid) else {
+                return Err(Error::new(
+                    Code::Git,
+                    format!(
+                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません。\
+                         記録はローカルに残っており、次の fetch のあとで送り直します"
+                    ),
+                ));
+            };
+            UserLog::parse(bytes).map_err(|e| {
+                Error::new(
+                    Code::Git,
+                    format!(
+                        "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
+                    ),
+                )
+            })?
+        }
+    };
+    Ok(MainOwnLog {
+        base,
+        file,
+        slug,
+        oid,
+        log,
+    })
+}
+
 fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
     let git = &cfg.git;
     let user = &cfg.user;
     if let Some(reason) = user_push_refusal(user) {
         return Ok(PushOutcome::Failed(reason));
     }
-    let slug = crate::write::user_slug(user);
-    let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
-    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）ので、ここでは調べない。
     let today = day_index(now_ms);
     let mut local = match read_local(git, user) {
         Ok(l) => l.log,
@@ -488,51 +572,14 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
         if attempt > 1 && started.elapsed() >= RETRY_WINDOW {
             break;
         }
-        let Some(base) = git.resolve_commit(&origin_ref) else {
-            return Ok(PushOutcome::Failed(format!(
-                "origin に公開ブランチ {public} がありません"
-            )));
-        };
-        // 0. main の記録のフォルダを見る。git の失敗は「無い」ではない（Err のまま Failed にする）。
-        let entries = git.ls_tree(&base, ANALYTICS_DIR)?;
-        // 大文字小文字だけ違う別のファイルがあれば、Windows で並べて持てないので push しない
-        let prefix = format!("{ANALYTICS_DIR}/");
-        let mine_lower = file.to_lowercase();
-        if let Some(other) = entries.iter().find(|e| {
-            e.path != file && e.path.to_lowercase() == mine_lower && e.path.starts_with(&prefix)
-        }) {
-            return Ok(PushOutcome::Failed(format!(
-                "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
-                 同じ人なら利用者名（user）の大文字小文字を main にあるファイルの名前にそろえ、\
-                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）",
-                other.path
-            )));
-        }
         // 1. origin/main の自分のファイル（本当に無いときだけ空。壊れていれば上書きしない）
-        let main_oid = entries
-            .iter()
-            .find(|e| e.path == file && e.is_file())
-            .map(|e| e.oid.clone());
-        let mut merged = match &main_oid {
-            None => UserLog::new(&slug),
-            Some(oid) => {
-                let blobs = git.read_blobs(std::slice::from_ref(oid))?;
-                let Some(bytes) = blobs.get(oid) else {
-                    return Ok(PushOutcome::Failed(format!(
-                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません。\
-                         記録はローカルに残っており、次の fetch のあとで送り直します"
-                    )));
-                };
-                match UserLog::parse(bytes) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        return Ok(PushOutcome::Failed(format!(
-                            "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
-                        )));
-                    }
-                }
-            }
-        };
+        let MainOwnLog {
+            base,
+            file,
+            slug,
+            oid: main_oid,
+            log: mut merged,
+        } = read_main_own_log(cfg)?;
         // 2. 古い日を落としてから和集合をとる（足されるものが無ければ送るものは無い。
         //    90 日より古い日だけがローカルに残っていても、updated_at だけのコミットは作らない）
         merged.prune(today, KEEP_DAYS);

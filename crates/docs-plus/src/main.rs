@@ -172,30 +172,33 @@ fn star_label(signals: Option<&docs_plus::analytics::signals::HitSignals>) -> St
 
 /// `docs+ status` の「検索の記録」の行。失敗のときは理由と、記録がローカルに残っていることを出す。
 fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<String> {
-    if !a.enabled {
-        return vec!["検索の記録: 取っていません（[user] analytics = false）".to_string()];
-    }
     let unpushed = match a.unpushed {
         Some(n) => format!("未 push {n} 件"),
         None => "未 push 件数は数えられません".to_string(),
     };
     let last = a.last_push_at.as_deref().unwrap_or("なし");
-    match a.last_push_status {
-        "ok" => vec![format!(
-            "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
-        )],
-        "failed" => vec![
-            format!(
-                "検索の記録: push に失敗しています（{}）",
-                a.last_push_error.as_deref().unwrap_or("理由は不明")
-            ),
-            format!(
-                "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
-                a.last_attempt_at.as_deref().unwrap_or("不明")
-            ),
-        ],
-        _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
-    }
+    let mut lines = if !a.enabled {
+        vec!["検索の記録: 取っていません（[user] analytics = false）".to_string()]
+    } else {
+        match a.last_push_status {
+            "ok" => vec![format!(
+                "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
+            )],
+            "failed" => vec![
+                format!(
+                    "検索の記録: push に失敗しています（{}）",
+                    a.last_push_error.as_deref().unwrap_or("理由は不明")
+                ),
+                format!(
+                    "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
+                    a.last_attempt_at.as_deref().unwrap_or("不明")
+                ),
+            ],
+            _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
+        }
+    };
+    lines.extend(a.warnings.iter().map(|w| format!("  警告: {w}")));
+    lines
 }
 
 fn render_excerpt(segs: &[Segment]) -> String {
@@ -642,6 +645,22 @@ mod tests {
             vec![
                 "検索の記録: push に失敗しています（権限がありません）",
                 "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: 2026-12-11T13:00:00Z / 最後に push できた時刻: なし / 未 push 2 件）",
+            ]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_show_warnings() {
+        let mut a = status("not_yet");
+        a.unpushed = None;
+        a.warnings = vec![
+            "未 push の件数を数えられません（origin に公開ブランチ main がありません）".into(),
+        ];
+        assert_eq!(
+            analytics_lines(&a),
+            vec![
+                "検索の記録: まだ push していません（未 push 件数は数えられません）",
+                "  警告: 未 push の件数を数えられません（origin に公開ブランチ main がありません）",
             ]
         );
     }
