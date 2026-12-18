@@ -12,8 +12,9 @@
 //!    候補として返し、候補ごとの判定（review）を受け取るまで書かない。`check_token` は保存せず、
 //!    「引数＋候補＋ローカルの公開ブランチの先頭」のハッシュにする（OPEN_DECISIONS #4）。
 //! 5. 秘密情報が文書・reason・コミットメッセージにあれば書かない（SPEC 5.6）。
-//! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・一時 index・
-//!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。
+//! 6. 作業ツリーと今いるブランチには触らない。`git worktree` ではなく配管コマンド（`hash-object`・`mktree`・
+//!    `commit-tree`・`update-ref`）でコミットを作り、push する（OPEN_DECISIONS #12）。一時 index は使わない
+//!    （Windows で使えない名前のパスが木にあると、git for Windows の `read-tree` が拒むため）。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use crate::docs::{self, SIMILAR_LIMIT};
 use crate::error::{Code, Error, Result};
 use crate::frontmatter::{self, Meta, STATUS_ARCHIVED};
 use crate::index::{DocSummary, Index};
-use crate::state::{self, now_ms};
+use crate::state;
 use crate::{paths, rules};
 
 /// 書き込みのロックを待つ時間と、壊れたロックとみなすまでの時間
@@ -629,6 +630,7 @@ impl DocsPlus {
 
         // 1. fetch する。失敗しても止めない（基準はローカルの公開ブランチ。OPEN_DECISIONS #13・#20）
         let (fetch_error, origin_public) = self.fetch_origin(&lock)?;
+        self.check_namespace_case()?;
         let Some((_, public)) = self.cfg.read_ref() else {
             let hint = if origin_public.is_some() {
                 "origin にはあるので、sync でローカルに作ってください"
@@ -741,7 +743,11 @@ impl DocsPlus {
         allow_push: bool,
     ) -> Result<(Option<String>, Option<String>)> {
         let git = &self.cfg.git;
+        // docs+ の外の fetch が入れた名前を、fetch が失敗して FETCH_HEAD が空になる前に足しておく
+        let _ = self.add_outside_fetch_namespaces();
         let fetch_error = git.fetch(REMOTE).err().map(|e| e.message);
+        // 確認のための記録なので、覚えられなくても fetch の結果は変えない
+        let _ = self.remember_origin_namespaces();
         let fetched_public = git.resolve_commit(&self.cfg.origin_public_ref());
         self.with_conn(|c| match (&fetch_error, &fetched_public) {
             (None, Some(head)) => state::record_fetch(c, Ok(head)),
@@ -767,6 +773,129 @@ impl DocsPlus {
             self.note_origin_head_after_push(head);
         }
         Ok((fetch_error, origin_public))
+    }
+
+    /// fetch が origin に届いたら、origin の書き込みブランチの名前空間（`docs+/` の直下の名前）を
+    /// 状態のフォルダに覚えておく（前に覚えた名前は置き換える）。
+    ///
+    /// 名前は FETCH_HEAD から取る。git は fetch のたびに FETCH_HEAD を書き直し、origin の ref の名前を
+    /// そのままの綴りで書く（ref をローカルに書けずに失敗したときも書き、届かなかったときは空にする）。
+    /// ローカルの ref の一覧と違って、先にできたフォルダの綴りに引きずられない。lazy fetch・sync の
+    /// fetch でも覚えるので、後でオフラインで書くときにも使える。
+    fn remember_origin_namespaces(&self) -> Result<()> {
+        let fetch_head = self.read_fetch_head()?;
+        if fetch_head.trim().is_empty() {
+            return Ok(());
+        }
+        self.save_origin_namespaces(&namespaces_of(&fetch_head_branches(&fetch_head)))
+    }
+
+    /// docs+ の fetch の前に、いまの FETCH_HEAD（前の fetch が書いたもの。手や VS Code の
+    /// `git fetch` など docs+ の外のもの）の名前空間を、覚えた名前に足す（置き換えない）。
+    /// docs+ の fetch が失敗すると FETCH_HEAD が空になり、外の fetch で入った名前を見逃すため。
+    ///
+    /// 前の FETCH_HEAD は `git fetch origin main` のような一部だけのものかもしれないので和集合にする。
+    /// まだ覚えていないとき（`origin-namespaces` が無いとき）は何もしない。書くと、`check_namespace_case` の
+    /// ref の一覧への切り替えが効かなくなる。別のリモート（`git fetch upstream`）や、別の worktree の
+    /// 古い FETCH_HEAD に残った prune 済みの名前を足さないよう、`refs/remotes/origin/docs+/` の
+    /// ref の一覧にあるブランチ（大文字小文字は無視。一覧の名前は先にできたフォルダの綴りに引きずられる）の
+    /// 名前空間だけを足す。足すものが無ければ書き直さない。
+    fn add_outside_fetch_namespaces(&self) -> Result<()> {
+        let Some(mut saved) = self.saved_origin_namespaces()? else {
+            return Ok(());
+        };
+        let listed: Vec<String> = self
+            .origin_listed_branches()?
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        let outside: Vec<String> = fetch_head_branches(&self.read_fetch_head()?)
+            .into_iter()
+            .filter(|b| listed.contains(&b.to_ascii_lowercase()))
+            .collect();
+        let before = saved.len();
+        saved.extend(namespaces_of(&outside));
+        saved.sort();
+        saved.dedup();
+        if saved.len() == before {
+            return Ok(());
+        }
+        self.save_origin_namespaces(&saved)
+    }
+
+    /// FETCH_HEAD の中身。無い・読めないときは空。
+    fn read_fetch_head(&self) -> Result<String> {
+        let path = self
+            .cfg
+            .git
+            .text(&["rev-parse", "--git-path", "FETCH_HEAD"])?;
+        Ok(std::fs::read_to_string(self.cfg.git.root().join(path)).unwrap_or_default())
+    }
+
+    /// fetch で覚えた名前空間。まだ覚えていなければ None。
+    fn saved_origin_namespaces(&self) -> Result<Option<Vec<String>>> {
+        Ok(
+            std::fs::read_to_string(self.cfg.state_dir()?.join(ORIGIN_NAMESPACES_FILE))
+                .ok()
+                .map(|saved| saved.lines().map(str::to_string).collect()),
+        )
+    }
+
+    fn save_origin_namespaces(&self, names: &[String]) -> Result<()> {
+        let dir = self.cfg.state_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(ORIGIN_NAMESPACES_FILE), names.join("\n"))?;
+        Ok(())
+    }
+
+    /// 前に fetch した ref の一覧（`refs/remotes/origin/docs+/` より後ろのブランチ名）。
+    fn origin_listed_branches(&self) -> Result<Vec<String>> {
+        let prefix = format!("refs/remotes/{REMOTE}/docs+/");
+        Ok(self
+            .cfg
+            .git
+            .text(&["for-each-ref", "--format=%(refname)", &prefix])?
+            .lines()
+            .filter_map(|r| r.strip_prefix(&prefix).map(str::to_string))
+            .collect())
+    }
+
+    /// 自分の名前空間と大文字小文字だけが違う名前空間（`docs+/Moto/` に対する `docs+/moto/`）が
+    /// origin にあれば、書く前に止める。
+    ///
+    /// 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）では、git の loose ref の
+    /// フォルダが同じになる。そのため相手のブランチを自分のブランチとして読んで積み増したり
+    /// （同じ文書なら同じブランチ名になる）、fetch が失敗したりする。
+    ///
+    /// origin の名前空間は、fetch で覚えたもの（`remember_origin_namespaces`。綴りが正確）で確かめる。
+    /// 覚えた名前には、docs+ の外の fetch で入ったもの（`add_outside_fetch_namespaces`）も入る。
+    /// まだ覚えていない（docs+ の fetch が一度も origin に届いていない）ときだけ、前に fetch した ref の
+    /// 一覧で確かめる。一覧の名前は先にできたフォルダの綴りに引きずられ、自分の ref が相手の綴りで
+    /// 見えることもあるので、覚えた名前があればそちらを優先する。
+    fn check_namespace_case(&self) -> Result<()> {
+        let slug = user_slug(&self.cfg.user);
+        let names = match self.saved_origin_namespaces()? {
+            Some(saved) => saved,
+            None => self.origin_listed_branches()?,
+        };
+        let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(
+            Code::Git,
+            format!(
+                "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。\
+                 Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
+                 別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
+                 以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
+                found
+                    .iter()
+                    .map(|n| format!("docs+/{n}/"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        ))
     }
 
     /// ブランチの変更が、ローカルの公開ブランチか origin の公開ブランチのどちらかにすべて入っているか。
@@ -1179,49 +1308,25 @@ impl DocsPlus {
         message: &str,
     ) -> Result<(WriteState, bool)> {
         let git = &self.cfg.git;
-        let tmp_index =
-            self.cfg
-                .state_dir()?
-                .join(format!("index-{}-{}", std::process::id(), now_ms()));
-        let env = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
-        let result = (|| -> Result<String> {
-            git.run_with(&["read-tree", &prep.base], None, &env)?;
-            for (repo_path, content) in changes {
-                match content {
-                    Some(c) => {
-                        let oid = git.hash_object(c.as_bytes(), true)?;
-                        git.run_with(
-                            &[
-                                "update-index",
-                                "--add",
-                                "--cacheinfo",
-                                &format!("100644,{oid},{repo_path}"),
-                            ],
-                            None,
-                            &env,
-                        )?;
-                    }
-                    None => {
-                        git.run_with(
-                            &["update-index", "--force-remove", "--", repo_path],
-                            None,
-                            &env,
-                        )?;
-                    }
-                }
-            }
-            Ok(
-                String::from_utf8_lossy(&git.run_with(&["write-tree"], None, &env)?)
-                    .trim()
-                    .to_string(),
-            )
-        })();
-        let _ = std::fs::remove_file(&tmp_index);
-        let tree = result?;
+        // 一時 index は使わない（Windows で使えない名前のパスが木にあると read-tree が拒むため）
+        let mut blobs = Vec::with_capacity(changes.len());
+        for (repo_path, content) in changes {
+            let oid = match content {
+                Some(c) => Some(git.hash_object(c.as_bytes(), true)?),
+                None => None,
+            };
+            blobs.push((repo_path.as_str(), oid));
+        }
+        let edits: Vec<(&str, Option<&str>)> = blobs
+            .iter()
+            .map(|(path, oid)| (*path, oid.as_deref()))
+            .collect();
+        let base_tree = self.tree_of(&prep.base)?;
+        let tree = git.edit_tree(&base_tree, &edits)?;
 
         let local_ref = format!("refs/heads/{}", prep.branch);
         let mut committed_now = false;
-        let head = if tree == self.tree_of(&prep.base)? {
+        let head = if tree == base_tree {
             // 同じ内容のコミットが既にある（オフラインの add の再実行など）。コミットを増やさない
             prep.base.clone()
         } else {
@@ -1680,6 +1785,48 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
         .collect()
 }
 
+/// fetch で覚えた origin の名前空間を置くファイル（状態のフォルダの中）
+const ORIGIN_NAMESPACES_FILE: &str = "origin-namespaces";
+
+/// FETCH_HEAD（`<oid>\t<not-for-merge>\tbranch '<名前>' of <URL>`）から、書き込みブランチの
+/// 名前（`docs+/` より後ろ。`Moto/x` など）を取り出す。
+fn fetch_head_branches(fetch_head: &str) -> Vec<String> {
+    fetch_head
+        .lines()
+        .filter_map(|l| l.splitn(3, '\t').nth(2))
+        .filter_map(|d| d.strip_prefix("branch '"))
+        .filter_map(|d| d.rsplit_once("' of ").map(|(name, _)| name))
+        .filter_map(|name| name.strip_prefix("docs+/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 書き込みブランチの名前（`Moto/x`）から名前空間（`Moto`）を取り出す。並べて重複を除く。
+fn namespaces_of(branches: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = branches
+        .iter()
+        .filter_map(|b| b.split('/').next())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
+/// 大文字小文字だけが違うものを返す。利用者名の slug は `escape_ref_part` で ASCII だけに
+/// なるので、ASCII の大文字小文字で比べる。
+fn case_variant_namespaces<'a>(slug: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut found: Vec<String> = names
+        .filter_map(|rest| rest.split('/').next())
+        .filter(|ns| *ns != slug && ns.eq_ignore_ascii_case(slug))
+        .map(str::to_string)
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 impl crate::git::Git {
     /// 入力を渡して実行し、出力を文字列にする。
     pub(crate) fn text_with_input(&self, args: &[&str], input: &[u8]) -> Result<String> {
@@ -1935,6 +2082,275 @@ mod tests {
         let (status, as_of) = dp.status().unwrap();
         assert_eq!(status.my_branches.pushed, 1);
         assert_eq!(as_of.fetch_status, "ok");
+    }
+
+    #[test]
+    fn case_variant_namespaces_finds_only_case_differences() {
+        let names = [
+            "Moto/x",
+            "moto/y",
+            "MOTO/g-a-1",
+            "moto/z",
+            "motoko/a",
+            "mOto",
+            "other/moto",
+        ];
+        let find = |slug: &str| case_variant_namespaces(slug, names.iter().copied());
+        assert_eq!(find("Moto"), ["MOTO", "mOto", "moto"]);
+        assert_eq!(find("motoko"), Vec::<String>::new());
+        assert_eq!(find("other"), Vec::<String>::new());
+        assert_eq!(
+            case_variant_namespaces("Moto", std::iter::empty()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn case_variant_namespaces_compares_after_reserved_underscore() {
+        // 自分の名前空間は user_slug（予約名には `_` を足した形）、origin の名前は実際の綴り。
+        let slug = user_slug("Con");
+        assert_eq!(slug, "Con_");
+        let names = ["con_/x", "con/y", "Con_/z"];
+        assert_eq!(
+            case_variant_namespaces(&slug, names.iter().copied()),
+            ["con_"]
+        );
+    }
+
+    /// origin（テストでは bare リポジトリ）に、大文字小文字をそのまま保って ref を作る。
+    /// 大文字小文字を区別しないファイルシステム（Windows・macOS）では、loose ref だと先にあるフォルダの
+    /// 綴りになるので、packed-refs に書く（GitHub の origin の代わり）。
+    fn put_packed_ref(origin: &Path, name: &str, oid: &str) {
+        git(origin, &["pack-refs", "--all"]);
+        let path = origin.join("packed-refs");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap().to_string();
+        let mut refs: Vec<String> = lines.map(str::to_string).collect();
+        refs.push(format!("{oid} {name}"));
+        refs.sort_by(|a, b| a.split(' ').nth(1).cmp(&b.split(' ').nth(1)));
+        std::fs::write(&path, format!("{header}\n{}\n", refs.join("\n"))).unwrap();
+        assert!(git(origin, &["for-each-ref", "--format=%(refname)"]).contains(name));
+    }
+
+    fn remember_by_docs_plus_fetch(dp: &DocsPlus) {
+        let lock = dp.acquire_write_lock().unwrap();
+        dp.fetch_origin(&lock).unwrap();
+    }
+
+    fn go_offline(repo: &TestRepo) {
+        git(
+            &repo.clone,
+            &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+        );
+    }
+
+    fn new_spec() -> AddArgs {
+        let mut a = add("spec/new.md", "決済の仕様");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a
+    }
+
+    /// 自分のブランチを push して、自分の綴りのフォルダ（`docs+/Test-User/`）を先に作る。
+    fn write_own_branch_first(dp: &DocsPlus) {
+        let mut a = add("spec/one.md", "一つ目");
+        a.tags = vec!["api".into()];
+        a.summary = "一".into();
+        assert_eq!(dp.add_doc(a).unwrap().status, "written");
+    }
+
+    /// 相手（利用者名 test-user）が `path` の文書を書いたブランチ（`docs+/test-user/...`）の名前。
+    fn other_users_branch(path: &str) -> String {
+        branch_name("Test User", path, None).replacen("docs+/Test-User/", "docs+/test-user/", 1)
+    }
+
+    #[test]
+    fn fetch_head_branches_reads_exact_remote_names() {
+        let fetch_head = "a\t\tbranch 'main' of https://example.com/r\n\
+                          b\tnot-for-merge\tbranch 'docs+/Moto/a' of https://example.com/r\n\
+                          c\tnot-for-merge\tbranch 'docs+/moto/b' of https://example.com/r\n\
+                          d\tnot-for-merge\tbranch 'docs+/moto/c' of https://example.com/r\n\
+                          e\tnot-for-merge\ttag 'docs+/x/v1' of https://example.com/r\n\
+                          f\tnot-for-merge\tbranch 'feat/docs+/y' of https://example.com/r\n";
+        let branches = fetch_head_branches(fetch_head);
+        assert_eq!(branches, ["Moto/a", "moto/b", "moto/c"]);
+        assert_eq!(namespaces_of(&branches), ["Moto", "moto"]);
+        assert_eq!(fetch_head_branches(""), Vec::<String>::new());
+    }
+
+    /// 自分のフォルダが先にあって、相手の ref がその綴りで見えても、fetch で覚えた origin の名前で
+    /// 気づく（後でオフラインで書くときも）
+    #[test]
+    fn write_refuses_offline_using_names_remembered_at_fetch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        write_own_branch_first(&dp);
+        // 相手（test-user）が同じ文書のブランチを push した
+        let theirs = other_users_branch("spec/new.md");
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        put_packed_ref(&repo.origin, &format!("refs/heads/{theirs}"), &main);
+        // lazy fetch などで fetch した後、オフラインになった
+        remember_by_docs_plus_fetch(&dp);
+        // 覚えた名前（Linux では ref の一覧にも出るので、何も覚えなくても通らないよう中身を確かめる）
+        let saved =
+            std::fs::read_to_string(dp.cfg.state_dir().unwrap().join(ORIGIN_NAMESPACES_FILE))
+                .unwrap();
+        assert_eq!(
+            saved.lines().collect::<Vec<_>>(),
+            ["Test-User", "test-user"]
+        );
+        go_offline(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+    }
+
+    /// docs+ の fetch で覚えた後、docs+ の外の fetch（手や VS Code の `git fetch origin`）で入った名前も、
+    /// 次の docs+ の fetch が失敗して FETCH_HEAD が空になったあとに見逃さない
+    #[test]
+    fn write_refuses_offline_using_names_from_fetch_outside_docs_plus() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        write_own_branch_first(&dp);
+        remember_by_docs_plus_fetch(&dp);
+        // 相手（test-user）が push し、docs+ を通さない fetch で入った
+        // （一覧の名前は先にできた自分のフォルダの綴りになることがあるので、一覧との比べは大文字小文字を無視する）
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        put_packed_ref(
+            &repo.origin,
+            &format!("refs/heads/{}", other_users_branch("spec/x.md")),
+            &main,
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        go_offline(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+    }
+
+    /// docs+ の外の fetch が別のリモートのもので、origin には無い名前なら止めない
+    #[test]
+    fn write_ignores_names_from_fetch_of_other_remote() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        remember_by_docs_plus_fetch(&dp);
+        // origin とは別のリモート（upstream）にだけ、test-user の名前空間がある
+        let upstream = tempfile::tempdir().unwrap();
+        let up = upstream.path().join("up.git");
+        git(
+            upstream.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                repo.origin.to_str().unwrap(),
+                "up.git",
+            ],
+        );
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(&up, &["update-ref", "refs/heads/docs+/test-user/x", &main]);
+        git(
+            &repo.clone,
+            &["remote", "add", "upstream", up.to_str().unwrap()],
+        );
+        git(&repo.clone, &["fetch", "-q", "upstream"]);
+        let fetch_head = std::fs::read_to_string(repo.clone.join(".git/FETCH_HEAD")).unwrap();
+        assert!(fetch_head.contains("docs+/test-user/x"), "{fetch_head}");
+        go_offline(&repo);
+        assert_eq!(dp.add_doc(new_spec()).unwrap().status, "written");
+    }
+
+    /// 覚えた名前は、外の一部だけの fetch（`git fetch origin main`）のあとに docs+ の fetch が失敗しても消えない
+    #[test]
+    fn remembered_names_survive_partial_outside_fetch_and_failed_fetch() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{main}:refs/heads/docs+/other/x"),
+            ],
+        );
+        remember_by_docs_plus_fetch(&dp);
+        let file = dp.cfg.state_dir().unwrap().join(ORIGIN_NAMESPACES_FILE);
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(before.lines().any(|l| l == "other"), "{before}");
+        git(&repo.clone, &["fetch", "-q", "origin", "main"]);
+        go_offline(&repo);
+        remember_by_docs_plus_fetch(&dp);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    /// fetch で覚えた origin の名前があれば、ローカルの ref の一覧（フォルダの綴りに引きずられる）より
+    /// それを優先する。origin に無い綴りの ref がローカルに見えても止めない
+    #[test]
+    fn remembered_origin_names_take_precedence_over_ref_listing() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        // origin には自分の綴りしか無い状態で fetch して覚える
+        remember_by_docs_plus_fetch(&dp);
+        // ローカルの一覧には、別の綴りの名前が見えている（フォルダの綴りに引きずられた自分の ref など）
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &["update-ref", "refs/remotes/origin/docs+/test-user/x", &main],
+        );
+        go_offline(&repo);
+        assert_eq!(dp.add_doc(new_spec()).unwrap().status, "written");
+    }
+
+    /// 利用者名の大文字小文字だけが違う名前空間（`docs+/test-user/`）が origin にあれば、書く前に断る。
+    /// Windows・macOS では loose ref のフォルダが同じになり、相手のブランチを自分のブランチと取り違える
+    #[test]
+    fn write_refuses_when_origin_has_namespace_differing_only_in_case() {
+        let repo = base_repo();
+        // 別のメンバー（利用者名 test-user）が、同じ文書のブランチを push している
+        let theirs = other_users_branch("spec/new.md");
+        git(&repo.clone, &["switch", "-q", "-c", "tmp-other"]);
+        std::fs::create_dir_all(repo.clone.join("documents/spec")).unwrap();
+        std::fs::write(
+            repo.clone.join("documents/spec/new.md"),
+            doc("相手の仕様", "api", "相手が書いた", "相手の本文"),
+        )
+        .unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-qm", "other"]);
+        git(
+            &repo.clone,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{theirs}")],
+        );
+        git(&repo.clone, &["switch", "-q", "main"]);
+        git(&repo.clone, &["branch", "-q", "-D", "tmp-other"]);
+
+        let dp = open(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
+        // origin に自分の名前空間のブランチを作っていない
+        let heads = git(&repo.origin, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!heads.contains("refs/heads/docs+/Test-User/"), "{heads}");
+    }
+
+    /// origin に届かないときも、前に fetch した ref に大文字小文字だけ違う名前空間があれば止める
+    #[test]
+    fn write_refuses_offline_when_fetched_refs_have_namespace_differing_only_in_case() {
+        let repo = base_repo();
+        let theirs = other_users_branch("spec/new.md");
+        git(
+            &repo.clone,
+            &["push", "-q", "origin", &format!("main:refs/heads/{theirs}")],
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        go_offline(&repo);
+        let dp = open(&repo);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/test-user/"), "{}", e.message);
     }
 
     #[test]
@@ -2689,5 +3105,274 @@ mod tests {
             ],
         );
         assert_eq!(count, "1");
+    }
+
+    /// ほかの OS から、Windows で作業ツリーに置けない名前の文書を main に入れたのと同じ状態にする。
+    /// 木は index を使わずに `Git::edit_tree` で作る（Windows でも、ほかの OS で書いたのと同じ木になる）。
+    fn push_windows_unsafe_docs(repo: &TestRepo, files: &[(&str, &str)]) {
+        let g = crate::git::Git::discover(&repo.clone).unwrap();
+        let blobs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(path, content)| (*path, g.hash_object(content.as_bytes(), true).unwrap()))
+            .collect();
+        let changes: Vec<(&str, Option<&str>)> = blobs
+            .iter()
+            .map(|(path, blob)| (*path, Some(blob.as_str())))
+            .collect();
+        let base = git(&repo.clone, &["rev-parse", "main^{tree}"]);
+        push_main_tree(repo, &g.edit_tree(&base, &changes).unwrap());
+    }
+
+    /// main の木のルートに、`.git` とみなされる名前（`git~1` など）のフォルダ `alias` を足し、その下に
+    /// `name` の文書を置いて main に入れる。`edit_tree` はこうした名前に書くことを断るので、ルートだけは
+    /// `ls-tree -z` で読んで `mktree -z` で作る。
+    fn push_dotgit_alias_doc(repo: &TestRepo, alias: &str, name: &str, content: &str) {
+        let g = crate::git::Git::discover(&repo.clone).unwrap();
+        let blob = g.hash_object(content.as_bytes(), true).unwrap();
+        let empty = g.mktree_blobs(&[]).unwrap();
+        let sub = g.edit_tree(&empty, &[(name, Some(&blob))]).unwrap();
+        let mut input = g.run(&["ls-tree", "-z", "main^{tree}"]).unwrap();
+        input.extend_from_slice(format!("040000 tree {sub}\t{alias}\0").as_bytes());
+        let root = g.text_with_input(&["mktree", "-z"], &input).unwrap();
+        push_main_tree(repo, &root);
+    }
+
+    /// `tree` を main の次のコミットにして、ローカルと origin の main を進める。
+    /// clone の作業ツリーは別のブランチに移しておく（作業ツリーには置けない名前があるため）。
+    fn push_main_tree(repo: &TestRepo, tree: &str) {
+        git(&repo.clone, &["switch", "-q", "-c", "work"]);
+        let commit = git(
+            &repo.clone,
+            &["commit-tree", tree, "-p", "main", "-m", "from another OS"],
+        );
+        git(&repo.clone, &["update-ref", "refs/heads/main", &commit]);
+        git(&repo.clone, &["push", "-q", "origin", "main"]);
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+    }
+
+    /// 一時 index をやめても、git が `.git` とみなす名前（`git~1`・末尾の `.` や空白・HFS の見えない文字を
+    /// 挟んだもの）のパスへの add は、書く前に invalid_argument で断る。ブランチも ref も作らない。
+    /// 文書フォルダがルートでも、`documents` の下でも同じ。
+    #[test]
+    fn add_refuses_dotgit_alias_paths() {
+        let repo = base_repo();
+        for (docs_dir, path) in [
+            ("", "git~1/a.md"),
+            ("", "GIT~1 /a.md"),
+            ("", "\u{200c}.git/a.md"),
+            ("documents", "ops/git~1/a.md"),
+            ("documents", "ops/\u{feff}.g\u{200d}it/a.md"),
+        ] {
+            let dp = DocsPlus::open(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(docs_dir.to_string()),
+            })
+            .unwrap();
+            let refs_before = git(&repo.clone, &["for-each-ref"]);
+            let remote_before = git(&repo.origin, &["for-each-ref"]);
+            let e = match dp.add_doc(add(path, "別名の手順")) {
+                Ok(first) if first.status == "needs_review" => {
+                    let mut a = add(path, "別名の手順");
+                    a.check_token = first.check_token.clone();
+                    a.review = ok_all(&first);
+                    dp.add_doc(a).unwrap_err()
+                }
+                other => other.unwrap_err(),
+            };
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
+            assert!(
+                e.message.contains("git が `.git` とみなす名前"),
+                "{path}: {e:?}"
+            );
+            assert_eq!(git(&repo.clone, &["for-each-ref"]), refs_before, "{path}");
+            assert_eq!(
+                git(&repo.origin, &["for-each-ref"]),
+                remote_before,
+                "{path}"
+            );
+        }
+        // 近い名前は今までどおり書ける
+        let dp = open(&repo);
+        let first = dp.add_doc(add("ops/git~2/a.md", "近い名前の手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/git~2/a.md", "近い名前の手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        assert!(origin_file(&repo, &r.branch.unwrap(), "documents/ops/git~2/a.md").is_some());
+    }
+
+    /// 確認を求められたら、候補を全部 ok にしてもう一度書く。
+    fn written(
+        first: WriteResult,
+        retry: impl FnOnce(Option<String>, Vec<Verdict>) -> WriteResult,
+    ) -> WriteResult {
+        let r = if first.status == "needs_review" {
+            retry(first.check_token.clone(), ok_all(&first))
+        } else {
+            first
+        };
+        assert_eq!(r.status, "written", "{r:#?}");
+        assert!(r.state.as_ref().unwrap().pushed, "{r:#?}");
+        r
+    }
+
+    /// Windows で使えない名前（予約名・`:` を含む名前）の文書がほかの OS から main に入っていても、
+    /// Windows でもその文書を読めて delete でき、関係の無い文書の add もできる。
+    /// 書き込みが一時 index を使っていると、git for Windows の `read-tree` がこうしたパスを拒んでいた。
+    #[test]
+    fn writes_succeed_when_public_branch_has_windows_unsafe_paths() {
+        let repo = base_repo();
+        let unsafe_docs = ["con.md", "ops/nul.md", "ops/a:b.md"];
+        let contents: Vec<(String, String)> = unsafe_docs
+            .iter()
+            .map(|p| {
+                (
+                    format!("documents/{p}"),
+                    doc(&format!("{p} の手順"), "ops", "ほかの OS で書いた", "本文"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = contents
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        push_windows_unsafe_docs(&repo, &files);
+        let dp = open(&repo);
+
+        // 読む操作は git のオブジェクトから読むので、もともと動く
+        let index = dp.index().unwrap();
+        for p in unsafe_docs {
+            assert!(index.get(p).is_some(), "{p}");
+        }
+        let (got, _) = dp
+            .get(&crate::docs::GetParams {
+                paths: unsafe_docs.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(got.docs.len(), 3, "{got:#?}");
+
+        // その文書の delete
+        for (i, p) in ["con.md", "ops/a:b.md"].into_iter().enumerate() {
+            let blob = index.get(p).unwrap().blob.clone();
+            let args = |check_token, review| DeleteArgs {
+                path: p.into(),
+                base: blob.clone(),
+                reason: Some("Windows で取り出せない名前なので消す".into()),
+                check_token,
+                review,
+                ..Default::default()
+            };
+            let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+            let r = written(first, |t, v| dp.delete_doc(args(t, v)).unwrap());
+            let branch = r.branch.unwrap();
+            assert!(origin_file(&repo, &branch, &format!("documents/{p}")).is_none());
+            // ほかの文書は残る
+            for other in unsafe_docs.iter().filter(|o| **o != p) {
+                assert!(
+                    origin_file(&repo, &branch, &format!("documents/{other}")).is_some(),
+                    "{i}: {other}"
+                );
+            }
+            assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_some());
+        }
+
+        // 関係の無い文書の add
+        let first = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/new.md", "新しい手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, "documents/ops/new.md").is_some());
+        for p in unsafe_docs {
+            assert!(
+                origin_file(&repo, &branch, &format!("documents/{p}")).is_some(),
+                "{p}"
+            );
+        }
+    }
+
+    /// 文書フォルダがリポジトリのルートのとき、git が `.git` とみなす名前（`git~1`）のフォルダの文書が
+    /// ほかの手段で main に入っていても、関係の無い文書の add・delete と、その文書の delete ができる。
+    /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（Windows で使えない名前と同じ仕組み）。
+    /// その文書に書く（update）のは、`.git` とみなされる名前を木に入れることになるので断る。
+    #[test]
+    fn writes_succeed_in_root_docs_dir_when_public_branch_has_dotgit_alias() {
+        let repo = base_repo();
+        let alias = doc("別名の手順", "ops", "git~1 の下", "本文");
+        push_dotgit_alias_doc(&repo, "git~1", "x.md", &alias);
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some(String::new()),
+        })
+        .unwrap();
+        let index = dp.index().unwrap();
+        assert!(index.get("git~1/x.md").is_some());
+
+        let delete = |p: &str| {
+            let blob = dp.index().unwrap().get(p).unwrap().blob.clone();
+            let args = |check_token, review| DeleteArgs {
+                path: p.into(),
+                base: blob.clone(),
+                reason: Some("消す".into()),
+                check_token,
+                review,
+                ..Default::default()
+            };
+            let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+            written(first, |t, v| dp.delete_doc(args(t, v)).unwrap())
+        };
+
+        // 関係の無い文書の delete
+        let branch = delete("documents/ops/oncall.md").branch.unwrap();
+        assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_none());
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_some());
+
+        // 関係の無い文書の add
+        let first = dp.add_doc(add("ops/new.md", "新しい手順")).unwrap();
+        let r = written(first, |t, v| {
+            let mut a = add("ops/new.md", "新しい手順");
+            a.check_token = t;
+            a.review = v;
+            dp.add_doc(a).unwrap()
+        });
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, "ops/new.md").is_some());
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_some());
+
+        // その文書の update は断る（同じパスのブランチに積むので、delete より先に試す）
+        let blob = index.get("git~1/x.md").unwrap().blob.clone();
+        let update = |check_token, review| UpdateArgs {
+            path: "git~1/x.md".into(),
+            base: blob.clone(),
+            body: Some("書き換える".into()),
+            reason: Some("テスト".into()),
+            check_token,
+            review,
+            ..Default::default()
+        };
+        let e = match dp.update_doc(update(None, Vec::new())) {
+            Ok(first) if first.status == "needs_review" => dp
+                .update_doc(update(first.check_token.clone(), ok_all(&first)))
+                .unwrap_err(),
+            other => other.unwrap_err(),
+        };
+        assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
+        // edit_tree に届く前の文書パスの検証が、理由と次の手順（delete して別のパスで add）を出して断る
+        assert!(
+            e.message.contains("git が `.git` とみなす名前")
+                && e.message.contains("delete してから"),
+            "{e:?}"
+        );
+
+        // その文書の delete
+        let branch = delete("git~1/x.md").branch.unwrap();
+        assert!(origin_file(&repo, &branch, "git~1/x.md").is_none());
+        assert!(origin_file(&repo, &branch, "documents/ops/oncall.md").is_some());
     }
 }

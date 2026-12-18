@@ -1,7 +1,7 @@
 //! git CLI の呼び出し（SPEC 5.7: 認証は利用者の既存の git 設定に任せ、docs+ は資格情報を持たない）。
 //!
 //! 読むときは作業ツリーではなく git オブジェクト（`ls-tree` と `cat-file`）から読む（SPEC 5.2）。
-//! 書くときも作業ツリーと今いるブランチには触らず、配管コマンド（`hash-object`・一時 index・
+//! 書くときも作業ツリーと今いるブランチには触らず、配管コマンド（`hash-object`・`mktree`・
 //! `commit-tree`・`update-ref`）だけでコミットを作る（OPEN_DECISIONS #12）。
 
 use std::collections::HashMap;
@@ -129,6 +129,24 @@ impl TreeEntry {
     pub fn is_file(&self) -> bool {
         self.mode == "100644" || self.mode == "100755"
     }
+}
+
+/// `edit_tree` で、ツリーの直下の1つの名前に当てる変更。
+#[derive(Default)]
+struct HeadEdits<'a> {
+    /// その名前そのものに書く blob（None は削除）。その名前に変更が無ければ None
+    here: Option<Option<&'a str>>,
+    /// その名前の下のパス（その名前からの相対）→ blob（None は削除）
+    below: Vec<(&'a str, Option<&'a str>)>,
+}
+
+/// `ls-tree -z` の1行（`edit_tree` 用。名前はバイト列のまま持つ）。
+#[derive(Debug, Clone)]
+struct RawTreeEntry {
+    mode: String,
+    kind: String,
+    oid: String,
+    name: Vec<u8>,
 }
 
 /// 1つのリポジトリに対する git の操作。
@@ -634,7 +652,201 @@ impl Git {
             input.extend_from_slice(format!("100644 blob {blob}\t{name}").as_bytes());
             input.push(0);
         }
+        // `--missing` は付けない。記録の blob はどれもこの clone で `hash-object -w` したもの
+        // （ローカルだけのブランチから `ls-tree` で読んだものも含む）なので、手元に無ければ壊れている
         let out = self.run_with(&["mktree", "-z"], Some(&input), &[])?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// ツリー `tree` に `changes`（リポジトリのルートからの `/` 区切りのパス → blob の OID。None は削除）を
+    /// 当てたツリーを作る。戻り値は新しいツリーの OID。
+    ///
+    /// 一時 index は使わず、変えるパスの途中のツリーだけを `ls-tree` で読み、`mktree` で作り直す。
+    /// git for Windows は index に入れるパスを検証するので、Windows で使えない名前（`con.md`・`a:b.md` など）が
+    /// ほかの OS から木に入っていると、`read-tree` が拒んで何も書けなくなるため。
+    ///
+    /// - 書くファイルは `100644` にする。変えないエントリはモードも OID もそのまま残す
+    /// - 消して空になったフォルダは木から除く。無いパスの削除は何もしない
+    /// - 空の区切り・`.`・`..` を含むパスと、ファイルとフォルダの食い違いはエラーにする
+    /// - `.git`（とその別名）を含むパスに書くのはエラーにする。消すのは、木から取り除くだけなのでできる
+    ///   （ほかの手段で入ってしまった文書を消せるように）
+    pub fn edit_tree(&self, tree: &str, changes: &[(&str, Option<&str>)]) -> Result<String> {
+        for (path, blob) in changes {
+            // 木に入りえない名前なので、消すときも断る（取り違えたパスを「無いので何もしない」にしない）
+            if path.contains('\0')
+                || path
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(Error::invalid(format!(
+                    "ツリーに入れられないパスです（空・`.`・`..` のフォルダ名・ファイル名と NUL 文字は使えません）: {path:?}"
+                )));
+            }
+            // git は `\` も区切りとみなすので、`\` で分けたそれぞれを確かめる
+            let dotgit = path
+                .split('/')
+                .find(|part| part.split('\\').any(crate::paths::is_dot_git_alias));
+            if let (Some(part), Some(_)) = (dotgit, blob) {
+                return Err(Error::invalid(format!(
+                    "ツリーに入れられないパスです（{part:?} は git が `.git` とみなす名前なので、フォルダ名・ファイル名に\
+                     使えません。名前を変えてください。既にある文書なら、delete してから別の名前で add してください）: \
+                     {path:?}"
+                )));
+            }
+        }
+        match self.edit_subtree(Some(tree), "", changes)? {
+            Some(t) => Ok(t),
+            None => self.mktree_entries(&[]),
+        }
+    }
+
+    /// `edit_tree` の本体。`changes` のパスは `tree` からの相対で、`prefix` は `tree` の
+    /// ルートからのパス（ルートなら空、それ以外は `/` で終わる。エラーのメッセージに使う）。空になったら None。
+    fn edit_subtree(
+        &self,
+        tree: Option<&str>,
+        prefix: &str,
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<Option<String>> {
+        let mut entries = match tree {
+            Some(t) => self.tree_entries(t)?,
+            None => Vec::new(),
+        };
+        // 先頭の区切りごとにまとめる（同じパスが何度も来たら最後のものを使う）
+        let mut groups: std::collections::BTreeMap<&str, HeadEdits> = Default::default();
+        for (path, blob) in changes {
+            match path.split_once('/') {
+                Some((head, rest)) => groups.entry(head).or_default().below.push((rest, *blob)),
+                None => groups.entry(path).or_default().here = Some(*blob),
+            }
+        }
+        for (head, group) in groups {
+            let pos = entries.iter().position(|e| e.name == head.as_bytes());
+            let existing_tree = pos
+                .filter(|i| entries[*i].kind == "tree")
+                .map(|i| entries[i].oid.clone());
+            // エラーには、どのパスを直せばよいか分かるよう、ルートからのパスを入れる。
+            // パスを変えれば直る誤りなので invalid_argument にする
+            let here_path = format!("{prefix}{head}");
+            let below_path = |rest: &str| format!("{here_path}/{rest}");
+            let new_entry = match group.here {
+                Some(_) if !group.below.is_empty() => {
+                    return Err(Error::invalid(format!(
+                        "{here_path} と {} を同時に変えると、{here_path} をファイルとフォルダの両方として扱うことになるため、書けません。別のパスにしてください",
+                        below_path(group.below[0].0)
+                    )));
+                }
+                // `head` そのものを書く・消す
+                Some(Some(_)) if existing_tree.is_some() => {
+                    return Err(Error::invalid(format!(
+                        "{here_path} は既にフォルダなので、同じ名前のファイルは書けません。別のパスにしてください"
+                    )));
+                }
+                // 書くファイルは通常のファイル（100644）にする
+                Some(Some(blob)) => Some(RawTreeEntry {
+                    mode: "100644".into(),
+                    kind: "blob".into(),
+                    oid: blob.into(),
+                    name: head.as_bytes().to_vec(),
+                }),
+                Some(None) if existing_tree.is_some() => continue,
+                Some(None) => None,
+                // `head` の下を書く・消す
+                None if pos.is_some() && existing_tree.is_none() => {
+                    // 同じ名前のファイルがある。消すだけなら、そもそも無いパスなので何もしない
+                    let Some((rest, _)) = group.below.iter().find(|(_, blob)| blob.is_some())
+                    else {
+                        continue;
+                    };
+                    return Err(Error::invalid(format!(
+                        "{here_path} は既にファイルなので、その下の {} は書けません。別のパスにしてください",
+                        below_path(rest)
+                    )));
+                }
+                None => self
+                    .edit_subtree(
+                        existing_tree.as_deref(),
+                        &format!("{here_path}/"),
+                        &group.below,
+                    )?
+                    .map(|sub| RawTreeEntry {
+                        mode: "040000".into(),
+                        kind: "tree".into(),
+                        oid: sub,
+                        name: head.as_bytes().to_vec(),
+                    }),
+            };
+            match (pos, new_entry) {
+                (Some(i), Some(e)) => entries[i] = e,
+                (Some(i), None) => {
+                    entries.remove(i);
+                }
+                (None, Some(e)) => entries.push(e),
+                (None, None) => {}
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        self.mktree_entries(&entries).map(Some)
+    }
+
+    /// ツリーの直下のエントリ（`ls-tree -z`）。名前は UTF-8 とは限らないので、バイト列のまま持つ。
+    fn tree_entries(&self, tree: &str) -> Result<Vec<RawTreeEntry>> {
+        let out = self.run(&["ls-tree", "-z", tree])?;
+        let mut entries = Vec::new();
+        for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            // 読めない行を飛ばすと、そのエントリが新しい木から黙って消えるので、エラーにする
+            let bad = || {
+                Error::new(
+                    Code::Git,
+                    format!(
+                        "git ls-tree の出力を読めません: {:?}",
+                        String::from_utf8_lossy(rec)
+                    ),
+                )
+            };
+            let tab = rec.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
+            let meta = std::str::from_utf8(&rec[..tab]).map_err(|_| bad())?;
+            let mut it = meta.split(' ');
+            let (Some(mode), Some(kind), Some(oid), None) =
+                (it.next(), it.next(), it.next(), it.next())
+            else {
+                return Err(bad());
+            };
+            let valid = !mode.is_empty()
+                && mode.bytes().all(|b| b.is_ascii_digit())
+                && matches!(kind, "blob" | "tree" | "commit")
+                && !oid.is_empty()
+                && oid.bytes().all(|b| b.is_ascii_hexdigit())
+                && tab + 1 < rec.len();
+            if !valid {
+                return Err(bad());
+            }
+            entries.push(RawTreeEntry {
+                mode: mode.to_string(),
+                kind: kind.to_string(),
+                oid: oid.to_string(),
+                name: rec[tab + 1..].to_vec(),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// エントリからツリーを作る（`mktree -z`）。`mktree` が並べ直すので、順番はそろえなくてよい。
+    ///
+    /// `--missing` を付けて、エントリの指すオブジェクトが手元にあるかは確かめない。変えないエントリは
+    /// `ls-tree` で読んだものをそのまま渡すだけだが、blob を持たない部分 clone（`--filter=blob:none`）では、
+    /// fetch しただけの公開ブランチの blob が手元に無く、確かめると `mktree` が失敗するため
+    /// （一時 index の `write-tree` は、足りない blob を取りに行って通っていた）。
+    fn mktree_entries(&self, entries: &[RawTreeEntry]) -> Result<String> {
+        let mut input = Vec::new();
+        for e in entries {
+            input.extend_from_slice(format!("{} {} {}\t", e.mode, e.kind, e.oid).as_bytes());
+            input.extend_from_slice(&e.name);
+            input.push(0);
+        }
+        let out = self.run_with(&["mktree", "-z", "--missing"], Some(&input), &[])?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
@@ -996,7 +1208,7 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::TestRepo;
+    use super::testutil::{TestRepo, git as git_cmd};
     use super::*;
 
     #[test]
@@ -1219,6 +1431,396 @@ mod tests {
         let head = git.text(&["rev-parse", "HEAD"]).unwrap();
         assert_eq!(head.len(), 64);
         plumbing_roundtrip(&repo);
+    }
+
+    /// テスト用: `ls-tree` の行（`<mode> <type> <oid>\t<name>`）からツリーを作る。
+    fn mktree_lines(git: &Git, lines: &[String]) -> String {
+        let input = format!("{}\n", lines.join("\n"));
+        let out = git
+            .run_with(&["mktree"], Some(input.as_bytes()), &[])
+            .unwrap();
+        String::from_utf8_lossy(&out).trim().to_string()
+    }
+
+    /// テスト用: ツリーの中のファイル（モードとパス）。
+    fn files_of(git: &Git, tree: &str) -> Vec<(String, String)> {
+        git.ls_tree(tree, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.mode, e.path))
+            .collect()
+    }
+
+    /// 次の木を index を使わずに作る（Windows で使えない名前も入れられる）。
+    /// README.md・run.sh（実行可能）・link（シンボリックリンク）・sub（サブモジュール）・
+    /// documents/c.md・documents/con.md・documents/ops/{a.md, b.md, a:b.md}
+    fn sample_tree(git: &Git) -> (String, String) {
+        let blob = git.hash_object(b"x\n", true).unwrap();
+        let commit = git.text(&["rev-parse", "HEAD"]).unwrap();
+        let ops = mktree_lines(
+            git,
+            &[
+                format!("100644 blob {blob}\ta.md"),
+                format!("100644 blob {blob}\tb.md"),
+                format!("100644 blob {blob}\ta:b.md"),
+            ],
+        );
+        let documents = mktree_lines(
+            git,
+            &[
+                format!("100644 blob {blob}\tc.md"),
+                format!("100644 blob {blob}\tcon.md"),
+                format!("040000 tree {ops}\tops"),
+            ],
+        );
+        let root = mktree_lines(
+            git,
+            &[
+                format!("100644 blob {blob}\tREADME.md"),
+                format!("100755 blob {blob}\trun.sh"),
+                format!("120000 blob {blob}\tlink"),
+                format!("160000 commit {commit}\tsub"),
+                format!("040000 tree {documents}\tdocuments"),
+            ],
+        );
+        (root, blob)
+    }
+
+    #[test]
+    fn edit_tree_adds_replaces_and_removes_paths_without_index() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let (base, blob) = sample_tree(&git);
+        let new = git.hash_object(b"new\n", true).unwrap();
+
+        let tree = git
+            .edit_tree(
+                &base,
+                &[
+                    ("documents/new/deep/x.md", Some(&new)),
+                    ("documents/ops/a.md", Some(&new)),
+                    ("documents/con.md", None),
+                ],
+            )
+            .unwrap();
+        // 変えないエントリ（Windows で使えない名前・実行可能ファイル・シンボリックリンク・サブモジュール）は
+        // モードも OID もそのまま残り、書いたファイルは 100644 になる。木の全体を比べる
+        let entry = |mode: &str, oid: &str, path: &str| TreeEntry {
+            mode: mode.into(),
+            oid: oid.into(),
+            path: path.into(),
+        };
+        let commit = git.text(&["rev-parse", "HEAD"]).unwrap();
+        let mut expected = vec![
+            entry("100644", &blob, "README.md"),
+            entry("100644", &blob, "documents/c.md"),
+            entry("100644", &new, "documents/new/deep/x.md"),
+            entry("100644", &new, "documents/ops/a.md"),
+            entry("100644", &blob, "documents/ops/a:b.md"),
+            entry("100644", &blob, "documents/ops/b.md"),
+            entry("120000", &blob, "link"),
+            entry("100755", &blob, "run.sh"),
+            entry("160000", &commit, "sub"),
+        ];
+        let mut actual = git.ls_tree(&tree, "").unwrap();
+        expected.sort_by(|a, b| a.path.cmp(&b.path));
+        actual.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(actual, expected);
+
+        // 消して空になったフォルダは木から除く
+        let tree = git
+            .edit_tree(
+                &base,
+                &[
+                    ("documents/ops/a.md", None),
+                    ("documents/ops/b.md", None),
+                    ("documents/ops/a:b.md", None),
+                ],
+            )
+            .unwrap();
+        // `ls-tree -r` は空のツリーを出さないので、フォルダそのもの（`documents` の直下）を見る
+        let names = git
+            .text(&["ls-tree", "--name-only", &format!("{tree}:documents")])
+            .unwrap();
+        assert_eq!(names.lines().collect::<Vec<_>>(), vec!["c.md", "con.md"]);
+        assert!(
+            git.top_level_names(&tree)
+                .unwrap()
+                .contains(&"documents".to_string())
+        );
+
+        // 無いパスの削除は何もしない（ファイルの下・フォルダそのものも）
+        let same = git
+            .edit_tree(
+                &base,
+                &[
+                    ("documents/none/z.md", None),
+                    ("documents/c.md/z.md", None),
+                    ("documents/ops", None),
+                ],
+            )
+            .unwrap();
+        assert_eq!(same, base);
+
+        // 全部消すと空のツリー
+        let files = files_of(&git, &base);
+        let all: Vec<(&str, Option<&str>)> =
+            files.iter().map(|(_, p)| (p.as_str(), None)).collect();
+        let empty = git.edit_tree(&base, &all).unwrap();
+        assert_eq!(empty, git.mktree_blobs(&[]).unwrap());
+    }
+
+    /// Windows で使えない名前が無い木では、一時 index で作っていたとき（read-tree → update-index →
+    /// write-tree）と同じツリーになる。SHA-1 と SHA-256 の両方で確かめる。
+    #[test]
+    fn edit_tree_matches_index_based_write() {
+        for format in ["sha1", "sha256"] {
+            edit_tree_matches_index_based_write_with(&TestRepo::with_object_format(format));
+        }
+    }
+
+    fn edit_tree_matches_index_based_write_with(repo: &TestRepo) {
+        repo.commit_files(
+            &[
+                ("documents/ops/oncall.md", "a\n"),
+                ("documents/ops/b.md", "b\n"),
+                ("documents/日本語/メモ.md", "c\n"),
+                (".docs-plus/decisions/1.json", "{}\n"),
+            ],
+            "docs",
+        );
+        let git = Git::discover(&repo.clone).unwrap();
+        let base = git.text(&["rev-parse", "HEAD^{tree}"]).unwrap();
+        let new = git.hash_object(b"new\n", true).unwrap();
+        let changes: Vec<(&str, Option<&str>)> = vec![
+            ("documents/ops/oncall.md", Some(&new)),
+            ("documents/ops/b.md", None),
+            ("documents/日本語/新しい.md", Some(&new)),
+            (".docs-plus/decisions/2.json", Some(&new)),
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        git.run_with(&["read-tree", &base], None, &env).unwrap();
+        for (path, blob) in &changes {
+            match blob {
+                Some(b) => git.run_with(
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("100644,{b},{path}"),
+                    ],
+                    None,
+                    &env,
+                ),
+                None => git.run_with(&["update-index", "--force-remove", "--", path], None, &env),
+            }
+            .unwrap();
+        }
+        let expected = String::from_utf8_lossy(&git.run_with(&["write-tree"], None, &env).unwrap())
+            .trim()
+            .to_string();
+
+        assert_eq!(git.edit_tree(&base, &changes).unwrap(), expected);
+    }
+
+    #[test]
+    fn edit_tree_rejects_bad_paths_and_file_folder_conflicts() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let (base, blob) = sample_tree(&git);
+        for path in [
+            "documents/git~1/a.md",
+            "documents/GIT~1./a.md",
+            "a/.git /b.md",
+            "a//b.md",
+            "/a.md",
+            "a.md/",
+            "../a.md",
+            "a/./b.md",
+            ".git/config",
+            "a/.GIT/b.md",
+            // HFS の別名（git が無視する見えない文字を挟んだもの）
+            "documents/\u{200c}.git/a.md",
+            "a/.g\u{200d}IT/b.md",
+            "\u{feff}.git\u{206a}/x.md",
+            // `\` の後ろ（git は `\` も区切りとみなす）
+            "documents/a\\.git/b.md",
+            "x\\GIT~1/a.md",
+        ] {
+            let e = git.edit_tree(&base, &[(path, Some(&blob))]).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
+            assert!(e.message.contains(&format!("{path:?}")), "{path}: {e:?}");
+        }
+        // `.git` の別名には、どの名前が当たったかと、次の手順を出す
+        let e = git
+            .edit_tree(&base, &[("documents/GIT~1./a.md", Some(&blob))])
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "ツリーに入れられないパスです（\"GIT~1.\" は git が `.git` とみなす名前なので、フォルダ名・ファイル名に\
+             使えません。名前を変えてください。既にある文書なら、delete してから別の名前で add してください）: \
+             \"documents/GIT~1./a.md\""
+        );
+        // 形の崩れたパスは、消すときも断る
+        for path in [
+            "a//b.md", "/a.md", "a.md/", "../a.md", "a/./b.md", "a\0b.md",
+        ] {
+            let e = git.edit_tree(&base, &[(path, None)]).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path}: {e:?}");
+            assert_eq!(
+                e.message,
+                format!(
+                    "ツリーに入れられないパスです（空・`.`・`..` のフォルダ名・ファイル名と NUL 文字は使えません）: {path:?}"
+                )
+            );
+        }
+        // git が `.git` とみなさない名前や、Windows で使えないだけの名前は、今までどおり書ける
+        for path in [
+            "documents/git~2/a.md",
+            "documents/git~10/a.md",
+            "documents/git~1x/a.md",
+            "documents/x.git/a.md",
+            "documents/.gitx/a.md",
+            "documents/.github/a.md",
+            "documents/\u{200c}git/a.md",
+            "documents/a\\b.md",
+            "documents/aux.md",
+            "documents/a:c.md",
+        ] {
+            assert!(
+                git.edit_tree(&base, &[(path, Some(&blob))]).is_ok(),
+                "{path}"
+            );
+        }
+        // フォルダと同じ名前のファイル・ファイルの下のパス・同じ名前を両方として書く。
+        // パスを変えれば直る誤りなので invalid_argument にし、メッセージには、どのパスを直せばよいか
+        // 分かるよう、ルートからのパスを入れる
+        for (changes, expected) in [
+            (
+                vec![("documents/ops", Some(blob.as_str()))],
+                "documents/ops は既にフォルダなので、同じ名前のファイルは書けません。別のパスにしてください",
+            ),
+            (
+                vec![("README.md/a.md", Some(blob.as_str()))],
+                "README.md は既にファイルなので、その下の README.md/a.md は書けません。別のパスにしてください",
+            ),
+            (
+                vec![("documents/ops/a.md/b/c.md", Some(blob.as_str()))],
+                "documents/ops/a.md は既にファイルなので、その下の documents/ops/a.md/b/c.md は書けません。別のパスにしてください",
+            ),
+            (
+                vec![("x", Some(blob.as_str())), ("x/a.md", Some(blob.as_str()))],
+                "x と x/a.md を同時に変えると、x をファイルとフォルダの両方として扱うことになるため、書けません。別のパスにしてください",
+            ),
+            (
+                vec![
+                    ("documents/y", Some(blob.as_str())),
+                    ("documents/y/a.md", Some(blob.as_str())),
+                ],
+                "documents/y と documents/y/a.md を同時に変えると、documents/y をファイルとフォルダの両方として扱うことになるため、書けません。別のパスにしてください",
+            ),
+        ] {
+            let e = git.edit_tree(&base, &changes).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{changes:?}: {e:?}");
+            assert_eq!(e.message, expected, "{changes:?}");
+        }
+    }
+
+    /// `mktree_blobs` は、渡した blob が手元にあるかを確かめる（記録の blob はどれもこの clone で
+    /// `hash-object -w` したものなので、無ければ壊れている）。
+    #[test]
+    fn mktree_blobs_rejects_missing_blob() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let missing = git.hash_object(b"never written\n", false).unwrap();
+        let e = git.mktree_blobs(&[("a.json", &missing)]).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+    }
+
+    /// `.git` とみなされる名前のフォルダがほかの手段で木に入っていても、その下の文書は消せる。
+    /// 同じフォルダのほかのエントリはそのまま残る。
+    #[test]
+    fn edit_tree_removes_paths_under_dotgit_alias() {
+        let repo = TestRepo::new();
+        let git = Git::discover(&repo.clone).unwrap();
+        let blob = git.hash_object(b"x\n", true).unwrap();
+        let alias = mktree_lines(
+            &git,
+            &[
+                format!("100644 blob {blob}\tx.md"),
+                format!("100644 blob {blob}\ty.md"),
+            ],
+        );
+        let base = mktree_lines(
+            &git,
+            &[
+                format!("100644 blob {blob}\tREADME.md"),
+                format!("040000 tree {alias}\tgit~1"),
+            ],
+        );
+        let tree = git.edit_tree(&base, &[("git~1/x.md", None)]).unwrap();
+        let paths: Vec<String> = files_of(&git, &tree).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            paths,
+            vec!["README.md".to_string(), "git~1/y.md".to_string()]
+        );
+        let tree = git
+            .edit_tree(&tree, &[("git~1/y.md", None), ("README.md", None)])
+            .unwrap();
+        assert_eq!(tree, git.mktree_blobs(&[]).unwrap());
+    }
+
+    /// blob を持たない部分 clone（`--filter=blob:none`）で、fetch しただけの公開ブランチの blob が手元に
+    /// 無くても書ける（変えないエントリの blob は取りに行かない）。
+    #[test]
+    fn edit_tree_works_in_blobless_partial_clone() {
+        let repo = TestRepo::new();
+        git_cmd(&repo.origin, &["config", "uploadpack.allowFilter", "true"]);
+        let origin = repo.origin.to_str().unwrap().replace('\\', "/");
+        let url = if origin.starts_with('/') {
+            format!("file://{origin}")
+        } else {
+            format!("file:///{origin}")
+        };
+        let partial = repo._tmp.path().join("partial");
+        git_cmd(
+            repo._tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                &url,
+                partial.to_str().unwrap(),
+            ],
+        );
+        // clone の後で公開ブランチが進む（ルートのファイルも変わる）
+        repo.commit_files(
+            &[("README.md", "# changed\n"), ("documents/a.md", "a\n")],
+            "upstream",
+        );
+        git_cmd(&partial, &["fetch", "-q", "origin"]);
+        let missing = git_cmd(
+            &partial,
+            &["rev-list", "--objects", "--missing=print", "origin/main"],
+        );
+        assert!(missing.lines().any(|l| l.starts_with('?')), "{missing}");
+
+        let git = Git::discover(&partial).unwrap();
+        let base = git.text(&["rev-parse", "origin/main^{tree}"]).unwrap();
+        let new = git.hash_object(b"new\n", true).unwrap();
+        let tree = git
+            .edit_tree(&base, &[("documents/b.md", Some(&new))])
+            .unwrap();
+        let paths: Vec<String> = git
+            .ls_tree(&tree, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, vec!["README.md", "documents/a.md", "documents/b.md"]);
     }
 
     // 以下の stderr は git 2.55（Windows）の実際の出力の形。古い git の書き方も含める
