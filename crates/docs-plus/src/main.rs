@@ -181,6 +181,10 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     };
     let last = a.last_push_at.as_deref().unwrap_or("なし");
     let mut lines = match a.last_push_status {
+        // 一度も送れていないのに ok なのは、送るものが無かったとき（status.rs の last_push_at を参照）
+        "ok" if a.last_push_at.is_none() => vec![format!(
+            "検索の記録: 送る記録はありませんでした（最後に push: なし / {unpushed}）"
+        )],
         "ok" => vec![format!(
             "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
         )],
@@ -190,7 +194,7 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
                 a.last_push_error.as_deref().unwrap_or("理由は不明")
             ),
             format!(
-                "  記録はローカルに残っています。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
+                "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
                 a.last_attempt_at.as_deref().unwrap_or("不明")
             ),
         ],
@@ -641,6 +645,15 @@ mod tests {
     }
 
     #[test]
+    fn analytics_lines_ok_without_any_push_says_nothing_to_send() {
+        let a = status("ok");
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("push 成功"), "{lines:?}");
+        assert!(lines[0].contains("送る記録はありませんでした"), "{lines:?}");
+    }
+
+    #[test]
     fn analytics_lines_failed_has_reason_and_local_note() {
         let mut a = status("failed");
         a.last_push_error = Some("権限がありません".into());
@@ -650,6 +663,7 @@ mod tests {
         assert!(text.contains("失敗"), "{text}");
         assert!(text.contains("権限がありません"), "{text}");
         assert!(text.contains("ローカルに残っています"), "{text}");
+        assert!(text.contains("検索・閲覧のときの fetch"), "{text}");
         assert!(text.contains("sync のとき"), "{text}");
         assert!(text.contains("1 時間たっていれば"), "{text}");
         assert!(text.contains("未 push 2 件"), "{text}");

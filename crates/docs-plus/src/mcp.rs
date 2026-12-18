@@ -383,7 +383,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。文書の追加・更新・削除や sync のときに、前回の試みから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
+                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
                     crate::analytics::push::classify_push_error(
                         s.analytics.last_push_error.as_deref().unwrap_or("")
                     )
@@ -736,12 +736,14 @@ mod tests {
             docs_dir: None,
         })
         .unwrap();
+        // 記録の時刻は今にする。固定の日付だと、push が 90 日より古い日を落とす（push.rs の KEEP_DAYS）ので、
+        // その日から 90 日たったあとのテストでは送るものが無くなり、push の結果を確かめるテストが通らなくなる
         let out = dp.record_events(
             crate::analytics::Actor::Human,
             vec![crate::analytics::Event::Open {
                 path: "a.md".into(),
             }],
-            1_796_990_400_000,
+            crate::state::now_ms(),
         );
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
@@ -751,18 +753,23 @@ mod tests {
     }
 
     /// 今の時刻で push する（status の lazy fetch が始める push が、1 時間の判定で重ならないように、
-    /// 固定の昔の時刻は使わない）。使った時刻を返す。
-    fn push_now(dp: &DocsPlus) -> i64 {
+    /// 固定の昔の時刻は使わない）。使った時刻と、push の結果を返す。
+    fn push_now(dp: &DocsPlus) -> (i64, crate::analytics::push::PushOutcome) {
         let now = crate::state::now_ms();
         let lock = crate::write::WriteLock::acquire(&dp.cfg.state_dir().unwrap()).unwrap();
-        dp.push_analytics(&lock, now);
-        now
+        let out = dp.push_analytics(&lock, now);
+        (now, out)
     }
 
     #[test]
     fn status_shows_analytics_ok_after_push() {
         let (_repo, dp) = analytics_repo();
-        let now = push_now(&dp);
+        let (now, out) = push_now(&dp);
+        // NothingToPush でも status は ok になるので、送れたことを結果で確かめる
+        assert!(
+            matches!(out, crate::analytics::push::PushOutcome::Pushed { .. }),
+            "{out:?}"
+        );
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         let a = &v["result"]["analytics"];
         assert_eq!(a["enabled"], true);
@@ -777,7 +784,12 @@ mod tests {
     fn status_shows_analytics_failure_with_next_step() {
         let (repo, dp) = analytics_repo();
         repo.reject_pushes("権限がありません");
-        push_now(&dp);
+        let (_, out) = push_now(&dp);
+        // 送るものが無い（NothingToPush）ではなく、送って拒否された
+        assert!(
+            matches!(out, crate::analytics::push::PushOutcome::Failed(_)),
+            "{out:?}"
+        );
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
         let a = &v["result"]["analytics"];
         assert_eq!(a["last_push_status"], "failed");
@@ -793,6 +805,7 @@ mod tests {
         assert!(next.contains("権限またはブランチ保護"), "{next}");
         assert!(!next.contains("権限がありません"), "{next}");
         assert!(next.contains("ローカルに残っており"), "{next}");
+        assert!(next.contains("検索・閲覧のときの fetch"), "{next}");
         assert!(next.contains("1 時間たっていれば"), "{next}");
     }
 

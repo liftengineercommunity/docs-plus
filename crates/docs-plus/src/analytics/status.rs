@@ -10,7 +10,7 @@ use crate::app::{DocsPlus, iso8601};
 
 use super::day::day_index;
 use super::log::UserLog;
-use super::push::{PushState, load_push_state, sanitize_push_error};
+use super::push::{PushState, load_push_state, sanitize_push_error, user_push_refusal};
 use super::store::{read_local, user_file};
 use super::{ANALYTICS_DIR, KEEP_DAYS};
 
@@ -19,13 +19,15 @@ use super::{ANALYTICS_DIR, KEEP_DAYS};
 pub struct AnalyticsStatus {
     /// 記録を取っているか（`[user] analytics = false` なら false）。
     pub enabled: bool,
-    /// 最後に push できた時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
+    /// 最後に記録を main に送れた（Pushed になった）時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
+    /// 「送るものが無かった」push では進まない（`last_push_status` は ok でも、この時刻は古いままのことがある）。
     pub last_push_at: Option<String>,
-    /// `ok`（最後の試みが成功）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
+    /// `ok`（最後の試みが成功、または送るものが無かった）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
     pub last_push_status: &'static str,
     /// `failed` のときの理由。
     pub last_push_error: Option<String>,
-    /// 最後に push を試みた時刻（成否を問わない）。
+    /// 最後に記録を送ろうとした（Pushed か Failed になった）時刻。成否は問わない。
+    /// 「送るものが無かった」push では進まない。次の push はここから 1 時間後から。
     pub last_attempt_at: Option<String>,
     /// origin の公開ブランチの自分のファイルに、ローカルの記録を比べて足りない件数。
     /// 数えられないとき（origin に公開ブランチが無い・読めない・opt-out）は null。
@@ -121,11 +123,17 @@ impl DocsPlus {
     }
 
     /// origin の公開ブランチの自分のファイルに無い、ローカルの記録の件数（git は 4 回前後）。
-    /// origin に公開ブランチが無い・読み込みに失敗した・ファイルが壊れている・ローカルが読めないときは None
+    /// origin に公開ブランチが無い・読み込みに失敗した・ファイルが壊れている・ローカルが読めない・
+    /// push しない利用者名（unknown・ASCII 以外など）のときは None
     /// （git の失敗を「全部未 push」と見せない）。ファイルが本当に無いときだけ空と比べる。
     /// push と同じ規則で、90 日より古い日は数えない。
     /// まだ書かれていない保留分は数えない（ロックを取らず、書き込みもしない）。
     fn count_unpushed(&self, now_ms: i64) -> Option<usize> {
+        // push しない名前（unknown・ASCII 以外など）は、main に自分のファイルが書かれない。`山田 taro` は
+        // `taro.json` に、`山田太郎` は `user.json` に落ちて、ほかの人のファイルと比べてしまうので、数えない
+        if user_push_refusal(&self.cfg.user).is_some() {
+            return None;
+        }
         let git = &self.cfg.git;
         let mut local = read_local(git, &self.cfg.user).ok()?.log;
         local.prune(day_index(now_ms), KEEP_DAYS);
@@ -153,7 +161,7 @@ mod tests {
     use crate::analytics::push::PushOutcome;
     use crate::analytics::{Actor, Event};
     use crate::config::Overrides;
-    use crate::git::testutil::TestRepo;
+    use crate::git::testutil::{TestRepo, git};
     use crate::write::WriteLock;
 
     const NOW: i64 = 1_796_990_400_000; // 2026-12-11T12:00:00Z
@@ -442,7 +450,46 @@ mod tests {
         let s = dp.analytics_status_at(later);
         assert_eq!(s.last_push_status, "ok");
         assert_eq!(s.last_push_error, None);
-        assert!(s.last_push_at.is_some());
+        // 何も送っていないので、時刻は進まない（最後に送ろうとしたのは失敗のとき。成功した時刻は無いまま）
+        assert_eq!(s.last_push_at, None);
+        assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+    }
+
+    #[test]
+    fn unpushed_is_null_for_names_that_push_refuses() {
+        // push しない名前（ASCII 以外・unknown）は、main の自分のファイルが書かれない。
+        // `山田 taro` は taro.json に落ちるので、同じ名前の別の人（taro）のファイルと比べてしまう。
+        // taro が push した記録（main の taro.json）と同じ内容のローカルの記録がある `山田 taro` は、0 件と数えてしまっていた
+        let shared = repo();
+        git(&shared.clone, &["config", "user.name", "taro"]);
+        let taro = open(&shared);
+        record(&taro, &["ops/release.md", "ops/oncall.md"]);
+        assert!(matches!(push(&taro, NOW), PushOutcome::Pushed { .. }));
+        git(&shared.clone, &["config", "user.name", "山田 taro"]);
+        let dp = open(&shared);
+        assert_eq!(dp.cfg.user, "山田 taro");
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, None);
+        // 近い入力: ASCII の名前（taro）は今までどおり数える
+        git(&shared.clone, &["config", "user.name", "taro"]);
+        assert_eq!(open(&shared).analytics_status_at(NOW).unpushed, Some(0));
+        // ほかの push しない名前も null
+        for name in ["山田太郎", "unknown"] {
+            let repo = repo();
+            git(&repo.clone, &["config", "user.name", name]);
+            repo.push_from_other(
+                &[(
+                    ".docs-plus/analytics/taro.json",
+                    "{\"schema\":1,\"user\":\"taro\",\"days\":{}}\n",
+                )],
+                "taro",
+            );
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+            let dp = open(&repo);
+            assert_eq!(dp.cfg.user, name);
+            record(&dp, &["ops/release.md", "ops/oncall.md"]);
+            let s = dp.analytics_status_at(NOW);
+            assert_eq!(s.unpushed, None, "{name}: {s:?}");
+        }
     }
 
     fn alice_json() -> String {

@@ -29,13 +29,14 @@ pub const PUSH_STATE_FILE: &str = "analytics-push.json";
 /// 前回までの push の結果。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PushState {
-    /// 最後に push を試みた時刻（ミリ秒）。1 時間の条件はここから数える。
+    /// 最後に実際に送ろうとした（Pushed か Failed になった）時刻（ミリ秒）。1 時間の条件はここから数える。
+    /// 「送るものが無かった」（NothingToPush）では進めない（進めると、そのあとの 1 時間に足した記録が送られない）。
     #[serde(default)]
     pub last_attempt_at_ms: Option<i64>,
-    /// 最後に push できた時刻（ミリ秒）。
+    /// 最後に push できた（Pushed になった）時刻（ミリ秒）。失敗や NothingToPush では進めない。
     #[serde(default)]
     pub last_success_at_ms: Option<i64>,
-    /// `ok` か `failed`。
+    /// `ok`（最後の push が成功か、送るものが無かった）か `failed`。
     #[serde(default)]
     pub last_outcome: Option<String>,
     /// 失敗の理由。
@@ -99,7 +100,7 @@ pub fn redact_url_credentials(raw: &str) -> String {
     out
 }
 
-/// last_error に保存する最大の文字数。
+/// last_error に保存する最大の文字数（status・docs+ status に 1 行で出せる長さ）。変えると、`classify_push_error` が `gh013` で見分ける前提（300 文字で切ると `[remote rejected]` の行が残らない）と、`failure_reason_is_one_line_within_300_chars` がずれる。
 const ERROR_MAX_CHARS: usize = 300;
 
 /// 失敗の理由を、保存・表示できる形に整える。
@@ -136,15 +137,13 @@ pub fn classify_push_error(error: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける。
     // 利用者名を文中に含む理由のうち、名前の後ろに分類の語が来ないもの（既定値・ファイル名を作れない）は
-    // 文頭の固定の文言で見分ける（名前に「予約名」などが入っていてもずれないように）
+    // 文頭の固定の文言で見分ける（名前に「既定値」などが入っていてもずれないように）
     if e.starts_with("利用者名が既定値") {
         "利用者名が既定値のままです"
     } else if e.starts_with("利用者名からファイル名を作れない") {
         "利用者名に英数字が無く、ファイル名を作れません"
     } else if e.starts_with("利用者名に ascii 以外") {
         "利用者名に ASCII 以外の文字があり、ファイル名にできません"
-    } else if e.starts_with("利用者名（") && has(&["予約名"]) {
-        "利用者名から作るファイル名が Windows の予約名です"
     } else if e.starts_with("main に大文字小文字") {
         "main のファイル名と大文字小文字が衝突しています"
     } else if e.starts_with("origin に公開ブランチ") {
@@ -163,11 +162,27 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "user interactivity has been disabled",
     ]) {
         "資格情報が保存されていません。git push を一度手で実行して保存してください"
+    } else if !e.contains("remote:")
+        && has(&[
+            // 自分の側のファイルを書けない失敗。io::Error の文言（`入出力に失敗しました: Permission denied (os error 13)`）と、
+            // git が .git に書けないときの文言。どれも「permission」「denied」を含むが、権限・認証ではない
+            // （リモートが同じ語を出すときは `remote:` の行なので除く）
+            "入出力に失敗しました",
+            "os error 13",
+            "insufficient permission",
+            "unable to create '",
+        ])
+    {
+        "ローカルのファイルを書けませんでした（.git・状態フォルダの書き込み権限と、別の git の実行を確かめてください）"
     } else if has(&[
         // 認証が通らない（ssh の鍵・ホストの鍵、https のトークンや保存された資格情報）。権限・ブランチ保護とは
         // 次の手順が違う（鍵や資格情報を直す）ので分ける。GitHub の権限の拒否（`Permission to o/r denied`・403）は
-        // ここに入れない（`permission denied (` は ssh の認証の失敗だけが出す）
-        "permission denied (",
+        // ここに入れない。ssh の認証の失敗は `Permission denied (publickey,password).` のように方式を括弧で付けるので、
+        // 括弧の中の語まで見る（`Permission denied (os error 13)` のような io::Error は認証ではない）
+        "permission denied (publickey",
+        "permission denied (password",
+        "permission denied (keyboard-interactive",
+        "permission denied (gssapi",
         "authentication failed",
         "host key verification failed",
         "invalid username or password",
@@ -209,42 +224,27 @@ pub fn classify_push_error(error: &str) -> &'static str {
     }
 }
 
-/// ファイル名（拡張子を除く）が Windows の予約名か（`CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・
-/// `LPT0`〜`LPT9`。最初の `.` より前で、大文字小文字を区別せずに比べる）。こうした名前のファイルが
-/// main に入ると、Windows の clone では main を取り出せなくなる（git が `invalid path` で止まる）。
-/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず取り出せる。`LPT0` は拒まれる。
-/// `user_slug` が避ける名前とも同じ）。
-fn is_windows_reserved_name(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or_default();
-    matches!(
-        base.to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'0'..=b'9']
-    )
-}
-
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
-/// NothingToPush は「main に全部ある」ので、成功と同じ扱い（last_commit は変えない）。
+/// NothingToPush は「main に全部ある」ので、状態（last_outcome・last_error）だけ ok にして、前の失敗を消す。
+/// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
+/// NotDue になり、設計の「前回の push から 1 時間」より送るのが遅れる。
+/// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
-    s.last_attempt_at_ms = Some(now_ms);
     match outcome {
         PushOutcome::Pushed { commit, .. } => {
+            s.last_attempt_at_ms = Some(now_ms);
             s.last_success_at_ms = Some(now_ms);
             s.last_outcome = Some("ok".into());
             s.last_error = None;
             s.last_commit = Some(commit.clone());
         }
         PushOutcome::NothingToPush => {
-            s.last_success_at_ms = Some(now_ms);
             s.last_outcome = Some("ok".into());
             s.last_error = None;
         }
         PushOutcome::Failed(msg) => {
+            s.last_attempt_at_ms = Some(now_ms);
             s.last_outcome = Some("failed".into());
             s.last_error = Some(sanitize_push_error(msg));
         }
@@ -262,7 +262,7 @@ pub struct BackgroundPush {
 }
 
 impl DocsPlus {
-    /// push してよいか（fetch の成否・前回の試みから 1 時間）。してよければ None、しないなら返す結果。
+    /// push してよいか（fetch の成否・前回の送信（Pushed か Failed）から 1 時間）。してよければ None、しないなら返す結果。
     fn push_not_due(&self, fetched: bool, now_ms: i64) -> Option<PushOutcome> {
         if !fetched {
             return Some(PushOutcome::Skipped);
@@ -281,7 +281,7 @@ impl DocsPlus {
         None
     }
 
-    /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を見て push する。
+    /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を見て push する。
     /// 呼び出し元がロックを持っていること（ここでは取り直さない）。
     pub(crate) fn analytics_after_fetch(
         &self,
@@ -302,7 +302,7 @@ impl DocsPlus {
         self.push_analytics(lock, now_ms)
     }
 
-    /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を満たせば、
+    /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を満たせば、
     /// push を別スレッドで始めて待たずに戻る（始めたら true）。ロックはスレッドに渡し、push が終われば外れる。
     /// その間、ほかの lazy fetch はロックを取れずにスキップし、書き込み系はロックを待つ。
     /// 保留分の記録は、呼び出し元の `fetch_origin_with` が書いてあること。
@@ -405,7 +405,9 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     }
     if let Ok(dir) = cfg.state_dir() {
         let prev = load_push_state(&dir);
+        // 変わらないとき（送るものが無いのが続くとき）は書かない
         if let Some(next) = apply_outcome(&prev, &outcome, now_ms)
+            && next != prev
             && let Err(e) = save_push_state(&dir, &next)
         {
             tracing::warn!("push の結果を保存できませんでした: {e}");
@@ -414,45 +416,48 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     outcome
 }
 
-fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
-    let git = &cfg.git;
-    let user = &cfg.user;
+/// 利用者名のせいで、記録を main に push しない理由（push できる名前なら None）。
+/// push と、status の未 push の数え方（`count_unpushed`）が同じ名前の扱いになるよう、ここだけに置く
+/// （push しない名前の main のファイルは、別の人のものか、書かれていないので、比べても意味が無い）。
+pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     // 名前が決まらない人（unknown・エスケープで空）は共有のファイルに書かない（同じファイルに混ざるため）。
     // 理由は分けて出す（日本語だけの名前は既定値ではない）。文頭は固定の文言にし、利用者名は後ろに置く
     // （status で理由を分類するときに文頭で見分けられ、名前に何が入っていても分類がずれないように）
     if user == "unknown" {
-        return Ok(PushOutcome::Failed(
+        return Some(
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
              config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
                 .to_string(),
-        ));
+        );
     }
     if crate::write::escape_ref_part(user).is_empty() {
-        return Ok(PushOutcome::Failed(format!(
+        return Some(format!(
             "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません\
              （こうした名前の人どうしで記録が混ざるため）。利用者名: {user:?}。\
              config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
-        )));
+        ));
     }
     // ファイル名にするときに ASCII 以外の文字（日本語など）は落ちるので、`山田 taro` と `佐藤 taro` が
     // どちらも `taro.json` になり、別の人の記録が 1 人分として混ざる。落ちる文字がある名前では送らない
     if !user.is_ascii() {
-        return Ok(PushOutcome::Failed(format!(
+        return Some(format!(
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: {user:?}。\
              config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
-        )));
+        ));
+    }
+    None
+}
+
+fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
+    let git = &cfg.git;
+    let user = &cfg.user;
+    if let Some(reason) = user_push_refusal(user) {
+        return Ok(PushOutcome::Failed(reason));
     }
     let slug = crate::write::user_slug(user);
     let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
-    // Windows の予約名のファイルは、Windows の clone で main を取り出せなくするので書かない
-    // （Windows の git はツリーを作る時点で断るが、ほかの OS の git は通してしまう）
-    if is_windows_reserved_name(&slug) {
-        return Ok(PushOutcome::Failed(format!(
-            "利用者名（{user:?}）から作るファイル名（{file}）が Windows の予約名のため、main には push しません\
-             （Windows で main を取り出せなくなるため）。config.local.toml の [user] name を別の名前にしてください。記録はローカルに残っています"
-        )));
-    }
+    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）ので、ここでは調べない。
     let today = day_index(now_ms);
     let mut local = match read_local(git, user) {
         Ok(l) => l.log,
@@ -741,6 +746,31 @@ mod tests {
         ] {
             assert_eq!(c(e), AUTH, "{e}");
         }
+        // ローカルの書き込みの失敗（io::Error・git が .git に書けない）は、認証でも権限・ブランチ保護でもない
+        // （直す場所が違う: 鍵や管理者への依頼ではなく、自分の .git の権限）
+        const LOCAL: &str = "ローカルのファイルを書けませんでした（.git・状態フォルダの書き込み権限と、別の git の実行を確かめてください）";
+        for e in [
+            "入出力に失敗しました: Permission denied (os error 13)",
+            // Windows では OS の言語で出る（日本語の環境では os error 5）
+            "入出力に失敗しました: アクセスが拒否されました。 (os error 5)",
+            "error: insufficient permission for adding an object to repository database .git/objects",
+            "fatal: Unable to create 'C:/r/.git/refs/heads/docs-plus-analytics.lock': Permission denied",
+            "main への push に失敗しました: error: insufficient permission for adding an object to repository database .git/objects\nfatal: failed to write commit object",
+        ] {
+            assert_eq!(c(e), LOCAL, "{e}");
+        }
+        // リモートが出す同じ語は、ローカルではなく権限（remote: の行）
+        assert!(
+            c("remote: error: insufficient permission for adding an object to repository database ./objects")
+                .contains("権限")
+        );
+        // ssh の認証の失敗は、どの方式でも認証
+        for e in [
+            "user@host: Permission denied (publickey,password).",
+            "user@host: Permission denied (keyboard-interactive).",
+        ] {
+            assert_eq!(c(e), AUTH, "{e}");
+        }
         // 認証の文言が混ざっても、GitHub の権限の拒否（403・ブランチ保護）は権限のまま
         assert!(c("remote: Permission to o/r.git denied to u. fatal: unable to access: The requested URL returned error: 403").contains("権限"));
         assert_eq!(
@@ -779,10 +809,6 @@ mod tests {
             (
                 "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、main には push しません。利用者名: \"山田 taro\"。",
                 "ASCII 以外",
-            ),
-            (
-                "利用者名（\"con\"）から作るファイル名（.docs-plus/analytics/con.json）が Windows の予約名のため、main には push しません",
-                "予約名",
             ),
             (
                 "main に大文字小文字だけ違う記録ファイル（.docs-plus/analytics/Taro.json）があるため、push しません",
@@ -1267,59 +1293,37 @@ mod push_tests {
     }
 
     #[test]
-    fn skips_push_for_windows_reserved_file_name() {
-        // `con.json` などが main に入ると、Windows の clone で main を取り出せなくなる
-        for name in ["con", "Aux.Team", "com1", "NUL"] {
+    fn pushes_windows_reserved_user_names_with_underscore_file_name() {
+        // `con.json` などが main に入ると Windows の clone で main を取り出せなくなるので、
+        // 予約名の利用者は `_` を足したファイル名（#66）で push する
+        for (name, file) in [
+            ("con", "con_.json"),
+            ("Aux.Team", "Aux_.Team.json"),
+            ("com1", "com1_.json"),
+            ("NUL", "NUL_.json"),
+            // `com0` は git for Windows も通すので、そのまま
+            ("com0", "com0.json"),
+        ] {
             let repo = repo();
             git(&repo.clone, &["config", "user.name", name]);
             let dp = open(&repo);
             record(&dp, vec![open_event("ops/release.md")], NOW);
-            let head = origin_head(&repo);
             let l = lock(&dp);
             let out = dp.push_analytics(&l, NOW);
-            assert!(
-                matches!(out, PushOutcome::Failed(ref m) if m.contains("予約名")),
-                "{name}: {out:?}"
+            assert!(matches!(out, PushOutcome::Pushed { .. }), "{name}: {out:?}");
+            git(
+                &repo.origin,
+                &[
+                    "cat-file",
+                    "-e",
+                    &format!("main:.docs-plus/analytics/{file}"),
+                ],
             );
-            assert_eq!(origin_head(&repo), head, "{name}");
-            let saved = load_push_state(&dp.cfg.state_dir().unwrap());
-            assert_eq!(saved.last_outcome.as_deref(), Some("failed"), "{name}");
-        }
-        // `com0` は git for Windows も通すので push する
-        let repo = repo();
-        git(&repo.clone, &["config", "user.name", "com0"]);
-        let dp = open(&repo);
-        record(&dp, vec![open_event("ops/release.md")], NOW);
-        let l = lock(&dp);
-        let out = dp.push_analytics(&l, NOW);
-        assert!(matches!(out, PushOutcome::Pushed { .. }), "{out:?}");
-        git(
-            &repo.origin,
-            &["cat-file", "-e", "main:.docs-plus/analytics/com0.json"],
-        );
-    }
-
-    #[test]
-    fn windows_reserved_names_are_detected() {
-        for s in [
-            "con", "CON", "Prn", "aux", "nul", "COM1", "com9", "lpt0", "lpt9", "Aux.Team",
-        ] {
-            assert!(is_windows_reserved_name(s), "{s}");
-        }
-        // git for Windows は COM0 を拒まない（Windows 11 でも取り出せる）。LPT0 は拒む
-        for s in [
-            "com0",
-            "COM0.team",
-            "Conan",
-            "console",
-            "auxiliary",
-            "com",
-            "COM10",
-            "lpt",
-            "nul-team",
-            "user",
-        ] {
-            assert!(!is_windows_reserved_name(s), "{s}");
+            let tree = git(
+                &repo.origin,
+                &["ls-tree", "--name-only", "main:.docs-plus/analytics"],
+            );
+            assert_eq!(tree.trim(), file, "{name}");
         }
     }
 
@@ -1351,11 +1355,11 @@ mod push_tests {
         let dir = dp.cfg.state_dir().unwrap();
         let l = lock(&dp);
         assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
-        // NothingToPush は成功と同じ扱い（last_commit は無いまま）
+        // NothingToPush は状態だけ ok にする。何も送っていないので、時刻（送信・成功）は進めない
         let s = load_push_state(&dir);
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
-        assert_eq!(s.last_attempt_at_ms, Some(NOW));
-        assert_eq!(s.last_success_at_ms, Some(NOW));
+        assert_eq!(s.last_attempt_at_ms, None);
+        assert_eq!(s.last_success_at_ms, None);
         assert_eq!(s.last_commit, None);
         drop(l);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -1449,22 +1453,81 @@ mod after_fetch_tests {
             dp.analytics_after_fetch(&l, true, NOW + HOUR),
             PushOutcome::Pushed { .. }
         ));
-        // 61 分後に新しい記録が無ければ NothingToPush。成功と同じ扱いで、試みの時刻が進む
+        // 61 分後に新しい記録が無ければ NothingToPush。状態は ok のままで、時刻は進まない
         let before = load_push_state(&dir);
         let t = NOW + 2 * HOUR + 60_000;
         assert_eq!(
             dp.analytics_after_fetch(&l, true, t),
             PushOutcome::NothingToPush
         );
-        let after = load_push_state(&dir);
-        assert_eq!(after.last_attempt_at_ms, Some(t));
-        assert_eq!(after.last_success_at_ms, Some(t));
-        assert_eq!(after.last_commit, before.last_commit);
-        // 1 時間の判定は、この NothingToPush の試みから数える
+        assert_eq!(load_push_state(&dir), before);
+        assert_eq!(before.last_attempt_at_ms, Some(NOW + HOUR));
+        assert_eq!(before.last_success_at_ms, Some(NOW + HOUR));
+        // 1 時間の判定は、前回の送信（Pushed）から数える。NothingToPush からは数えない
         assert_eq!(
             dp.analytics_after_fetch(&l, true, t + HOUR - 1),
-            PushOutcome::NotDue
+            PushOutcome::NothingToPush
         );
+        assert_eq!(load_push_state(&dir), before);
+    }
+
+    #[test]
+    fn record_added_after_nothing_to_push_is_sent_without_waiting() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        // 1 時間 + 1 分後: 新しい記録が無いので NothingToPush（時刻は進めない）
+        let t = NOW + HOUR + 60_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, t),
+            PushOutcome::NothingToPush
+        );
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, Some(NOW));
+        // その 1 分後に記録を足して fetch: 前回の Pushed から 1 時間以上たっているので、待たずに送る
+        drop(l);
+        record(&dp, vec![open_event("ops/oncall.md")], t + 60_000);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, t + 60_000),
+            PushOutcome::Pushed { .. }
+        ));
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_attempt_at_ms, Some(t + 60_000));
+        assert_eq!(s.last_success_at_ms, Some(t + 60_000));
+    }
+
+    #[test]
+    fn nothing_to_push_clears_failure_but_not_timestamps() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        repo.reject_pushes("権限がありません");
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Failed(_)
+        ));
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、ok に戻る。時刻は失敗のときのまま
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, later),
+            PushOutcome::NothingToPush
+        );
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, None);
     }
 
     #[test]
@@ -1607,9 +1670,6 @@ mod fetch_origin_tests {
         let (r, _) = dp.get(&p).unwrap();
         // get の lazy fetch が別スレッドで始めた push（送るものは無い）が、記録のロックの待ちと重ならないように
         dp.wait_background_push();
-        // その push は「送るものが無かった」ことが試みとして保存される（#33。1 時間の判定はそこから数える）。
-        // 以降のテストは「記録を書いてから初めての push」を見るので、保存した結果を消しておく
-        let _ = std::fs::remove_file(dp.cfg.state_dir().unwrap().join(PUSH_STATE_FILE));
         let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
@@ -1695,13 +1755,13 @@ mod fetch_origin_tests {
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
         let before = git(&repo.origin, &["rev-parse", "main"]);
+        // get の lazy fetch の push（送るものは無かった）の結果は残っている。dry-run はそれを変えない
+        let state_before = load_push_state(&dp.cfg.state_dir().unwrap());
         let r = dp.sync(true).unwrap();
         assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
         assert_eq!(r.to, before);
-        assert_eq!(
-            load_push_state(&dp.cfg.state_dir().unwrap()),
-            PushState::default()
-        );
+        assert_eq!(load_push_state(&dp.cfg.state_dir().unwrap()), state_before);
+        assert_eq!(state_before.last_attempt_at_ms, None);
         // 記録はローカルに残っていて、あとで通常の fetch のときに送られる
         assert!(
             !read_local(&dp.cfg.git, "Test User")
