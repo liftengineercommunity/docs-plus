@@ -211,6 +211,8 @@ pub fn classify_push_error(error: &str) -> &'static str {
     ]) {
         "権限またはブランチ保護で拒否されています"
     } else if has(&[
+        // docs+ が git を時間切れで止めたときの文言に入れる印。文言の言い回しが変わっても外れない
+        crate::git::TIMED_OUT_MARK,
         "timed out",
         "timeout",
         "resolve host",
@@ -852,7 +854,10 @@ mod tests {
             assert!(got.contains(want), "{reason}: {got}");
             assert!(!got.contains("last_push_error"), "{reason}: {got}");
         }
-        assert!(c("Connection timed out").contains("ネットワーク"));
+        assert_eq!(
+            c("Connection timed out"),
+            "ネットワークまたはタイムアウトの問題です"
+        );
         assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
         assert!(c("なぞのエラー").contains("last_push_error"));
         // 送り直しの回数を使い切った競合は、権限ではなく「重なった」
@@ -1392,6 +1397,30 @@ mod push_tests {
         assert_eq!(s.last_success_at_ms, Some(NOW + 5));
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
         assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
+    }
+
+    #[test]
+    fn push_timeout_reason_is_classified_as_network() {
+        // git.rs が時間切れで止めたときの、実際のエラーの文言
+        let repo = repo();
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 20\n");
+        let e = crate::git::Git::discover(&repo.clone)
+            .unwrap()
+            .push_with_timeout(
+                REMOTE,
+                "HEAD:refs/heads/slow",
+                std::time::Duration::from_millis(800),
+            )
+            .unwrap_err();
+        assert!(crate::git::is_timeout(&e), "{}", e.message);
+        let saved = sanitize_push_error(&format!(
+            "main への push に失敗しました: {}。記録はローカルに残っており、次回に送り直します",
+            e.message
+        ));
+        assert_eq!(
+            classify_push_error(&saved),
+            "ネットワークまたはタイムアウトの問題です"
+        );
     }
 
     /// push が実際に保存する失敗の理由（切り詰めた例文ではなく）を分類する。

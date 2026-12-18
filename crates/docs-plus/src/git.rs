@@ -70,8 +70,8 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// 時間切れのエラーの文言に入れる印。`is_timeout` で見分ける。
-const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
+/// 時間切れのエラーの文言に入れる印。`is_timeout` と、push の失敗の分類（analytics）が見分けに使う。
+pub(crate) const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
 
 /// `push`・`fetch_branch` が時間切れで止められたときのエラーか（同じ原因で続けて試しても、
 /// ロックを持ったまま待つ時間が増えるだけなので、呼び出し側はやり直さない）。
