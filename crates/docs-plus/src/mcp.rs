@@ -45,7 +45,7 @@ my_branches に merged_on_origin（マージ済み）や local_only（未 push�
 update / delete には、get で読んだときの blob を base として渡してください。複数の文書にまたがる整合の変更は、同じ group を付けると1つの PR にまとまります。\
 reason に変更理由を書いてください（PR の説明になります）。\n\
 4. 書いた後は、結果の state.stage を見て「レビュー待ちです（pushed）。まだ正本ではありません」のように伝えてください。「書いた」と「正本になった」を混同させないでください。\n\
-5. 食い違いの判断、ローカルの公開ブランチへの取り込み（sync）は、メンバーの了承なしに行わないでください。status の origin_ahead で origin が先に進んでいると分かったら、メンバーに伝えてください。\n\
+5. 食い違いの判断、ローカルの公開ブランチへの取り込み（sync）は、メンバーの了承なしに行わないでください。status の origin_ahead で origin の文書が先に進んでいる（doc_commits が 1 以上）と分かったら、メンバーに伝えてください。文書を変えない先行（検索の行動の記録の push など）は、next_step に出ません。\n\
 6. 実装や調査が一区切りしたら、決まったこと・分かったことに関係する文書の更新（または新しい文書）をメンバーに提案してください。\n\
 7. 秘密情報（トークン・パスワード・秘密鍵など）は文書に書かないでください。書こうとすると拒否されます。例として示すときはダミー（<API_KEY> など）にしてください。\n\
 すべての応答の as_of は、どの時点の情報かを示します。fetch_status が failed のときや古いときは、回答にそのことを添えてください。";
@@ -372,8 +372,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                     s.my_branches.local_only
                 ));
             }
+            // 文書が変わっていない先行（検索の記録の push など）では勧めない。勧めると、記録を push するたびに
+            // 全員の AI がメンバーに取り込みを聞く
             if let Some(a) = &s.origin_ahead
-                && a.commits > 0
+                && a.doc_commits > 0
             {
                 steps.push(format!(
                     "origin の公開ブランチがローカルより {} コミット先にあります（うち文書の変更 {} 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください",
@@ -832,6 +834,46 @@ mod tests {
         );
         assert!(next.contains("書き込めるはずの人で出ているとき"), "{next}");
         assert!(next.contains("管理者に伝えてください"), "{next}");
+    }
+
+    #[test]
+    fn status_does_not_advise_sync_when_origin_only_gained_analytics_commits() {
+        let (repo, dp) = analytics_repo();
+        let (_, out) = push_now(&dp);
+        assert!(
+            matches!(out, crate::analytics::push::PushOutcome::Pushed { .. }),
+            "{out:?}"
+        );
+        repo.push_from_other(
+            &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
+            "alice",
+        );
+        dp.fetch().unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        // 数はそのまま出す。文書は古くないので、取り込みは勧めない
+        let ahead = &v["result"]["origin_ahead"];
+        assert_eq!(ahead["commits"], 2, "{ahead}");
+        assert_eq!(ahead["doc_commits"], 0, "{ahead}");
+        let next = v["next_step"].as_str().unwrap_or("");
+        assert!(!next.contains("コミット先"), "{next}");
+        assert!(!next.contains("sync"), "{next}");
+    }
+
+    #[test]
+    fn status_advises_sync_when_documents_changed_on_origin() {
+        let (repo, dp) = analytics_repo();
+        repo.push_from_other(
+            &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
+            "alice",
+        );
+        repo.push_from_other(&[("documents/b.md", "---\ntitle: B\n---\n")], "b");
+        dp.fetch().unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let next = v["next_step"].as_str().unwrap();
+        assert_eq!(
+            next.lines().next().unwrap(),
+            "origin の公開ブランチがローカルより 2 コミット先にあります（うち文書の変更 1 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください"
+        );
     }
 
     /// 権限の拒否で push が失敗したまま 2 時間たち、次の読み取りで push が送り直される状態にする。
