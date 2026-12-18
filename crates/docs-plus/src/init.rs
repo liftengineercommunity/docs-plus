@@ -137,6 +137,9 @@ pub struct Prereqs {
     pub head_commit: bool,
     /// origin のブランチ名（`refs/remotes/origin/*`、`HEAD` は除く。直近の fetch の時点）
     pub origin_branches: Vec<String>,
+    /// origin/HEAD が指すブランチ（`origin_branches` の中にあるものだけ）。
+    /// 無い・指す先が無い・読めないときは None（git の版によっては fetch しても origin/HEAD ができない）
+    pub origin_head: Option<String>,
     /// `.gitignore` に init の書く行以外の行がある（自分で書いた行がある）
     pub own_gitignore: bool,
     /// 今のブランチ（`git symbolic-ref --short HEAD`。コミットが無くても分かる）。分からなければ None
@@ -234,6 +237,8 @@ fn check_prereqs(git: &Git) -> Prereqs {
         .resolve_commit(&format!("refs/remotes/{REMOTE}/{public_branch}"))
         .is_some();
     let root = git.root();
+    let origin_branches = origin_branches(git);
+    let origin_head = config::origin_head_branch(git).filter(|h| origin_branches.contains(h));
     let add_files = [GITIGNORE_FILE, CONFIG_FILE]
         .into_iter()
         .filter(|f| root.join(f).exists() && is_ignored(root, f) != Some(true))
@@ -248,7 +253,8 @@ fn check_prereqs(git: &Git) -> Prereqs {
         has_origin: git.remote_url(REMOTE).is_some(),
         config_error,
         head_commit: git.resolve_commit("HEAD").is_some(),
-        origin_branches: origin_branches(git),
+        origin_branches,
+        origin_head,
         own_gitignore: false,
         current_branch: git
             .text(&["symbolic-ref", "--short", "HEAD"])
@@ -724,6 +730,24 @@ fn outside_repo_error(e: Error, repo_given: bool) -> Error {
 /// 手順の字下げ（項目より深く）。
 const STEP: &str = "       ";
 
+/// 案内に並べる origin のブランチ名の数の上限。大きいリポジトリでは何百にもなり、1 行が読めなくなるので、
+/// 選ぶ手がかりになる数だけ出して残りは git branch -r に任せる（5 は目安で、測ってはいない）
+const MAX_LISTED_BRANCHES: usize = 5;
+
+/// ブランチ名を「、」でつなぐ。`MAX_LISTED_BRANCHES` を超えたら、残りは個数だけにする。
+fn list_branches(branches: &[String]) -> String {
+    let shown = branches
+        .iter()
+        .take(MAX_LISTED_BRANCHES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、");
+    match branches.len().checked_sub(MAX_LISTED_BRANCHES) {
+        Some(rest) if rest > 0 => format!("{shown} ほか {rest} 個"),
+        _ => shown,
+    }
+}
+
 fn branch_from_label(p: &Prereqs) -> &'static str {
     match p.branch_from {
         PrereqBranchFrom::LocalConfig => ".docs-plus/config.local.toml の public_branch",
@@ -881,22 +905,45 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
             if p.has_origin {
                 step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
             }
-        } else if let Some(first) = p.origin_branches.first() {
-            // fetch しただけで、今のブランチ（HEAD）がまだコミットを指さない。git branch は使えない
-            step(
-                &mut l,
-                0,
-                format!(
-                    "今のブランチにはまだコミットが無いので、git branch {b} は使えません。{REMOTE} にあるブランチ（{}）から作ります",
-                    p.origin_branches.join("、")
-                ),
-            );
-            step(
-                &mut l,
-                0,
-                "作る手順（origin のブランチから作る場合）:".into(),
-            );
-            step(&mut l, 1, format!("git switch -c {b} {REMOTE}/{first}"));
+        } else if !p.origin_branches.is_empty() {
+            // fetch しただけで、今のブランチ（HEAD）がまだコミットを指さない。git branch は使えない。
+            // origin_branches は名前順で、origin の既定のブランチとは限らない。選べるのは、1 つしか無いときと
+            // origin/HEAD があるときだけ。それ以外は、どれから作るかを利用者に決めてもらう
+            let chosen = match (p.origin_branches.as_slice(), &p.origin_head) {
+                ([only], _) => Some((only, format!("{REMOTE} にあるブランチ（{only}）"))),
+                (_, Some(head)) => Some((head, format!("{REMOTE} の既定のブランチ（{head}）"))),
+                _ => None,
+            };
+            let head_no_commit =
+                format!("今のブランチにはまだコミットが無いので、git branch {b} は使えません。");
+            if let Some((from, what)) = chosen {
+                step(&mut l, 0, format!("{head_no_commit}{what}から作ります"));
+                step(
+                    &mut l,
+                    0,
+                    "作る手順（origin のブランチから作る場合）:".into(),
+                );
+                step(&mut l, 1, format!("git switch -c {b} {REMOTE}/{from}"));
+            } else {
+                step(
+                    &mut l,
+                    0,
+                    format!(
+                        "{head_no_commit}{REMOTE} にあるブランチ（{}）のどれから作るかは、{REMOTE}/HEAD が無く決められないので、選んでください。一覧は git branch -r で見られます",
+                        list_branches(&p.origin_branches)
+                    ),
+                );
+                step(
+                    &mut l,
+                    0,
+                    "作る手順（<ブランチ名> は選んだブランチの名前に置き換えてください）:".into(),
+                );
+                step(
+                    &mut l,
+                    1,
+                    format!("git switch -c {b} {REMOTE}/<ブランチ名>"),
+                );
+            }
             if p.has_origin {
                 step(&mut l, 1, format!("git push -u {REMOTE} {b}"));
             }
@@ -1479,6 +1526,7 @@ mod tests {
             config_error: None,
             head_commit: true,
             origin_branches: vec!["main".into()],
+            origin_head: None,
             own_gitignore: false,
             current_branch: Some("main".into()),
             add_files: vec![".gitignore".into(), ".docs-plus/config.toml".into()],
@@ -1666,6 +1714,7 @@ mod tests {
             prereqs_of(&repo.clone),
             Prereqs {
                 branch_from: PrereqBranchFrom::SharedConfig,
+                origin_head: Some("main".into()),
                 ..ok_prereqs()
             }
         );
@@ -2170,6 +2219,7 @@ mod tests {
             origin_public: false,
             head_commit: false,
             origin_branches: vec!["master".into()],
+            origin_head: None,
             ..ok_prereqs()
         });
         assert!(!t.contains("作る手順（今のブランチから作る場合）"), "{t}");
@@ -2192,6 +2242,59 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(t.contains("作る手順（今のブランチから作る場合）"), "{t}");
+    }
+
+    #[test]
+    fn unborn_head_creates_from_origin_head_not_first_by_name() {
+        // origin に develop と master があり、origin/HEAD は master: 名前順で先頭の develop ではなく master から作る
+        let t = lines_of(&Prereqs {
+            local_public: false,
+            origin_public: false,
+            head_commit: false,
+            origin_branches: vec!["develop".into(), "master".into()],
+            origin_head: Some("master".into()),
+            ..ok_prereqs()
+        });
+        assert!(t.contains("git switch -c main origin/master"), "{t}");
+        assert!(!t.contains("origin/develop"), "{t}");
+    }
+
+    #[test]
+    fn unborn_head_lets_user_choose_when_origin_head_is_unknown() {
+        // origin/HEAD が無く、ブランチが 2 つ以上: 特定のブランチを選ぶコマンドは出さず、選んでもらう
+        let t = lines_of(&Prereqs {
+            local_public: false,
+            origin_public: false,
+            head_commit: false,
+            origin_branches: vec!["develop".into(), "master".into()],
+            origin_head: None,
+            ..ok_prereqs()
+        });
+        assert!(t.contains("git switch -c main origin/<ブランチ名>"), "{t}");
+        assert!(!t.contains("origin/develop"), "{t}");
+        assert!(!t.contains("origin/master"), "{t}");
+        assert!(t.contains("develop、master"), "{t}");
+        assert!(t.contains("git branch -r"), "{t}");
+        assert!(t.contains("git push -u origin main"), "{t}");
+    }
+
+    #[test]
+    fn list_branches_caps_the_number_of_names() {
+        let names = |n: usize| (0..n).map(|i| format!("b{i}")).collect::<Vec<_>>();
+        assert_eq!(list_branches(&names(2)), "b0、b1");
+        // ちょうど上限なら「ほか」は付けない
+        assert_eq!(list_branches(&names(5)), "b0、b1、b2、b3、b4");
+        assert_eq!(list_branches(&names(6)), "b0、b1、b2、b3、b4 ほか 1 個");
+        let t = lines_of(&Prereqs {
+            local_public: false,
+            origin_public: false,
+            head_commit: false,
+            origin_branches: names(300),
+            origin_head: None,
+            ..ok_prereqs()
+        });
+        assert!(t.contains("b4 ほか 295 個"), "{t}");
+        assert!(!t.contains("b5、"), "{t}");
     }
 
     #[test]

@@ -908,6 +908,94 @@ mod checks_prereqs_and_guides {
         );
     }
 
+    /// origin に master と develop があり、ローカルは remote add と fetch だけで、公開ブランチは main。
+    /// origin/HEAD を作るかどうかは呼び出し側が決める（git の版によっては fetch しても origin/HEAD ができない）。
+    /// origin.git を置く seed も一緒に返す（落とすと一時フォルダが消える）
+    fn sandbox_with_two_origin_branches() -> (Sandbox, Sandbox) {
+        let seed = Sandbox::repo("master");
+        seed.write("README.md", "# r\n");
+        seed.commit("init");
+        seed.add_origin("master");
+        seed.git(&["push", "-q", "origin", "master:develop"]);
+        let origin = seed.work.parent().unwrap().join("origin.git");
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        sb.git(&["fetch", "-q", "origin"]);
+        sb.write(
+            ".docs-plus/config.local.toml",
+            "[docs]\npublic_branch = \"main\"\n",
+        );
+        (sb, seed)
+    }
+
+    #[test]
+    fn guides_to_create_public_branch_from_origin_head_when_origin_has_many_branches() {
+        // 前提: origin に develop と master があり、origin/HEAD は master（名前順では develop が先頭）
+        let (sb, _seed) = sandbox_with_two_origin_branches();
+        sb.git(&["remote", "set-head", "origin", "master"]);
+
+        // もし: init する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+
+        // ならば: origin の既定の master から作る道を案内し、develop からは案内しない
+        assert!(r.stdout.contains("git switch -c main origin/master"), "{m}");
+        assert!(!r.stdout.contains("origin/develop"), "{m}");
+
+        // もし: 案内のコマンドを実行する
+        sb.git(&["switch", "-c", "main", "origin/master"]);
+        sb.git(&["push", "-q", "-u", "origin", "main"]);
+        let again = sb.docs_plus(&["init"]);
+
+        // ならば: 前提が済んでいる
+        assert!(
+            again.stdout.contains("前提は済んでいます"),
+            "{}",
+            msg(&again)
+        );
+    }
+
+    #[test]
+    fn leaves_the_choice_of_origin_branch_to_the_user_without_origin_head() {
+        // 前提: origin に develop と master があり、origin/HEAD が無い
+        let (sb, _seed) = sandbox_with_two_origin_branches();
+        // 新しい git は初回の fetch で origin/HEAD を作るので、消して「作らない版の git」と同じ状態にする
+        sb.git(&["remote", "set-head", "origin", "--delete"]);
+        assert!(
+            sb.git(&["for-each-ref", "refs/remotes/origin/HEAD"])
+                .trim()
+                .is_empty()
+        );
+
+        // もし: init する
+        let r = sb.docs_plus(&["init"]);
+        let m = msg(&r);
+        assert_eq!(r.code, Some(0), "{m}");
+
+        // ならば: 特定のブランチを選ぶコマンドは出さず、選び方（一覧の見方）と、置き換える形のコマンドを案内する
+        assert!(!r.stdout.contains("origin/develop"), "{m}");
+        assert!(!r.stdout.contains("origin/master"), "{m}");
+        assert!(r.stdout.contains("develop、master"), "{m}");
+        assert!(r.stdout.contains("git branch -r"), "{m}");
+        assert!(
+            r.stdout.contains("git switch -c main origin/<ブランチ名>"),
+            "{m}"
+        );
+
+        // もし: 利用者が選んだブランチで案内のコマンドを実行する
+        sb.git(&["switch", "-c", "main", "origin/develop"]);
+        sb.git(&["push", "-q", "-u", "origin", "main"]);
+        let again = sb.docs_plus(&["init"]);
+
+        // ならば: 前提が済んでいる
+        assert!(
+            again.stdout.contains("前提は済んでいます"),
+            "{}",
+            msg(&again)
+        );
+    }
+
     #[test]
     fn second_init_in_empty_repo_does_not_ask_to_restore_gitignore_lines() {
         // 前提: origin を足しただけの空のリポジトリ（.gitignore は無い）
