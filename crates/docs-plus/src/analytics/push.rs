@@ -100,7 +100,7 @@ pub fn redact_url_credentials(raw: &str) -> String {
     out
 }
 
-/// last_error に保存する最大の文字数。
+/// last_error に保存する最大の文字数（status・docs+ status に 1 行で出せる長さ）。変えると、`classify_push_error` が `gh013` で見分ける前提（300 文字で切ると `[remote rejected]` の行が残らない）と、`failure_reason_is_one_line_within_300_chars` がずれる。
 const ERROR_MAX_CHARS: usize = 300;
 
 /// 失敗の理由を、保存・表示できる形に整える。
