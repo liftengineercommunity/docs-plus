@@ -128,6 +128,16 @@ pub fn record_fetch(conn: &Connection, result: std::result::Result<&str, &str>) 
     Ok(())
 }
 
+/// push で origin の公開ブランチが進んだときに、最後の fetch で記録した origin の先頭を `origin_head` に直す。
+/// 最後の fetch が成功しているときだけ（失敗の記録は変えない）。時刻は変えない（fetch はしていないので）。
+pub fn update_origin_head(conn: &Connection, origin_head: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE fetch_state SET last_origin_head_oid = ?1 WHERE singleton = 1 AND outcome = 'ok'",
+        params![origin_head],
+    )?;
+    Ok(())
+}
+
 /// スター（自分用の目印。OPEN_DECISIONS #18・SPEC 5.10）。`path` は文書フォルダからの相対パス。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Star {

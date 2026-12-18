@@ -17,7 +17,6 @@ use crate::config::REMOTE;
 use crate::error::{Code, Error, Result};
 use crate::frontmatter;
 use crate::index::is_document_path;
-use crate::write::WriteLock;
 
 /// origin の公開ブランチとローカルの公開ブランチの差（status の `origin_ahead`。OPEN_DECISIONS #21）。
 ///
@@ -63,8 +62,13 @@ impl DocsPlus {
     /// origin を確認し、結果を鮮度情報として記録する。
     /// 通信に失敗しても、呼び出し側は引き続き手元を読み、AsOf から理由を取得できる。
     pub fn fetch(&self) -> Result<()> {
-        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
-        self.fetch_origin()?;
+        // 別スレッドの push がロックを持っていれば、終わるのを待ってから取る（write.rs の prepare と同じ）
+        let lock = self.acquire_write_lock()?;
+        // 検索の記録の push も行う。読み取りのための fetch なので、lazy fetch と同じく
+        // push は別スレッドで行い、ここでは待たない
+        let now = crate::state::now_ms();
+        let (fetch_error, _) = self.fetch_origin_with(&lock, now, false)?;
+        self.push_analytics_in_background(lock, fetch_error.is_none(), now);
         Ok(())
     }
 
@@ -198,13 +202,17 @@ impl DocsPlus {
         Ok(None)
     }
 
-    /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら調べるだけ。
+    /// ローカルの公開ブランチを origin の公開ブランチまで ff-only で進める。`dry_run` なら origin の main もローカルの
+    /// 公開ブランチも変えない（fetch はする。保留分の検索の行動の記録はローカルの記録に書く）。
     pub fn sync(&self, dry_run: bool) -> Result<SyncResult> {
-        let _lock = WriteLock::acquire(&self.cfg.state_dir()?)?;
+        // 別スレッドの push がロックを持っていれば、終わるのを待ってから取る（write.rs の prepare と同じ）
+        let lock = self.acquire_write_lock()?;
         let git = &self.cfg.git;
         let public = &self.cfg.public_branch;
 
-        let (fetch_error, origin) = self.fetch_origin()?;
+        // dry_run は origin の main を変えない（検索の行動の記録は push しない。保留分はローカルの記録に書く）
+        let (fetch_error, origin) =
+            self.fetch_origin_with(&lock, crate::state::now_ms(), !dry_run)?;
         if let Some(e) = fetch_error {
             return Err(Error::new(
                 Code::Git,

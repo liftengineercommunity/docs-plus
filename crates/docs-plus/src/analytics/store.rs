@@ -317,5 +317,12 @@ pub(crate) mod tests {
     fn user_file_uses_slug() {
         assert_eq!(user_file("Moto Chi/寺"), "Moto-Chi.json");
         assert_eq!(user_file("寺"), "user.json");
+        // 書き込みブランチの名前空間と同じく、Windows の予約名を避ける（#66）
+        assert_eq!(user_file("con"), "con_.json");
+        assert_eq!(user_file("Aux.Team"), "Aux_.Team.json");
+        assert_eq!(user_file("com1"), "com1_.json");
+        assert_eq!(user_file("NUL"), "NUL_.json");
+        // git for Windows が拒まない名前はそのまま。`push_inner` はこの結果が予約名にならないことを前提にしている
+        assert_eq!(user_file("com0"), "com0.json");
     }
 }

@@ -1,10 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
-  "windows": ["main"],
+  "description": "メインウィンドウの権限。表示の拡大（⌘/Ctrl + + / − / 0）のためにウェブビューのズームを許可する",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
-    "opener:default"
+    "opener:default",
+    "core:webview:allow-set-webview-zoom"
   ]
 }

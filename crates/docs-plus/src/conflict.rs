@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Code, Error, Result};
+use crate::fsutil;
 use crate::git::Git;
 use crate::index::Index;
 use crate::state::now_ms;
@@ -159,6 +160,7 @@ impl ConflictStore {
     }
 
     /// フォルダの中の食い違いをすべて読む（id 順）。読めないファイルは飛ばす。
+    /// `.yml` だけを読むので、書き込み途中や削除し損ねで残った一時ファイル（`.tmp`）は拾わない。
     fn all(&self) -> Result<Vec<Conflict>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
@@ -184,24 +186,22 @@ impl ConflictStore {
     }
 
     /// 書き換える（一時ファイルに書いてから置き換える）。
+    ///
+    /// Windows では、作ったばかりの記録をほかのプロセス（ウイルス対策ソフトなど）が少しの間
+    /// 開いていて、置き換えが os error 5 になることがある。そのときは短く待ってやり直す（#63）。
     fn save(&self, c: &Conflict) -> Result<()> {
-        let tmp = self
-            .dir
-            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
-        std::fs::write(&tmp, to_yaml(c)?)?;
-        std::fs::rename(&tmp, self.file(c.id))?;
+        fsutil::write_replace(&self.file(c.id), to_yaml(c)?.as_bytes())?;
         Ok(())
     }
 
     /// 新しく置く。同じ id が既にあれば Ok(false)。
     fn create(&self, c: &Conflict) -> Result<bool> {
-        let tmp = self
-            .dir
-            .join(format!(".{}-{}.tmp", c.id, std::process::id()));
+        let file = self.file(c.id);
+        let tmp = fsutil::temp_path(&file);
         std::fs::write(&tmp, to_yaml(c)?)?;
         // hard_link は置き先が既にあれば失敗する（途中まで書いたファイルを他のプロセスに見せない）
-        let linked = std::fs::hard_link(&tmp, self.file(c.id));
-        let _ = std::fs::remove_file(&tmp);
+        let linked = fsutil::retry_if_busy(|| std::fs::hard_link(&tmp, &file));
+        let _ = fsutil::retry_if_busy(|| std::fs::remove_file(&tmp));
         match linked {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -319,7 +319,7 @@ impl ConflictStore {
     /// 判断がコミットメッセージ（と判断ファイル）に残ったので、記録を消す。
     pub fn remove(&self, ids: &[i64]) -> Result<()> {
         for id in ids {
-            match std::fs::remove_file(self.file(*id)) {
+            match fsutil::retry_if_busy(|| std::fs::remove_file(self.file(*id))) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -444,6 +444,24 @@ pub fn keep_both_partners(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 消せずに残った一時ファイル（`temp_path` の名前）は、記録として読まれず、記録の作成・消去も妨げない。
+    #[test]
+    fn leftover_temp_files_are_not_read_as_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConflictStore::new(dir.path());
+        let c = store.open("a.md", "b.md", "手順が違う").unwrap();
+        let leftover = fsutil::temp_path(&store.file(c.id));
+        std::fs::copy(store.file(c.id), &leftover).unwrap();
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
+        store.remove(&[c.id]).unwrap();
+        assert!(store.open_conflicts().unwrap().is_empty());
+        assert!(leftover.exists());
+        let again = store.open("a.md", "b.md", "また違う").unwrap();
+        assert_eq!(store.open_conflicts().unwrap().len(), 1);
+        assert_ne!(again.id, c.id);
+        assert!(leftover.exists());
+    }
 
     #[test]
     fn records_and_resolves() {
