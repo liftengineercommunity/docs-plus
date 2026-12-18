@@ -31,6 +31,10 @@ pub struct AnalyticsStatus {
     /// 最後に記録を送ろうとした（Pushed か Failed になった）時刻。成否は問わない。
     /// 「送るものが無かった」push では進まない。次の push はここから 1 時間後から。
     pub last_attempt_at: Option<String>,
+    /// この docs+ が読み取りの fetch のあとに始めた push が、まだ動いている。status は push の終わりを待たないので、
+    /// 動いている間の `last_push_*` は前回までの結果で（失敗が残っていても、いまの push が成功することがある）、
+    /// `unpushed` は数えない（null）。結果は次の status に出る。
+    pub pushing: bool,
     /// origin の公開ブランチの自分のファイルに、ローカルの記録を比べて足りない件数。
     /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・opt-out）は null。
     /// opt-out のほかは、数えられない理由が `warnings` に出る。
@@ -58,6 +62,7 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
             None
         },
         last_attempt_at: s.last_attempt_at_ms.map(iso8601),
+        pushing: false,
         unpushed: None,
         warnings: Vec::new(),
     }
@@ -72,6 +77,8 @@ impl DocsPlus {
     /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
     pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
         let mut warnings = Vec::new();
+        // push の結果を読む前に調べる。終わっていれば、結果は保存されたあとなので、読む状態は新しい
+        let pushing = self.cfg.analytics && self.background_push_running();
         let state = match self.cfg.state_dir() {
             Ok(dir) => read_push_state(&dir).unwrap_or_else(|e| {
                 warnings.push(format!(
@@ -87,7 +94,9 @@ impl DocsPlus {
             }
         };
         let mut st = from_push_state(self.cfg.analytics, &state);
-        if self.cfg.analytics {
+        st.pushing = pushing;
+        // push の途中は、push が origin の参照を更新するので、数えない
+        if self.cfg.analytics && !pushing {
             match self.count_unpushed(now_ms) {
                 Ok(n) => st.unpushed = Some(n),
                 Err(e) => warnings.push(format!("未 push の件数を数えられません（{e}）")),
@@ -573,6 +582,7 @@ mod tests {
         assert_eq!(v["last_push_status"], "not_yet");
         assert!(v["last_push_at"].is_null());
         assert_eq!(v["unpushed"], 0);
+        assert_eq!(v["pushing"], false);
         assert!(v.get("warnings").is_none());
     }
 }

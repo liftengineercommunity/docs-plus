@@ -179,6 +179,9 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     let last = a.last_push_at.as_deref().unwrap_or("なし");
     let mut lines = if !a.enabled {
         vec!["検索の記録: 取っていません（[user] analytics = false）".to_string()]
+    } else if a.pushing {
+        // 前回の結果（失敗が残っていることがある）は、いまの push で変わりうるので出さない
+        vec!["検索の記録: 送信中です（結果は次の status に出ます）".to_string()]
     } else {
         match a.last_push_status {
             "ok" => vec![format!(
@@ -594,6 +597,7 @@ mod tests {
             last_push_status,
             last_push_error: None,
             last_attempt_at: None,
+            pushing: false,
             unpushed: Some(0),
             warnings: Vec::new(),
         }
@@ -646,6 +650,19 @@ mod tests {
                 "検索の記録: push に失敗しています（権限がありません）",
                 "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: 2026-12-11T13:00:00Z / 最後に push できた時刻: なし / 未 push 2 件）",
             ]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_while_pushing_do_not_show_the_previous_failure() {
+        let mut a = status("failed");
+        a.last_push_error = Some("権限がありません".into());
+        a.last_attempt_at = Some("2026-12-11T13:00:00Z".into());
+        a.pushing = true;
+        a.unpushed = None;
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: 送信中です（結果は次の status に出ます）"]
         );
     }
 

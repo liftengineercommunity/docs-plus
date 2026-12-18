@@ -361,6 +361,16 @@ impl DocsPlus {
         }
     }
 
+    /// 別スレッドの push（`push_analytics_in_background`）がまだ動いているか。待たない。
+    /// 終わるのを待っている最中（入れ物のロックを持っている）なら、動いている。
+    pub(crate) fn background_push_running(&self) -> bool {
+        match self.background_push().handle.try_lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|h| !h.is_finished()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+
     /// 別スレッドの push（`push_analytics_in_background`）を、終わるまで待つ。動いていなければ None。
     /// push で origin の公開ブランチが進んだら、fetch の状態の「origin の先頭」もそこにそろえる。
     /// 同時に何人が呼んでも、全員が push の終わりまで待つ（最初の人が終わりを待つ間、ほかの人は
