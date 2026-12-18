@@ -19,9 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::analytics::WINDOW_DAYS;
-use crate::analytics::signals::{
-    ZERO_QUERIES_MAX, ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS,
-};
+use crate::analytics::signals::{ZERO_QUERY_MAX, ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
 use crate::app::DocsPlus;
 use crate::config::Overrides;
 use crate::conflict::{Conflict, Decision};
@@ -152,7 +150,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "status",
             format!(
-                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）、knowledge_gaps（直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5）。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERIES_MAX} 件。探されているのに書かれていない知識の候補。あれば、作業の中で関係する知見を得たときに文書として書くことを提案する。その語の文書を書いたあとも、探された記録が {WINDOW_DAYS} 日の窓から外れるまでは残る）を返す。最初に呼ぶ。"
+                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）、knowledge_gaps（直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5）。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERY_MAX} 件。探されているのに書かれていない知識の候補。あれば、作業の中で関係する知見を得たときに文書として書くことを提案する。その語の文書を書いたあとも、探された記録が {WINDOW_DAYS} 日の窓から外れるまでは残る）を返す。最初に呼ぶ。"
             ),
             json!({ "type": "object", "properties": {} }),
             read_only(),
@@ -680,11 +678,14 @@ pub fn serve(overrides: Overrides) -> Result<()> {
             .waiting()
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーが止まりました: {e}")))?;
-        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。読み取りの fetch のあとに
-        // 別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ（保留を書けずに終わらないように）。
+        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。保留が残っているかは
+        // 分からないので Deferred として渡す（無ければ何も書かない）。CLI と同じ判断で書き切る。
         let _ = tokio::task::spawn_blocking(move || {
-            dp_end.wait_background_push();
-            dp_end.flush_pending(std::time::Duration::from_secs(10), crate::state::now_ms())
+            dp_end.settle_record(
+                crate::analytics::recorder::RecordOutcome::Deferred,
+                crate::analytics::RECORD_SETTLE_WAIT,
+                crate::state::now_ms(),
+            )
         })
         .await;
         Ok(())
@@ -837,24 +838,30 @@ mod tests {
         let (repo, dp) = analytics_repo();
         let today = day_index(crate::state::now_ms());
         let team_log = |user: &str, queries: &[&str], ago: i64| {
-            UserLog::with_zero_queries(user, &day_key(today - ago), queries).to_json()
+            UserLog::with_zero_queries(user, &day_key(today - ago), queries)
         };
+        // alice だけが 2 日にわたって探した語（2 人日だが 1 人）
+        let mut alice = team_log("alice", &["カナリア", "ひとり"], 1);
+        alice.add(
+            &day_key(today - 3),
+            crate::analytics::Actor::Human,
+            &crate::analytics::Event::Zero {
+                query: "ひとり".into(),
+            },
+        );
         repo.commit_files(
             &[
-                (
-                    ".docs-plus/analytics/alice.json",
-                    &team_log("alice", &["カナリア", "ひとり"], 1),
-                ),
+                (".docs-plus/analytics/alice.json", &alice.to_json()),
                 (
                     ".docs-plus/analytics/bob.json",
-                    &team_log("bob", &["カナリア"], 2),
+                    &team_log("bob", &["カナリア"], 2).to_json(),
                 ),
             ],
             "team",
         );
-        // AI が 0 件の検索をする（ひとり は alice の 1 人日と合わせて 1.5。トークンは記録しない）
+        // AI が 0 件の検索をする（記録されるのは 1 つ目だけ。トークンは記録しない）
         let token = format!("ghp_{}", "a1B2".repeat(9));
-        for q in ["ひとり", token.as_str()] {
+        for q in ["未記載の語", token.as_str()] {
             let args = serde_json::json!({ "query": q })
                 .as_object()
                 .unwrap()
@@ -862,10 +869,15 @@ mod tests {
             let v = call(&dp, "search", &args).unwrap();
             assert!(v["result"]["hits"].as_array().unwrap().is_empty());
         }
-        dp.wait_background_push();
+        // lazy fetch の push がロックを持っていると記録は保留になるので、CLI の終わりと同じく書き切る
+        dp.settle_record(
+            crate::analytics::recorder::RecordOutcome::Deferred,
+            crate::analytics::RECORD_SETTLE_WAIT,
+            crate::state::now_ms(),
+        );
         let local =
             crate::git::testutil::git(&repo.clone, &["show", "docs-plus-analytics:Test-User.json"]);
-        assert!(local.contains("ひとり"), "{local}");
+        assert!(local.contains("未記載の語"), "{local}");
         assert!(!local.contains(&token), "{local}");
 
         let v = call(&dp, "status", &serde_json::Map::new()).unwrap();

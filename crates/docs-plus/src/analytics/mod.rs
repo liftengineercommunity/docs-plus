@@ -40,6 +40,9 @@ pub const PUSH_INTERVAL_MS: i64 = 60 * 60 * 1000;
 pub const PUSH_ATTEMPTS: usize = 3;
 /// 記録のときにロックを待つ時間。
 pub const RECORD_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// 終わる前に、保留になった記録を書き切るまで待つ時間。目安で、測ってはいない。短いと別の docs+ の
+/// 書き込み 1 回分を待ちきれず記録が消え、長いと書けないときに終了が遅れる。
+pub const RECORD_SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 /// 行動をした主体。JSON の `human` / `ai` に対応する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

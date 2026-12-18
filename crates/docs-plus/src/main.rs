@@ -229,7 +229,7 @@ fn knowledge_gap_lines(gaps: &[docs_plus::analytics::signals::ZeroQuery]) -> Vec
 /// stderr に 1 行出す（黙って消すと、記録されたと思い込む）。
 fn settle_record(dp: &DocsPlus, outcome: docs_plus::analytics::recorder::RecordOutcome, now: i64) {
     use docs_plus::analytics::recorder::RecordOutcome;
-    match dp.settle_record(outcome, std::time::Duration::from_secs(10), now) {
+    match dp.settle_record(outcome, docs_plus::analytics::RECORD_SETTLE_WAIT, now) {
         RecordOutcome::Failed(msg) => eprintln!("docs+: 検索の記録に失敗しました: {msg}"),
         RecordOutcome::Deferred => {
             eprintln!("docs+: 検索の記録を書けませんでした（別の docs+ がロックを持っています）");
@@ -423,9 +423,6 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
             // 開いた文書の記録。結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
-            // lazy fetch が別スレッドで始めた記録の push がロックを持っていると、記録が保留になったまま
-            // 終わってしまうので、先に push が終わるのを待つ（結果はもう出してある）。
-            dp.wait_background_push();
             let now = docs_plus::state::now_ms();
             settle_record(
                 &dp,

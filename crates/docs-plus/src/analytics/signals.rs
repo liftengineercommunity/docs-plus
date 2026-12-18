@@ -48,7 +48,7 @@ pub const ZERO_QUERY_MIN_PERSON_DAYS: f64 = 2.0;
 pub const ZERO_QUERY_MIN_USERS: usize = 2;
 /// 一覧の長さの上限。目安で、測ってはいない。上限を決めずに全部出すと status が長くなりすぎるが、
 /// 何件まで出せば足りるかを決める材料は無い（人日の多い順なので、切れるのは少ない語のほう）。
-pub const ZERO_QUERIES_MAX: usize = 20;
+pub const ZERO_QUERY_MAX: usize = 20;
 
 /// ある語が 0 件だった記録の集計。
 #[derive(Debug, Clone, Copy, Default)]
@@ -202,7 +202,7 @@ impl Signals {
                 .total_cmp(&a.person_days)
                 .then_with(|| a.query.cmp(&b.query))
         });
-        out.truncate(ZERO_QUERIES_MAX);
+        out.truncate(ZERO_QUERY_MAX);
         out
     }
 }

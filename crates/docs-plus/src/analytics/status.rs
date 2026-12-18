@@ -113,6 +113,13 @@ impl DocsPlus {
 
     /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
     pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
+        self.ranking_signals(now_ms);
+        self.analytics_status_after_ranking(now_ms)
+    }
+
+    /// `analytics_status_at` の、順位の表を直前に作ってある版。警告はその表を作ったときのものを使う。
+    /// 表を使う側（status）が同じ表から作るので、警告と表が別の時点のものにならず、表の作り直しも 1 回で済む。
+    pub(crate) fn analytics_status_after_ranking(&self, now_ms: i64) -> AnalyticsStatus {
         let mut warnings = Vec::new();
         // push の結果を読む前に調べる。終わっていれば、結果は保存されたあとなので、読む状態は新しい
         let pushing = self.cfg.analytics && self.background_push_running();
@@ -140,9 +147,6 @@ impl DocsPlus {
             }
         }
         if self.cfg.analytics {
-            // 順位の表を作って、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
-            // 読み直す。キャッシュが当たれば git は 3 回まで。ツリー ID に 2 回・ローカルの先頭に 1 回）。
-            self.ranking_signals(now_ms);
             warnings.extend(self.analytics_warnings().iter().map(|w| one_line(w)));
         }
         // 理由には git の出力などが入るので、push の失敗の理由と同じ整え方で 1 行にする

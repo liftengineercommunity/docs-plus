@@ -24,6 +24,53 @@ fn today_human(sb: &Sandbox) -> Value {
     days.values().next().unwrap()["human"].clone()
 }
 
+/// 他の人が `ago` 日前に 0 件で探した語の記録を、origin の main に載せる。
+fn push_team_record(sb: &Sandbox, user: &str, query: &str, ago: i64) {
+    use docs_plus::analytics::day::{day_index, day_key};
+    let day = day_key(day_index(docs_plus::state::now_ms()) - ago);
+    let log = serde_json::json!({
+        "schema": 1,
+        "user": user,
+        "days": { day: { "human": { "zero": [query] } } },
+    });
+    sb.write(
+        &format!(".docs-plus/analytics/{user}.json"),
+        &log.to_string(),
+    );
+    sb.commit(&format!("analytics {user}"));
+    sb.git(&["push", "-q", "origin", "main"]);
+}
+
+#[test]
+fn cli_status_lists_words_with_no_hits_searched_by_two_people_on_the_last_lines() {
+    use docs_plus::analytics::WINDOW_DAYS;
+    use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
+    let sb = sandbox_with_a_doc();
+
+    // 1 人日だけ（1 人）では見出しも出ない
+    push_team_record(&sb, "alice", "カナリア", 1);
+    let one = sb.docs_plus(&["status"]);
+    assert_eq!(one.code, Some(0), "{}", one.stderr);
+    assert!(!one.stdout.contains("0 件だった語"), "{}", one.stdout);
+
+    // 別の人が別の日に探すと、2 人・2 人日になって、status の末尾に出る
+    push_team_record(&sb, "bob", "カナリア", 2);
+    let two = sb.docs_plus(&["status"]);
+    assert_eq!(two.code, Some(0), "{}", two.stderr);
+    let lines: Vec<&str> = two.stdout.lines().collect();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            format!(
+                "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
+            ),
+            "  カナリア（2 人日）".to_string(),
+        ],
+        "{}",
+        two.stdout
+    );
+}
+
 #[test]
 fn cli_search_with_no_hits_records_the_query_and_a_hit_records_nothing() {
     let sb = sandbox_with_a_doc();

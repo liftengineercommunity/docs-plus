@@ -248,8 +248,9 @@ impl DocsPlus {
         let idx = self.index()?;
         let open_conflicts = self.conflicts.open_conflicts()?;
         let now_ms = crate::state::now_ms();
-        // 順位の表を先に作る（status の警告は、その表を作るときに読めなかったものを使う）
-        let analytics = self.analytics_status_at(now_ms);
+        // 表は 1 回だけ作り、警告（読めなかったもの）も一覧も同じ表から出す
+        let signals = self.ranking_signals(now_ms);
+        let analytics = self.analytics_status_after_ranking(now_ms);
         let status = Status {
             repo: self.cfg.git.root().display().to_string(),
             docs_dir: self.cfg.docs_dir.clone(),
@@ -273,7 +274,7 @@ impl DocsPlus {
             my_branches: self.my_branches()?,
             origin_ahead: self.origin_ahead()?,
             analytics,
-            knowledge_gaps: self.ranking_signals(now_ms).zero_queries(),
+            knowledge_gaps: signals.zero_queries(),
         };
         Ok((status, self.as_of(&idx)?))
     }
