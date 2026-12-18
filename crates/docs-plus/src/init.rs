@@ -1087,6 +1087,29 @@ mod tests {
         assert!(!bad.clone.join(".gitignore").exists());
     }
 
+    /// `--docs-dir` が Windows で使えない名前なら、設定ファイルを作る前に断る
+    #[test]
+    fn rejects_windows_invalid_docs_dir_option() {
+        for (dir, why) in [
+            ("con", "Windows の予約名"),
+            ("docs/aux", "Windows の予約名"),
+            ("conin$", "Windows の予約名"),
+            ("a:b", "Windows で使えない文字"),
+            ("docs.", "`.` か空白で終わる"),
+        ] {
+            let bad = TestRepo::new();
+            let e = run(&Overrides {
+                repo: Some(bad.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir}: {e}");
+            assert!(e.message.contains(why), "{dir}: {e}");
+            assert!(!bad.clone.join(".docs-plus").exists(), "{dir}");
+            assert!(!bad.clone.join(".gitignore").exists(), "{dir}");
+        }
+    }
+
     #[test]
     fn writes_to_repo_root_from_subfolder() {
         let repo = TestRepo::new();
