@@ -137,7 +137,7 @@ pub struct Prereqs {
     pub head_commit: bool,
     /// origin のブランチ名（`refs/remotes/origin/*`、`HEAD` は除く。直近の fetch の時点）
     pub origin_branches: Vec<String>,
-    /// `.gitignore` が init の作っただけのものではない（自分で書いた行があるかもしれない）
+    /// `.gitignore` に init の書く行以外の行がある（自分で書いた行がある）
     pub own_gitignore: bool,
     /// 今のブランチ（`git symbolic-ref --short HEAD`。コミットが無くても分かる）。分からなければ None
     pub current_branch: Option<String>,
@@ -193,7 +193,7 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
         o.docs_dir.is_some() && matches!(config, ConfigOutcome::AlreadyExists);
     let ignore_warnings = check_ignore(&root);
     let mut prereqs = check_prereqs(&git);
-    prereqs.own_gitignore = !matches!(gitignore, GitignoreOutcome::Created);
+    prereqs.own_gitignore = has_own_gitignore_lines(&root);
     // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）。
     // 読めなければ自動判定の値を使う（読めないことは prereqs.config_error で知らせる）
     let public_branch = match &config {
@@ -270,6 +270,23 @@ fn origin_branches(git: &Git) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `.gitignore` に init が書く行（`config.local.toml`）以外の行がある（空行は数えない。改行コードや末尾の改行の有無は問わない）。
+/// 読めない・UTF-8 でないときは、自分で書いた行があるものとして扱う（案内を省いて行を失わせるより、余計に出す方がよい）。
+fn has_own_gitignore_lines(root: &Path) -> bool {
+    match std::fs::read(root.join(GITIGNORE_FILE)) {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(text) => text
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&text)
+                .lines()
+                .map(str::trim_end)
+                .any(|l| !l.is_empty() && l != LOCAL_CONFIG_FILE),
+            Err(_) => true,
+        },
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// `git rev-list -n 1 --all` の結果からコミットの有無を決める。コマンドの失敗と「出力が空」を分ける。
@@ -2175,6 +2192,31 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(t.contains("作る手順（今のブランチから作る場合）"), "{t}");
+    }
+
+    #[test]
+    fn own_gitignore_lines_ignore_init_line_and_line_endings() {
+        let root = |text: &[u8]| {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join(GITIGNORE_FILE), text).unwrap();
+            tmp
+        };
+        let own = |text: &[u8]| has_own_gitignore_lines(root(text).path());
+        // init が書く行だけなら、改行コードや末尾の改行の有無、空行、BOM があっても自分の行ではない
+        assert!(!own(b".docs-plus/config.local.toml\n"));
+        assert!(!own(b".docs-plus/config.local.toml"));
+        assert!(!own(b".docs-plus/config.local.toml\r\n"));
+        assert!(!own(b"\n.docs-plus/config.local.toml\n\n"));
+        assert!(!own(b"\xef\xbb\xbf.docs-plus/config.local.toml\n"));
+        assert!(!own(b""));
+        // 自分で書いた行があれば、位置にかかわらず自分の行がある
+        assert!(own(b"target/\n.docs-plus/config.local.toml\n"));
+        assert!(own(b".docs-plus/config.local.toml\ntarget/\n"));
+        assert!(own(b"# memo\n"));
+        assert!(own(b"\xff\xfe"));
+        // ファイルが無ければ、自分の行は無い
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!has_own_gitignore_lines(tmp.path()));
     }
 
     #[test]

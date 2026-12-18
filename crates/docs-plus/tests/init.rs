@@ -909,6 +909,49 @@ mod checks_prereqs_and_guides {
     }
 
     #[test]
+    fn second_init_in_empty_repo_does_not_ask_to_restore_gitignore_lines() {
+        // 前提: origin を足しただけの空のリポジトリ（.gitignore は無い）
+        let sb = Sandbox::repo("main");
+        sb.git(&["remote", "add", "origin", "https://example.invalid/r.git"]);
+
+        // もし: 続けて 2 回 init する
+        let first = sb.docs_plus(&["init"]);
+        let second = sb.docs_plus(&["init"]);
+
+        // ならば: 自分で書いた行は無いので、どちらも「要る行は」の案内を出さない（退避の案内は出す）
+        for r in [&first, &second] {
+            let m = msg(r);
+            assert!(
+                r.stdout.contains("のどちらかがあれば（片方だけでも）"),
+                "{m}"
+            );
+            assert!(!r.stdout.contains("要る行は"), "{m}");
+        }
+        assert!(
+            second
+                .stdout
+                .contains("足しませんでした: .gitignore にはすでに"),
+            "{}",
+            msg(&second)
+        );
+
+        // もし: .gitignore に自分の行を足してもう一度 init する
+        let mut ignore = sb.read(".gitignore").unwrap();
+        ignore.push_str("target/\n");
+        sb.write(".gitignore", &ignore);
+        let third = sb.docs_plus(&["init"]);
+
+        // ならば: 戻す行の案内が出る
+        assert!(
+            third
+                .stdout
+                .contains("要る行は、退避した .gitignore から戻してください"),
+            "{}",
+            msg(&third)
+        );
+    }
+
+    #[test]
     fn broken_config_error_is_shown_once_with_or_without_docs_dir() {
         // 前提: config.toml の dirs がリポジトリの外を指している
         let sb = Sandbox::repo("main");
