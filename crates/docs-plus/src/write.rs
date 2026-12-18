@@ -1636,27 +1636,9 @@ impl DocsPlus {
     /// `D` 削除・`M` 変更など）。`changed_paths` と違って判断ファイルのフォルダは見ず、文書フォルダが
     /// リポジトリのルートのときはすべてのファイルを見る（名前の重なりは文書フォルダの中だけの話のため）。
     fn doc_changes(&self, from: &str, to: &str) -> Result<Vec<(char, String)>> {
-        let mut args = vec![
-            "diff".to_string(),
-            "--name-status".into(),
-            "-z".into(),
-            "--no-renames".into(),
-            format!("{from}...{to}"),
-        ];
-        if !self.cfg.docs_dir.is_empty() {
-            args.extend(["--".to_string(), self.cfg.docs_dir.clone()]);
-        }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.cfg.git.run(&refs)?;
-        let mut fields = out
-            .split(|b| *b == 0)
-            .filter(|r| !r.is_empty())
-            .map(|r| String::from_utf8_lossy(r).into_owned());
-        let mut changes = Vec::new();
-        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-            changes.push((status.chars().next().unwrap_or('M'), path));
-        }
-        Ok(changes)
+        self.cfg
+            .git
+            .changes_since_merge_base(from, to, &self.cfg.docs_dir)
     }
 
     /// add の前に、大文字小文字（と Unicode の正規化）だけが違う名前が無いか確かめる。
@@ -1673,7 +1655,7 @@ impl DocsPlus {
     /// 他のメンバーの未マージのブランチは、同じパスの add と同じく PR のレビューに任せる。
     /// 返り値は warnings（比べられずに飛ばした自分のブランチと、改名中の綴りに合わせて通したこと）。
     fn check_case_collision(&self, prep: &Prep, path: &str) -> Result<Vec<String>> {
-        use std::collections::HashSet;
+        use std::collections::{BTreeMap, BTreeSet, HashSet};
         let git = &self.cfg.git;
         let docs_dir = &self.cfg.docs_dir;
         // 同じ文書が既に自分のブランチにある（オフラインの add の再実行で、push だけが残っている）なら比べない。
@@ -1738,10 +1720,9 @@ impl DocsPlus {
                 );
             }
         }
-        // 自分のブランチが追加したファイルは、今の公開ブランチ（origin が先ならそちら）との共通の祖先から見る
         let public_now = newer.unwrap_or(&prep.public);
-        // 自分のほかのブランチが綴りを変える改名で消した、公開ブランチのファイル → そのブランチ
-        let mut own_deleted: std::collections::HashMap<String, String> = Default::default();
+        // 自分のほかのブランチが綴りを変える改名で消した、公開ブランチのファイル → そのブランチ（複数ありうる）
+        let mut own_deleted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut notes = Vec::new();
         for (name, tip, refs) in self.own_branch_tips(&prep.public)? {
             if name == prep.branch {
@@ -1774,13 +1755,13 @@ impl DocsPlus {
             // 公開ブランチの古い綴りを除く（下）。ただ消しただけのブランチは、マージされないこともあるので、
             // 公開ブランチの綴りは比べたままにする
             let renamed_to: HashSet<String> = added.iter().map(|p| fs_fold(p)).collect();
-            own_deleted.extend(
-                changes
-                    .iter()
-                    .filter(|(st, p)| *st == 'D' && renamed_to.contains(&fs_fold(p)))
-                    .filter_map(|(_, p)| doc_path(p))
-                    .map(|p| (p, name.clone())),
-            );
+            for p in changes
+                .iter()
+                .filter(|(st, p)| *st == 'D' && renamed_to.contains(&fs_fold(p)))
+                .filter_map(|(_, p)| doc_path(p))
+            {
+                own_deleted.entry(p).or_default().insert(name.clone());
+            }
             existing.extend(added.iter().filter_map(|p| doc_path(p)).map(|p| {
                 (
                     p,
@@ -1798,22 +1779,28 @@ impl DocsPlus {
             matches!(s, NameSource::OwnBranch { .. }) || !own_deleted.contains_key(p)
         });
         let Some(hit) = case_collision(path, &existing) else {
-            if let Some(old) = case_collision(path, &before_rename)
-                && let Some(branch) = own_deleted
+            if let Some(old) = case_collision(path, &before_rename) {
+                let branches: BTreeSet<&String> = own_deleted
                     .iter()
-                    .find(|(p, _)| {
+                    .filter(|(p, _)| {
                         **p == old.existing || p.starts_with(&format!("{}/", old.existing))
                     })
-                    .map(|(_, b)| b)
-            {
-                notes.push(format!(
-                    "自分のブランチ {branch} が {} の大文字小文字を変えている前提で書きます。そのブランチの PR を取り下げるなら、{path} も {} の綴りに合わせ直してください",
-                    old.existing, old.existing
-                ));
+                    .flat_map(|(_, b)| b)
+                    .collect();
+                if !branches.is_empty() {
+                    let names = branches
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    notes.push(format!(
+                        "自分のブランチ {names} が {} の大文字小文字を変えている前提で書きます。そのブランチの PR を取り下げるなら、{path} も {} の綴りに合わせ直してください",
+                        old.existing, old.existing
+                    ));
+                }
             }
             return Ok(notes);
         };
-        // 既にある文書を書き換えるときの手順は、見つけた場所で変わる
         let (place, update, stale) = match &hit.source {
             NameSource::Base => (
                 String::new(),
@@ -1828,31 +1815,38 @@ impl DocsPlus {
                 "sync で取り込んでから、そのパスで update を".to_string(),
                 String::new(),
             ),
-            // 取り下げて要らないブランチは、消さない限り残り続けるので、消す場所を添える。
-            // origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、
-            // 消すコマンドは示さず、自分のものか確かめてから消すよう伝える
-            NameSource::OwnBranch { name, refs } => {
-                let mut hint = String::new();
-                if refs.local {
-                    hint.push_str(&format!(
-                        "。取り下げて要らないブランチなら、ローカルのブランチを git branch -D {name} で消してください"
-                    ));
-                }
-                if refs.remote {
-                    hint.push_str(&format!(
-                        "。{REMOTE} にもブランチ {name} があります。取り下げた自分の PR のブランチなら、GitHub でそのブランチも消してください"
-                    ));
-                }
-                (
-                    format!("自分の未マージのブランチ {name} に"),
-                    "そのパスで update を（group を付けて書いた文書なら同じ group を付けて）"
-                        .to_string(),
-                    hint,
-                )
-            }
+            NameSource::OwnBranch { name, refs } => (
+                format!("自分の未マージのブランチ {name} に"),
+                "そのパスで update を（group を付けて書いた文書なら同じ group を付けて）"
+                    .to_string(),
+                own_branch_hint(name, *refs),
+            ),
         };
+        if let Some((other, other_source)) = &hit.disagree
+            && let (
+                NameSource::OwnBranch {
+                    name: a,
+                    refs: a_refs,
+                },
+                NameSource::OwnBranch {
+                    name: b,
+                    refs: b_refs,
+                },
+            ) = (&hit.source, other_source)
+        {
+            let kind = if hit.folder { "フォルダ" } else { "パス" };
+            return Err(Error::new(
+                Code::AlreadyExists,
+                format!(
+                    "自分の未マージのブランチどうしで、大文字小文字だけが違う{kind}があり、食い違っています: {path}（ブランチ {a} には {}、ブランチ {b} には {other} があります。どちらかのブランチを直すか消してから、もう一度 add してください{}{}）",
+                    hit.existing,
+                    own_branch_hint(a, *a_refs),
+                    own_branch_hint(b, *b_refs)
+                ),
+            ));
+        }
         let message = if hit.folder {
-            let fixed = format!("{}{}", hit.existing, &path[hit.requested.len()..]);
+            let fixed = fold_folders_to_existing(path, &existing, &hit);
             format!(
                 "大文字小文字だけが違うフォルダ {}/ が{place}既にあります: {path}（Windows・macOS では同じフォルダになります。{fixed} のように、既にあるフォルダの綴りに合わせてください{stale}）",
                 hit.existing
@@ -2073,8 +2067,8 @@ fn short_fingerprint(op: &str, path: &str, content: &str) -> String {
 
 /// 大文字小文字を区別しないファイルシステムで同じ名前になるかを比べるための形。
 ///
-/// Windows（NTFS）では、`A` と `a`、`Ä` と `ä` は同じ名前になる（Windows 11 で確かめた）。macOS の APFS（既定）は
-/// Unicode の大文字小文字の畳み込みに加えて正規化の違い（NFC と NFD）も同一視するとされる（macOS では確かめていない）。
+/// Windows（NTFS）では `A` と `a`、`Ä` と `ä` が同じ名前になり、macOS の APFS（既定）は Unicode の
+/// 大文字小文字の畳み込みに加えて正規化の違い（NFC と NFD）も同一視する。
 /// どちらかで重なるものを拾えるよう、NFC にしてから 1 文字ずつ大文字にして小文字に戻す（単純な畳み込みの近似）。
 /// そのため `ı` と `I`、`ς` と `σ`、`K`（ケルビン）と `k` のように NTFS では別の名前になるものも同じとみなし、
 /// 安全側に倒して断る。`ß` と `ss` のように文字数が変わる対応は、どちらも同一視しないので畳まない。
@@ -2096,6 +2090,43 @@ fn fs_fold(s: &str) -> String {
     folded.nfc().collect()
 }
 
+/// 取り下げて要らないブランチは、消さない限り残り続けるので、消す場所を添える。
+/// origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、
+/// 消すコマンドは示さず、自分のものか確かめてから消すよう伝える。
+fn own_branch_hint(name: &str, refs: OwnRefs) -> String {
+    let mut hint = String::new();
+    if refs.local {
+        hint.push_str(&format!(
+            "。取り下げて要らないブランチなら、ローカルのブランチを git branch -D {name} で消してください"
+        ));
+    }
+    if refs.remote {
+        hint.push_str(&format!(
+            "。{REMOTE} にもブランチ {name} があります。取り下げた自分の PR のブランチなら、GitHub でそのブランチも消してください"
+        ));
+    }
+    hint
+}
+
+/// フォルダの綴りが重なったときの直し方の案。深いフォルダも既にある綴りに合わせないと、
+/// 案に従って書き直したパスが、もう一度別の階層で断られる。
+fn fold_folders_to_existing(
+    path: &str,
+    existing: &[(String, NameSource)],
+    hit: &CaseCollision,
+) -> String {
+    let mut fixed = format!("{}{}", hit.existing, &path[hit.requested.len()..]);
+    for _ in 0..path.matches('/').count() {
+        match case_collision(&fixed, existing) {
+            Some(next) if next.folder => {
+                fixed = format!("{}{}", next.existing, &fixed[next.requested.len()..]);
+            }
+            _ => break,
+        }
+    }
+    fixed
+}
+
 /// `case_collision` で見つかった、重なる既存の名前。
 #[derive(Debug, PartialEq, Eq)]
 struct CaseCollision {
@@ -2106,6 +2137,9 @@ struct CaseCollision {
     /// フォルダの名前が重なったか（false ならファイル）
     folder: bool,
     source: NameSource,
+    /// 自分の別のブランチが、`existing` と違う綴りで追加しているとき、その綴りとブランチ
+    /// （自分のブランチどうしで綴りが食い違っている）
+    disagree: Option<(String, NameSource)>,
 }
 
 /// `case_collision` に渡す既存の名前を、どこで見つけたか。
@@ -2129,13 +2163,13 @@ struct OwnRefs {
 /// `path` が、`existing`（パスと、見つけた場所）のどれかと、綴りは違うのに `fs_fold` で同じになるか。
 /// ファイルの全体を先に比べ、次にフォルダを浅い順に比べる。
 ///
-/// 公開ブランチ（`Base`・`OriginPublic`）に同じ綴りが既にあれば、公開ブランチの違う綴りとは重ならない
-/// とみなす（公開ブランチに既に両方の綴りがあるとき、どちらの綴りでも書けずに行き詰まらないため）。
-/// 自分のほかのブランチが追加した違う綴り（フォルダの綴りを変える改名など）は、マージで新しく入るので
-/// 同じ綴りがあっても重なるとみなす。
+/// 公開ブランチ（`Base`・`OriginPublic`）に同じ綴りが既にあれば、ほかの綴りが公開ブランチや自分の
+/// ブランチにあっても重ならないとみなす。そうしないと、公開ブランチと自分のブランチの綴りが食い違うとき、
+/// どちらの綴りで書いてももう一方を案内されて行き詰まる。綴りを変える改名は、呼び出し側が改名前の
+/// 綴りを `existing` から除くので、ここでは公開ブランチの綴りとして残らない。
+/// 公開ブランチに無い綴りを自分のブランチが追加していれば、マージで新しく入るので重なるとみなす。
 fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseCollision> {
     use std::collections::{HashMap, HashSet};
-    // 公開ブランチにある綴りそのものと、畳んだ形ごとの（綴りの違う）名前
     let mut public_exact: HashSet<&str> = HashSet::new();
     let mut folded: HashMap<String, Vec<(&str, bool, &NameSource)>> = HashMap::new();
     for (p, source) in existing {
@@ -2156,25 +2190,46 @@ fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseC
     let file = std::iter::once(path);
     let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
     file.chain(folders).find_map(|name| {
-        let others: Vec<_> = folded
-            .get(&fs_fold(name))?
-            .iter()
-            .filter(|(n, _, _)| *n != name)
-            .collect();
+        if public_exact.contains(name) {
+            return None;
+        }
+        let same: &Vec<_> = folded.get(&fs_fold(name))?;
+        let others: Vec<_> = same.iter().filter(|(n, _, _)| *n != name).collect();
         // 自分のブランチの綴りでも、公開ブランチに既にある綴りなら新しくは入らない
-        let own = others.iter().find(|(n, _, s)| {
+        let own = |n: &str, s: &NameSource| {
             matches!(s, NameSource::OwnBranch { .. }) && !public_exact.contains(n)
-        });
-        let (found, folder, source) = match own {
+        };
+        // 公開ブランチの綴りがあれば、そちらを案内する。自分のブランチの綴りを案内すると、
+        // その綴りでは公開ブランチの綴りを案内されて、行き来してしまう
+        let public = others
+            .iter()
+            .find(|(_, _, s)| !matches!(s, NameSource::OwnBranch { .. }));
+        let own_found = if public.is_some() {
+            None
+        } else {
+            others.iter().find(|(n, _, s)| own(n, s))
+        };
+        let (found, folder, source) = match public.or(own_found) {
             Some(o) => *o,
-            None if public_exact.contains(name) => return None,
             None => *others.first()?,
         };
+        // 自分の別のブランチどうしで綴りが食い違っていると、どちらの綴りを案内しても
+        // 書こうとした綴りか案内した綴りのどちらかと重なる
+        let disagree = own_found.and_then(|(found_name, _, found_source)| {
+            let branch = |s: &NameSource| match s {
+                NameSource::OwnBranch { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            same.iter()
+                .find(|(n, _, s)| own(n, s) && n != found_name && branch(s) != branch(found_source))
+                .map(|(n, _, s)| (n.to_string(), (*s).clone()))
+        });
         Some(CaseCollision {
             requested: name.to_string(),
             existing: found.to_string(),
             folder: *folder,
             source: (*source).clone(),
+            disagree,
         })
     })
 }
@@ -2535,6 +2590,7 @@ mod tests {
                 existing: "ops/oncall.md".into(),
                 folder: false,
                 source: NameSource::Base,
+                disagree: None,
             }
         );
         // フォルダだけが違う（深いフォルダも見る）
@@ -2573,11 +2629,36 @@ mod tests {
             ("ops/oncall.md".to_string(), NameSource::Base),
             ("Ops/oncall.md".to_string(), renamed.clone()),
         ];
-        let hit = case_collision("ops/new.md", &existing).unwrap();
+        let hit = case_collision("OPS/new.md", &existing).unwrap();
         assert_eq!(
             (hit.existing.as_str(), hit.folder, hit.source),
-            ("Ops", true, renamed.clone())
+            ("ops", true, NameSource::Base)
         );
+        // 公開ブランチにある綴りは、自分のブランチが違う綴りを追加していても書ける（行き来しない）
+        assert_eq!(case_collision("ops/new.md", &existing), None);
+        // 公開ブランチに無いなら、自分のブランチの綴りと重なる
+        let only_own = vec![("Ops/oncall.md".to_string(), renamed.clone())];
+        let hit = case_collision("ops/new.md", &only_own).unwrap();
+        assert_eq!(
+            (hit.existing.as_str(), hit.folder, hit.source, hit.disagree),
+            ("Ops", true, renamed.clone(), None)
+        );
+        // 自分の別のブランチどうしで綴りが食い違っているときは、どちらの綴りも案内せず食い違いを伝える
+        let other = NameSource::OwnBranch {
+            name: "docs+/u/spec-b-1".into(),
+            refs: OwnRefs {
+                local: true,
+                remote: false,
+            },
+        };
+        let existing = vec![
+            ("Spec/a.md".to_string(), renamed.clone()),
+            ("spec/b.md".to_string(), other.clone()),
+        ];
+        for requested in ["spec/c.md", "Spec/c.md", "SPEC/c.md"] {
+            let hit = case_collision(requested, &existing).unwrap();
+            assert!(hit.disagree.is_some(), "{requested}: {hit:?}");
+        }
         // 自分のブランチの綴りが既に公開ブランチにあるなら、新しくは入らないので重ならない
         let existing = vec![
             ("Ops/a.md".to_string(), NameSource::Base),
@@ -2585,7 +2666,6 @@ mod tests {
             ("Ops/c.md".to_string(), renamed.clone()),
         ];
         assert_eq!(case_collision("ops/d.md", &existing), None);
-        // 見つけた場所を返す
         let own = NameSource::OwnBranch {
             name: "docs+/u/spec-new-1".into(),
             refs: OwnRefs {
@@ -3030,6 +3110,185 @@ mod tests {
             "{:?}",
             r.warnings
         );
+    }
+
+    /// 自分のブランチ（`group`）を、main から作って `files` を足し、`deleted` を消して残す。
+    /// 大文字小文字を区別しないファイルシステムでは作業ツリーで綴りだけ違う改名を作れないので、
+    /// 一時 index と大文字小文字を区別する設定で、ツリーだけを組み立てる。
+    fn own_branch_with(repo: &TestRepo, group: &str, files: &[&str], deleted: &[&str]) -> String {
+        let name = branch_name("Test User", "", Some(group));
+        let index = repo
+            .clone
+            .parent()
+            .unwrap()
+            .join(format!("own-index-{group}"));
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(["-c", "core.ignorecase=false"])
+                .args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["read-tree", "main"]);
+        for d in deleted {
+            run(&["update-index", "--force-remove", d]);
+        }
+        let blob_file = repo
+            .clone
+            .parent()
+            .unwrap()
+            .join(format!("own-blob-{group}"));
+        std::fs::write(&blob_file, "# 文書\n").unwrap();
+        let oid = run(&["hash-object", "-w", blob_file.to_str().unwrap()]);
+        for f in files {
+            run(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{oid},{f}"),
+            ]);
+        }
+        let tree = run(&["write-tree"]);
+        let commit = run(&["commit-tree", &tree, "-p", "main", "-m", "own"]);
+        git(&repo.clone, &["branch", "-q", &name, &commit]);
+        name
+    }
+
+    fn tagged_add(path: &str) -> AddArgs {
+        let mut a = add(path, "新しい手順");
+        a.tags = vec!["api".into()];
+        a.summary = "支払い".into();
+        a
+    }
+
+    /// 公開ブランチに ops/ があり、自分のブランチが改名ではなく OPS/ を足しているとき、
+    /// 公開ブランチの綴りでは書けて、もう一方は公開ブランチの綴りを案内される（案内が行き来しない）
+    #[test]
+    fn own_branch_adding_other_spelling_does_not_deadlock_both_spellings() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        own_branch_with(&repo, "odd", &["documents/OPS/x.md"], &[]);
+
+        assert_eq!(
+            dp.add_doc(tagged_add("ops/new.md")).unwrap().status,
+            "written"
+        );
+        let e = dp.add_doc(add("OPS/other.md", "別の手順")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("ops/other.md のように"), "{}", e.message);
+    }
+
+    /// 自分の別のブランチどうしで綴りが食い違っているときは、片方の綴りを案内せず、食い違いを伝える
+    #[test]
+    fn own_branches_disagreeing_on_spelling_are_reported() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let x = own_branch_with(&repo, "x", &["documents/Spec2/a.md"], &[]);
+        let y = own_branch_with(&repo, "y", &["documents/spec2/b.md"], &[]);
+
+        for path in ["spec2/c.md", "Spec2/c.md"] {
+            let e = dp.add_doc(add(path, "別の仕様")).unwrap_err();
+            assert_eq!(e.code, Code::AlreadyExists, "{path}: {e:?}");
+            assert!(e.message.contains("食い違っています"), "{}", e.message);
+            assert!(
+                e.message.contains(&x) && e.message.contains(&y),
+                "{}",
+                e.message
+            );
+            assert!(
+                e.message.contains(&format!("git branch -D {x}"))
+                    && e.message.contains(&format!("git branch -D {y}")),
+                "{}",
+                e.message
+            );
+        }
+    }
+
+    /// 深いフォルダも既にある綴りに合わせた案を示し、その案のとおりに書ける
+    #[test]
+    fn folder_suggestion_fixes_every_level() {
+        let repo = base_repo();
+        repo.commit_files(
+            &[("documents/a/B/x.md", &doc("x", "ops", "要約", "本文"))],
+            "public",
+        );
+        let dp = open(&repo);
+
+        let e = dp.add_doc(add("A/b/c.md", "新しい文書")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("a/B/c.md のように"), "{}", e.message);
+        assert_eq!(
+            dp.add_doc(tagged_add("a/B/c.md")).unwrap().status,
+            "written"
+        );
+    }
+
+    /// 自分の複数のブランチが同じフォルダの綴りを変える改名をしていれば、前提にした全部のブランチを、
+    /// 並びが決まった順で warnings に出す
+    #[test]
+    fn warnings_name_every_own_branch_assumed_to_rename() {
+        let repo = base_repo();
+        repo.commit_files(
+            &[
+                ("documents/ops/a.md", &doc("a", "ops", "要約", "本文")),
+                ("documents/ops/b.md", &doc("b", "ops", "要約", "本文")),
+            ],
+            "public",
+        );
+        let dp = open(&repo);
+        let rename = |group: &str, moved: &str| {
+            own_branch_with(
+                &repo,
+                group,
+                &["documents/Ops/oncall.md", &format!("documents/Ops/{moved}")],
+                &["documents/ops/oncall.md", &format!("documents/ops/{moved}")],
+            )
+        };
+        let x = rename("x", "a.md");
+        let y = rename("y", "b.md");
+
+        let r = dp.add_doc(tagged_add("Ops/new.md")).unwrap();
+        let note = r
+            .warnings
+            .iter()
+            .find(|w| w.contains("大文字小文字を変えている前提"))
+            .unwrap_or_else(|| panic!("{:?}", r.warnings));
+        let (first, second) = if x < y { (&x, &y) } else { (&y, &x) };
+        assert!(
+            note.contains(&format!("自分のブランチ {first}、{second} が ops の")),
+            "{note}"
+        );
+    }
+
+    /// 文書フォルダの名前に `[` があっても、パターンとして読まれず、自分のブランチの追加と比べられる
+    #[test]
+    fn case_collision_check_treats_docs_dir_literally() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                "docs[1]/ops/oncall.md",
+                &doc("当番の手順", "ops", "夜間の当番", "夜間は電話する"),
+            )],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("docs[1]".into()),
+        })
+        .unwrap();
+        own_branch_with(&repo, "lit", &["docs[1]/Notes/n.md"], &[]);
+        let e = dp.add_doc(add("notes/m.md", "別のメモ")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains("Notes"), "{}", e.message);
     }
 
     /// 自分のほかのブランチが文書を消しただけ（改名ではない）なら、公開ブランチの綴りとは比べたままにする
