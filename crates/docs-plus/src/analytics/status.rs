@@ -22,7 +22,8 @@ pub struct AnalyticsStatus {
     /// 最後に記録を main に送れた（Pushed になった）時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
     /// 「送るものが無かった」push では進まない（`last_push_status` は ok でも、この時刻は古いままのことがある）。
     pub last_push_at: Option<String>,
-    /// `ok`（最後の試みが成功、または送るものが無かった）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
+    /// `ok`（push できたことがあり、そのあと失敗していない）・`failed`（最後の試みが失敗）・`not_yet`（まだ push できていない）。
+    /// 一度も push できていなければ、送るものが無かった試みがあっても `not_yet`。
     pub last_push_status: &'static str,
     /// `failed` のときの理由。
     pub last_push_error: Option<String>,
@@ -380,23 +381,51 @@ mod tests {
     }
 
     #[test]
-    fn ok_after_nothing_to_push() {
+    fn nothing_to_push_after_failure_without_any_push_is_not_yet() {
         let repo = repo();
         let dp = open(&repo);
         record(&dp, &["ops/release.md"]);
         repo.reject_pushes("権限がありません");
         assert!(matches!(push(&dp, NOW), PushOutcome::Failed(_)));
         assert_eq!(dp.analytics_status_at(NOW).last_push_status, "failed");
-        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、NothingToPush で ok に戻る
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、失敗は消える。一度も push できていないので ok にはならない
         let hook = repo.origin.join("hooks").join("pre-receive");
         std::fs::remove_file(hook).unwrap();
         let later = NOW + 100 * 86_400_000;
         assert_eq!(push(&dp, later), PushOutcome::NothingToPush);
         let s = dp.analytics_status_at(later);
-        assert_eq!(s.last_push_status, "ok");
+        assert_eq!(s.last_push_status, "not_yet");
         assert_eq!(s.last_push_error, None);
         // 何も送っていないので、時刻は進まない（最後に送ろうとしたのは失敗のとき。成功した時刻は無いまま）
         assert_eq!(s.last_push_at, None);
+        assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+    }
+
+    #[test]
+    fn first_get_with_nothing_to_push_is_not_yet_with_unpushed() {
+        // 初めての利用者の最初の get は、記録を書く前に push が走る（送るものが無い）
+        let repo = repo();
+        let dp = open(&repo);
+        assert_eq!(push(&dp, NOW), PushOutcome::NothingToPush);
+        record(&dp, &["ops/release.md"]);
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.last_push_status, "not_yet");
+        assert_eq!(s.last_push_at, None);
+        assert_eq!(s.last_push_error, None);
+        assert_eq!(s.unpushed, Some(1));
+    }
+
+    #[test]
+    fn nothing_to_push_after_a_push_keeps_ok_and_the_push_time() {
+        let repo = repo();
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        assert!(matches!(push(&dp, NOW), PushOutcome::Pushed { .. }));
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(push(&dp, later), PushOutcome::NothingToPush);
+        let s = dp.analytics_status_at(later);
+        assert_eq!(s.last_push_status, "ok");
+        assert_eq!(s.last_push_at.as_deref(), Some("2026-12-11T12:00:00Z"));
         assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
     }
 

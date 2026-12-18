@@ -37,7 +37,7 @@ pub struct PushState {
     /// 最後に push できた（Pushed になった）時刻（ミリ秒）。失敗や NothingToPush では進めない。
     #[serde(default)]
     pub last_success_at_ms: Option<i64>,
-    /// `ok`（最後の push が成功か、送るものが無かった）か `failed`。
+    /// `ok`（push できたことがあり、そのあと失敗していない）か `failed`。一度も push できていなければ無い。
     #[serde(default)]
     pub last_outcome: Option<String>,
     /// 失敗の理由。
@@ -235,7 +235,9 @@ pub fn classify_push_error(error: &str) -> &'static str {
 }
 
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
-/// NothingToPush は「main に全部ある」ので、状態（last_outcome・last_error）だけ ok にして、前の失敗を消す。
+/// NothingToPush は「main に全部ある」ので、前の失敗を消す。状態は、push できたことがあれば ok、一度も無ければ
+/// 「まだ push していない」に戻す（送ったことが無いのに ok と出すと、記録が main にあると誤読される。
+/// 初めての利用者の最初の get は、記録を書く前に push が走るので、必ずここを通る）。
 /// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
 /// NotDue になり、設計の「前回の push から 1 時間」より送るのが遅れる。
 /// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
@@ -250,7 +252,7 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
             s.last_commit = Some(commit.clone());
         }
         PushOutcome::NothingToPush => {
-            s.last_outcome = Some("ok".into());
+            s.last_outcome = s.last_success_at_ms.map(|_| "ok".to_string());
             s.last_error = None;
         }
         PushOutcome::Failed(msg) => {
@@ -1384,9 +1386,9 @@ mod push_tests {
         let dir = dp.cfg.state_dir().unwrap();
         let l = lock(&dp);
         assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
-        // NothingToPush は状態だけ ok にする。何も送っていないので、時刻（送信・成功）は進めない
+        // 一度も push できていないので、NothingToPush でも ok にはならない（まだ push していない）。時刻も進めない
         let s = load_push_state(&dir);
-        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_outcome, None);
         assert_eq!(s.last_attempt_at_ms, None);
         assert_eq!(s.last_success_at_ms, None);
         assert_eq!(s.last_commit, None);
@@ -1569,7 +1571,8 @@ mod after_fetch_tests {
             dp.analytics_after_fetch(&l, true, NOW),
             PushOutcome::Failed(_)
         ));
-        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、ok に戻る。時刻は失敗のときのまま
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、失敗は消える。一度も push できていないので
+        // ok ではなく「まだ push していない」に戻り、時刻は失敗のときのまま
         std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
         let later = NOW + 100 * 86_400_000;
         assert_eq!(
@@ -1577,10 +1580,47 @@ mod after_fetch_tests {
             PushOutcome::NothingToPush
         );
         let s = load_push_state(&dir);
-        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_outcome, None);
         assert_eq!(s.last_error, None);
         assert_eq!(s.last_attempt_at_ms, Some(NOW));
         assert_eq!(s.last_success_at_ms, None);
+    }
+
+    #[test]
+    fn nothing_to_push_after_failure_keeps_ok_and_the_earlier_success_time() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        record(&dp, vec![open_event("ops/oncall.md")], NOW + HOUR);
+        repo.reject_pushes("権限がありません");
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR),
+            PushOutcome::Failed(_)
+        ));
+        assert_eq!(
+            load_push_state(&dir).last_outcome.as_deref(),
+            Some("failed")
+        );
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, later),
+            PushOutcome::NothingToPush
+        );
+        // 前に push できているので ok に戻り、最後に push できた時刻はそのときのまま
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW + HOUR));
+        assert_eq!(s.last_success_at_ms, Some(NOW));
     }
 
     #[test]
