@@ -18,6 +18,10 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::analytics::WINDOW_DAYS;
+use crate::analytics::signals::{
+    ZERO_QUERIES_MAX, ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS,
+};
 use crate::app::DocsPlus;
 use crate::config::Overrides;
 use crate::conflict::{Conflict, Decision};
@@ -72,7 +76,7 @@ fn destructive() -> ToolAnnotations {
 
 fn tool(
     name: &'static str,
-    description: &'static str,
+    description: impl Into<std::borrow::Cow<'static, str>>,
     schema: Value,
     ann: ToolAnnotations,
 ) -> Tool {
@@ -147,7 +151,9 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、zero_queries=直近 30 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5。2 人日以上のものだけ、多い順に最大 20 件）。探されているのに書かれていない知識の候補、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。",
+            format!(
+                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、zero_queries=直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERIES_MAX} 件）。探されているのに書かれていない知識の候補、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。"
+            ),
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -410,7 +416,7 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             }
             if !s.analytics.zero_queries.is_empty() {
                 steps.push(format!(
-                    "チームで繰り返し探されているのに 0 件だった語が {} 件あります（analytics.zero_queries）。関係する知見をメンバーが持っていないか聞き、文書として書くことを提案してください",
+                    "直近 {WINDOW_DAYS} 日に、{ZERO_QUERY_MIN_USERS} 人以上が探して 0 件だった語が {} 件あります（analytics.zero_queries）。関係する知見をメンバーが持っていないか聞き、文書として書くことを提案してください",
                     s.analytics.zero_queries.len()
                 ));
             }

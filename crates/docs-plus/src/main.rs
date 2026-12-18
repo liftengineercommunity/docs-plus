@@ -201,7 +201,11 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
         }
     };
     if !a.zero_queries.is_empty() {
-        lines.push("探されているのに 0 件だった語（直近 30 日・2 人日以上）:".to_string());
+        use docs_plus::analytics::WINDOW_DAYS;
+        use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
+        lines.push(format!(
+            "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
+        ));
         lines.extend(a.zero_queries.iter().map(|z| {
             format!(
                 "  {}（{} 人日）",
@@ -790,7 +794,7 @@ mod tests {
             lines,
             vec![
                 "検索の記録: push 成功（最後に push: なし / 未 push 0 件）",
-                "探されているのに 0 件だった語（直近 30 日・2 人日以上）:",
+                "探されているのに 0 件だった語（直近 30 日・2 人以上・2 人日以上）:",
                 "  カナリア（2 人日）",
                 "  夜間 [31m（2.5 人日）",
                 "  警告: bob.json を読めません",

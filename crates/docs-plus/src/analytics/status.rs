@@ -40,8 +40,9 @@ pub struct AnalyticsStatus {
     /// 数えられないとき（origin に公開ブランチが無い・読めない・push しない利用者名・push が動いている間・opt-out）は null。
     /// push が動いている間と opt-out のほかは、数えられない理由が `warnings` に出る。
     pub unpushed: Option<usize>,
-    /// 直近 30 日で 0 件だった語のうち、2 人日以上のもの（人日の多い順に最大 20 件。全員分と自分の
-    /// ローカルの記録から数える）。探されているのに書かれていない知識の候補。opt-out のときと無いときは出さない。
+    /// 直近の窓で 0 件だった語のうち、複数の人が探していて人日も下限以上のもの（人日の多い順に上限まで。
+    /// 下限と上限は `signals` の `ZERO_QUERY_*`。全員分と自分のローカルの記録から数える）。
+    /// 探されているのに書かれていない知識の候補。opt-out のときと無いときは出さない。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub zero_queries: Vec<ZeroQuery>,
     /// 状態を読めない・件数を数えられないなどの理由（1 件 1 行）。
