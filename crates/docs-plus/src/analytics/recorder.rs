@@ -363,11 +363,9 @@ mod tests {
             dp.record_get(Actor::Ai, &p, &r, NOW),
             RecordOutcome::Deferred
         );
-        // Why: `record_get` はロックを `RECORD_LOCK_WAIT` まで待ってから保留に残す設計なので、
-        // 「すぐ返る」ことは確かめない。以前の `< 1 秒` は待ち時間の 2 倍しかなく、テストを並列で
-        // 動かして CPU が混むと超えて落ちた。確かめるのは次の 2 つ。下限は、ロックを実際に取りに行った
-        // こと。上限は、取れないまま待ち続けないこと（待ち時間の 10 倍。負荷の揺れでは届かず、
-        // ロックを待ち続ける実装なら超える）
+        // Why: `record_get` はロックを `RECORD_LOCK_WAIT` まで待ってから保留に残すので、「すぐ返る」ことは
+        // 確かめない。下限はロックを実際に取りに行ったことの確認。上限は待ち時間の 10 倍で、CPU 負荷の
+        // 揺れでは届かず、ロックを待ち続ける実装なら超える
         let elapsed = start.elapsed();
         assert!(
             elapsed >= RECORD_LOCK_WAIT,
