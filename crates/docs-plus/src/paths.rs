@@ -45,8 +45,9 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
 ///   マージされると、Windows のメンバーが main を取り出せなくなる（#68）。範囲は git for Windows の
 ///   `git update-index` が拒むものに、Microsoft の文書が予約名とする `COM0` と上付き数字の `¹²³` を
 ///   足したもの（[`is_windows_reserved_part`]。`\` と制御文字は [`validate_doc_path`] が既に断る）
-/// - git が index に入れない名前（どの OS でも拒む空の区切りと `git~1`、macOS で拒む HFS+ の
-///   `.git` の別名。[`is_dot_git_alias`]）。add・update が git の生の `Invalid path` になる（#73）
+/// - git が index に入れない名前（どの OS でも拒む空の区切りと `git~1`、macOS の git が拒む HFS+ の
+///   `.git` の別名（`git fsck` が OS を問わず拒むので、書く側も OS を問わず断る）。[`is_dot_git_alias`]）。
+///   add・update が git の生の `Invalid path` になる（#73）
 ///
 /// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
 /// update には [`validate_updatable_doc_path`] を使う。
