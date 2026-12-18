@@ -195,7 +195,7 @@ pub fn run(o: &Overrides) -> Result<InitReport> {
     let mut prereqs = check_prereqs(&git);
     prereqs.own_gitignore = !matches!(gitignore, GitignoreOutcome::Created);
     // 監査の例はチームで共有するので、config.toml だけを見る（人ごとの config.local.toml は混ぜない）。
-    // 読めなければ自動判定の値を使う（読めないことは config_warning で知らせる）
+    // 読めなければ自動判定の値を使う（読めないことは prereqs.config_error で知らせる）
     let public_branch = match &config {
         ConfigOutcome::Created(d) => d.public_branch.clone(),
         ConfigOutcome::AlreadyExists => {
