@@ -416,34 +416,44 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     outcome
 }
 
-fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
-    let git = &cfg.git;
-    let user = &cfg.user;
+/// 利用者名のせいで、記録を main に push しない理由（push できる名前なら None）。
+/// push と、status の未 push の数え方（`count_unpushed`）が同じ名前の扱いになるよう、ここだけに置く
+/// （push しない名前の main のファイルは、別の人のものか、書かれていないので、比べても意味が無い）。
+pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     // 名前が決まらない人（unknown・エスケープで空）は共有のファイルに書かない（同じファイルに混ざるため）。
     // 理由は分けて出す（日本語だけの名前は既定値ではない）。文頭は固定の文言にし、利用者名は後ろに置く
     // （status で理由を分類するときに文頭で見分けられ、名前に何が入っていても分類がずれないように）
     if user == "unknown" {
-        return Ok(PushOutcome::Failed(
+        return Some(
             "利用者名が既定値（\"unknown\"）のため、main には push しません（名前を設定していない人どうしで記録が混ざるため）。\
              config.local.toml の [user] name か git の user.name を設定してください。記録はローカルに残っています"
                 .to_string(),
-        ));
+        );
     }
     if crate::write::escape_ref_part(user).is_empty() {
-        return Ok(PushOutcome::Failed(format!(
+        return Some(format!(
             "利用者名からファイル名を作れない（英数字が無く、空になる）ため、main には push しません\
              （こうした名前の人どうしで記録が混ざるため）。利用者名: {user:?}。\
              config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
-        )));
+        ));
     }
     // ファイル名にするときに ASCII 以外の文字（日本語など）は落ちるので、`山田 taro` と `佐藤 taro` が
     // どちらも `taro.json` になり、別の人の記録が 1 人分として混ざる。落ちる文字がある名前では送らない
     if !user.is_ascii() {
-        return Ok(PushOutcome::Failed(format!(
+        return Some(format!(
             "利用者名に ASCII 以外の文字（日本語など）があり、ファイル名にすると落ちてほかの人と同じ名前になりうるため、\
              main には push しません（別の人の記録が混ざらないように）。利用者名: {user:?}。\
              config.local.toml の [user] name に英数字の名前（GitHub のアカウント名など）を設定してください。記録はローカルに残っています"
-        )));
+        ));
+    }
+    None
+}
+
+fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
+    let git = &cfg.git;
+    let user = &cfg.user;
+    if let Some(reason) = user_push_refusal(user) {
+        return Ok(PushOutcome::Failed(reason));
     }
     let slug = crate::write::user_slug(user);
     let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
