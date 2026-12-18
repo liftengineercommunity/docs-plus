@@ -382,11 +382,21 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
             }
             if s.analytics.enabled && s.analytics.last_push_status == "failed" {
                 // git の生の出力は next_step に入れない。固定の分類だけを書く（生の理由は last_push_error）
+                use crate::analytics::push::{CREDENTIAL_CLASS, PERMISSION_CLASS};
+                let class = crate::analytics::push::classify_push_error(
+                    s.analytics.last_push_error.as_deref().unwrap_or(""),
+                );
+                let advice = match class {
+                    // 書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動く。拒否されるのが普通なので、伝える必要は無い
+                    PERMISSION_CLASS => "書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動くので、この失敗は想定どおりで、伝える必要はありません。書き込めるはずの人で出ているとき（ブランチ保護で拒否されている場合など）は、管理者に伝えてください".to_string(),
+                    CREDENTIAL_CLASS => format!(
+                        "メンバーに伝えてください。{}",
+                        crate::git::HTTPS_CREDENTIAL_GUIDE
+                    ),
+                    _ => "認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください".to_string(),
+                };
                 steps.push(format!(
-                    "検索の行動の記録を main に push できていません（{}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。権限・認証（鍵や資格情報）・利用者名の設定が原因のときは、メンバーに伝えてください",
-                    crate::analytics::push::classify_push_error(
-                        s.analytics.last_push_error.as_deref().unwrap_or("")
-                    )
+                    "検索の行動の記録を main に push できていません（{class}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。{advice}"
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -807,6 +817,39 @@ mod tests {
         assert!(next.contains("ローカルに残っており"), "{next}");
         assert!(next.contains("検索・閲覧のときの fetch"), "{next}");
         assert!(next.contains("1 時間たっていれば"), "{next}");
+        // 書き込み権限が無いメンバーには想定どおりで、書き込めるはずの人には管理者へ伝えるよう言う
+        assert!(
+            next.contains("書き込み権限が無いメンバーは、ほかの人の記録を読むだけで動くので、この失敗は想定どおりで、伝える必要はありません"),
+            "{next}"
+        );
+        assert!(next.contains("書き込めるはずの人で出ているとき"), "{next}");
+        assert!(next.contains("管理者に伝えてください"), "{next}");
+    }
+
+    #[test]
+    fn status_next_step_for_missing_credentials_has_no_git_push_command() {
+        let (_repo, dp) = analytics_repo();
+        // 前回の試みは今なので、status の lazy fetch は push を始めない
+        crate::analytics::push::save_push_state(
+            &dp.cfg.state_dir().unwrap(),
+            &crate::analytics::push::PushState {
+                last_attempt_at_ms: Some(crate::state::now_ms()),
+                last_outcome: Some("failed".into()),
+                last_error: Some(
+                    "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let next = v["next_step"].as_str().unwrap();
+        assert!(next.contains("資格情報が保存されていません"), "{next}");
+        assert!(next.contains(crate::git::HTTPS_CREDENTIAL_GUIDE), "{next}");
+        // 上流の無いブランチでは通信の前に失敗して資格情報が保存されず、上流を付けると origin にブランチができる
+        assert!(!next.contains("git push"), "{next}");
+        assert!(!next.contains("set-upstream"), "{next}");
     }
 
     #[test]

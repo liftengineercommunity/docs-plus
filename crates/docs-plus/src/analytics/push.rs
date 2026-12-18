@@ -135,14 +135,17 @@ pub fn sanitize_push_error(raw: &str) -> String {
     }
 }
 
+/// 分類のうち、MCP の next_step で次の手順を分けるもの。
+pub const PERMISSION_CLASS: &str = "権限またはブランチ保護で拒否されています";
+pub const CREDENTIAL_CLASS: &str = "資格情報が保存されていません";
+
 /// push の失敗の理由（last_error）を、固定の分類名にする。MCP の next_step にはこれだけを書く
 /// （git の生の出力を、AI への指示の中に入れないため）。
 pub fn classify_push_error(error: &str) -> &'static str {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける。
-    // 利用者名を文中に含む理由のうち、名前の後ろに分類の語が来ないもの（既定値・ファイル名を作れない）は
-    // 文頭の固定の文言で見分ける（名前に「既定値」などが入っていてもずれないように）
+    // docs+ 自身が出す理由は、文頭の固定の文言で見分ける。利用者名やファイル名のように外から来る語が
+    // 文中にあり、そこに「既定値」などが入っていても、分類がずれないようにするため
     if e.starts_with("利用者名が既定値") {
         "利用者名が既定値のままです"
     } else if e.starts_with("利用者名からファイル名を作れない") {
@@ -158,15 +161,15 @@ pub fn classify_push_error(error: &str) -> &'static str {
     } else if has(&["取り込みも失敗しました"]) {
         "push 後の取り込み（fetch）にも失敗しました"
     } else if has(&[
-        // 資格情報がキャッシュされていない（D57 で対話を止めているので、入力を求められずに失敗する）。
-        // git 2.55 の文言（資格情報の helper なし・GCM・GIT_TERMINAL_PROMPT=0 だけのとき）
+        // 資格情報が保存されていない。push は対話を止めている（入力を待たない）ので、入力を求められずに失敗する。
+        // 資格情報の helper が無いとき・GCM・GIT_TERMINAL_PROMPT=0 だけのときで、git の文言が違う
         "unable to get password",
         "could not read username",
         "could not read password",
         "terminal prompts disabled",
         "user interactivity has been disabled",
     ]) {
-        "資格情報が保存されていません。git push を一度手で実行して保存してください"
+        CREDENTIAL_CLASS
     } else if !e.contains("remote:")
         && has(&[
             // 自分の側のファイルを書けない失敗。io::Error の文言（`入出力に失敗しました: Permission denied (os error 13)`）と、
@@ -211,7 +214,7 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "not allowed",
         "rejected",
     ]) {
-        "権限またはブランチ保護で拒否されています"
+        PERMISSION_CLASS
     } else if has(&[
         // docs+ が git を時間切れで止めたときの文言に入れる印。文言の言い回しが変わっても外れない
         crate::git::TIMED_OUT_MARK,
@@ -712,7 +715,7 @@ mod tests {
 
     #[test]
     fn failure_reason_has_no_cr_or_terminal_controls() {
-        // git 2.55 で、リモートの pre-receive フックの出力の CR と ESC がそのまま stderr に来ることを確かめた形
+        // リモートの pre-receive フックの出力は、CR と ESC がそのまま stderr に来る
         let raw = "remote: a        \rremote: b\u{1b}[31mred\u{1b}[0m        \nTo ../origin.git\n\t! [remote rejected]";
         let e = sanitize_push_error(raw);
         assert!(!e.chars().any(char::is_control), "{e:?}");
@@ -811,7 +814,7 @@ mod tests {
                 "{name}"
             );
         }
-        // 資格情報がキャッシュされていない（D57。対話を止めているので入力を求められない）。git 2.55 の実際の文言
+        // 資格情報が保存されていない（対話を止めているので入力を求められない）。git が実際に出す文言
         let no_helper = sanitize_push_error(
             "main への push に失敗しました: git push に失敗しました: fatal: unable to get password from user\n。記録はローカルに残っており、次回に送り直します",
         );
@@ -821,11 +824,7 @@ mod tests {
         let terminal =
             "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
         for e in [no_helper.as_str(), gcm.as_str(), terminal] {
-            assert_eq!(
-                c(e),
-                "資格情報が保存されていません。git push を一度手で実行して保存してください",
-                "{e}"
-            );
+            assert_eq!(c(e), CREDENTIAL_CLASS, "{e}");
         }
         assert!(c("main に大文字小文字だけ違う記録ファイル").contains("大文字小文字"));
         // push_inner が自分で出す理由は、どれも「不明」に落ちない
