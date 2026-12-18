@@ -788,12 +788,19 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                 .collect();
             if !aside.is_empty() {
                 let names = aside.join("、");
-                let mut text = format!(
-                    "GitHub 側にも {names} があると、そのあとの docs-plus sync は、ここにある {names} で止まります。{names} を退避してから sync し、もう一度 docs-plus init を実行してください"
-                );
+                // 1 つだけのときは「どちらか」と言わない。2 つのときは、片方だけでも止まることが読み取れるようにする
+                let mut text = if aside.len() == 1 {
+                    format!(
+                        "GitHub 側にも {names} があると、そのあとの docs-plus sync は、ここにある {names} で止まります。{names} を退避してから sync し、もう一度 docs-plus init を実行してください"
+                    )
+                } else {
+                    format!(
+                        "GitHub 側に {names} のどちらかがあれば（片方だけでも）、そのあとの docs-plus sync は、GitHub 側にあるものと同じ名前の、ここのファイルで止まります。GitHub 側にあるものと同じ名前のファイルを退避してから sync し、もう一度 docs-plus init を実行してください"
+                    )
+                };
                 if aside.contains(&GITIGNORE_FILE) && p.own_gitignore {
                     text.push_str(&format!(
-                        "。{GITIGNORE_FILE} に自分で書いた行は、sync のあとの {GITIGNORE_FILE} には入りません（GitHub 側の内容になります）。要る行は、退避した {GITIGNORE_FILE} から戻してください"
+                        "。{GITIGNORE_FILE} を退避したとき、{GITIGNORE_FILE} に自分で書いた行は、sync のあとの {GITIGNORE_FILE} には入りません（GitHub 側の内容になります）。要る行は、退避した {GITIGNORE_FILE} から戻してください"
                     ));
                 }
                 step(&mut l, 0, text);
@@ -2071,9 +2078,11 @@ mod tests {
         );
         // ここに .gitignore があると、GitHub 側の .gitignore と重なって sync が止まることも案内する
         assert!(
-            t.contains(
-                ".gitignore、.docs-plus/config.toml を退避してから sync し、もう一度 docs-plus init"
-            ),
+            t.contains(".gitignore、.docs-plus/config.toml のどちらかがあれば（片方だけでも）"),
+            "{t}"
+        );
+        assert!(
+            t.contains("GitHub 側にあるものと同じ名前のファイルを退避してから sync し、もう一度 docs-plus init"),
             "{t}"
         );
         let t = lines_of(&Prereqs {
@@ -2096,7 +2105,7 @@ mod tests {
             ..ok_prereqs()
         });
         assert!(
-            t.contains(".gitignore、.docs-plus/config.toml を退避してから sync し"),
+            t.contains(".gitignore、.docs-plus/config.toml のどちらかがあれば（片方だけでも）"),
             "{t}"
         );
         // init の作っただけの .gitignore なら、戻す行の案内は要らない
@@ -2111,6 +2120,10 @@ mod tests {
         });
         assert!(
             t.contains("要る行は、退避した .gitignore から戻してください"),
+            "{t}"
+        );
+        assert!(
+            t.contains(".gitignore を退避したとき、.gitignore に自分で書いた行は"),
             "{t}"
         );
         // origin も無い: origin を足して fetch する

@@ -778,9 +778,8 @@ mod checks_prereqs_and_guides {
         let r = sb.docs_plus(&["init"]);
         let m = msg(&r);
         assert!(
-            r.stdout.contains(
-                ".gitignore、.docs-plus/config.toml を退避してから sync し、もう一度 docs-plus init"
-            ),
+            r.stdout
+                .contains(".gitignore、.docs-plus/config.toml のどちらかがあれば（片方だけでも）"),
             "{m}"
         );
         sb.git(&["fetch", "-q", "origin"]);
@@ -836,7 +835,7 @@ mod checks_prereqs_and_guides {
         let m = msg(&r);
         assert!(
             r.stdout
-                .contains(".docs-plus/config.toml を退避してから sync し、もう一度 docs-plus init"),
+                .contains(".gitignore、.docs-plus/config.toml のどちらかがあれば（片方だけでも）"),
             "{m}"
         );
         sb.git(&["fetch", "-q", "origin"]);
