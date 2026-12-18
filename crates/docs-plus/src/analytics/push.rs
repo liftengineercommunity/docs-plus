@@ -29,13 +29,14 @@ pub const PUSH_STATE_FILE: &str = "analytics-push.json";
 /// 前回までの push の結果。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PushState {
-    /// 最後に push を試みた時刻（ミリ秒）。1 時間の条件はここから数える。
+    /// 最後に実際に送ろうとした（Pushed か Failed になった）時刻（ミリ秒）。1 時間の条件はここから数える。
+    /// 「送るものが無かった」（NothingToPush）では進めない（進めると、そのあとの 1 時間に足した記録が送られない）。
     #[serde(default)]
     pub last_attempt_at_ms: Option<i64>,
-    /// 最後に push できた時刻（ミリ秒）。
+    /// 最後に push できた（Pushed になった）時刻（ミリ秒）。失敗や NothingToPush では進めない。
     #[serde(default)]
     pub last_success_at_ms: Option<i64>,
-    /// `ok` か `failed`。
+    /// `ok`（最後の push が成功か、送るものが無かった）か `failed`。
     #[serde(default)]
     pub last_outcome: Option<String>,
     /// 失敗の理由。
@@ -224,23 +225,26 @@ pub fn classify_push_error(error: &str) -> &'static str {
 }
 
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
-/// NothingToPush は「main に全部ある」ので、成功と同じ扱い（last_commit は変えない）。
+/// NothingToPush は「main に全部ある」ので、状態（last_outcome・last_error）だけ ok にして、前の失敗を消す。
+/// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
+/// NotDue になり、SEARCH_ANALYTICS 4.6 の「前回の push から 1 時間」より送るのが遅れる。
+/// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
 fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option<PushState> {
     let mut s = prev.clone();
-    s.last_attempt_at_ms = Some(now_ms);
     match outcome {
         PushOutcome::Pushed { commit, .. } => {
+            s.last_attempt_at_ms = Some(now_ms);
             s.last_success_at_ms = Some(now_ms);
             s.last_outcome = Some("ok".into());
             s.last_error = None;
             s.last_commit = Some(commit.clone());
         }
         PushOutcome::NothingToPush => {
-            s.last_success_at_ms = Some(now_ms);
             s.last_outcome = Some("ok".into());
             s.last_error = None;
         }
         PushOutcome::Failed(msg) => {
+            s.last_attempt_at_ms = Some(now_ms);
             s.last_outcome = Some("failed".into());
             s.last_error = Some(sanitize_push_error(msg));
         }
@@ -258,7 +262,7 @@ pub struct BackgroundPush {
 }
 
 impl DocsPlus {
-    /// push してよいか（fetch の成否・前回の試みから 1 時間）。してよければ None、しないなら返す結果。
+    /// push してよいか（fetch の成否・前回の送信（Pushed か Failed）から 1 時間）。してよければ None、しないなら返す結果。
     fn push_not_due(&self, fetched: bool, now_ms: i64) -> Option<PushOutcome> {
         if !fetched {
             return Some(PushOutcome::Skipped);
@@ -277,7 +281,7 @@ impl DocsPlus {
         None
     }
 
-    /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を見て push する。
+    /// fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を見て push する。
     /// 呼び出し元がロックを持っていること（ここでは取り直さない）。
     pub(crate) fn analytics_after_fetch(
         &self,
@@ -298,7 +302,7 @@ impl DocsPlus {
         self.push_analytics(lock, now_ms)
     }
 
-    /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の試みから 1 時間）を満たせば、
+    /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を満たせば、
     /// push を別スレッドで始めて待たずに戻る（始めたら true）。ロックはスレッドに渡し、push が終われば外れる。
     /// その間、ほかの lazy fetch はロックを取れずにスキップし、書き込み系はロックを待つ。
     /// 保留分の記録は、呼び出し元の `fetch_origin_with` が書いてあること。
@@ -401,7 +405,9 @@ fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     }
     if let Ok(dir) = cfg.state_dir() {
         let prev = load_push_state(&dir);
+        // 変わらないとき（送るものが無いのが続くとき）は書かない
         if let Some(next) = apply_outcome(&prev, &outcome, now_ms)
+            && next != prev
             && let Err(e) = save_push_state(&dir, &next)
         {
             tracing::warn!("push の結果を保存できませんでした: {e}");
@@ -1337,11 +1343,11 @@ mod push_tests {
         let dir = dp.cfg.state_dir().unwrap();
         let l = lock(&dp);
         assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
-        // NothingToPush は成功と同じ扱い（last_commit は無いまま）
+        // NothingToPush は状態だけ ok にする。何も送っていないので、時刻（送信・成功）は進めない
         let s = load_push_state(&dir);
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
-        assert_eq!(s.last_attempt_at_ms, Some(NOW));
-        assert_eq!(s.last_success_at_ms, Some(NOW));
+        assert_eq!(s.last_attempt_at_ms, None);
+        assert_eq!(s.last_success_at_ms, None);
         assert_eq!(s.last_commit, None);
         drop(l);
         record(&dp, vec![open_event("ops/release.md")], NOW);
@@ -1435,22 +1441,81 @@ mod after_fetch_tests {
             dp.analytics_after_fetch(&l, true, NOW + HOUR),
             PushOutcome::Pushed { .. }
         ));
-        // 61 分後に新しい記録が無ければ NothingToPush。成功と同じ扱いで、試みの時刻が進む
+        // 61 分後に新しい記録が無ければ NothingToPush。状態は ok のままで、時刻は進まない
         let before = load_push_state(&dir);
         let t = NOW + 2 * HOUR + 60_000;
         assert_eq!(
             dp.analytics_after_fetch(&l, true, t),
             PushOutcome::NothingToPush
         );
-        let after = load_push_state(&dir);
-        assert_eq!(after.last_attempt_at_ms, Some(t));
-        assert_eq!(after.last_success_at_ms, Some(t));
-        assert_eq!(after.last_commit, before.last_commit);
-        // 1 時間の判定は、この NothingToPush の試みから数える
+        assert_eq!(load_push_state(&dir), before);
+        assert_eq!(before.last_attempt_at_ms, Some(NOW + HOUR));
+        assert_eq!(before.last_success_at_ms, Some(NOW + HOUR));
+        // 1 時間の判定は、前回の送信（Pushed）から数える。NothingToPush からは数えない
         assert_eq!(
             dp.analytics_after_fetch(&l, true, t + HOUR - 1),
-            PushOutcome::NotDue
+            PushOutcome::NothingToPush
         );
+        assert_eq!(load_push_state(&dir), before);
+    }
+
+    #[test]
+    fn record_added_after_nothing_to_push_is_sent_without_waiting() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        // 1 時間 + 1 分後: 新しい記録が無いので NothingToPush（時刻は進めない）
+        let t = NOW + HOUR + 60_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, t),
+            PushOutcome::NothingToPush
+        );
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, Some(NOW));
+        // その 1 分後に記録を足して fetch: 前回の Pushed から 1 時間以上たっているので、待たずに送る
+        drop(l);
+        record(&dp, vec![open_event("ops/oncall.md")], t + 60_000);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, t + 60_000),
+            PushOutcome::Pushed { .. }
+        ));
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_attempt_at_ms, Some(t + 60_000));
+        assert_eq!(s.last_success_at_ms, Some(t + 60_000));
+    }
+
+    #[test]
+    fn nothing_to_push_clears_failure_but_not_timestamps() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        repo.reject_pushes("権限がありません");
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Failed(_)
+        ));
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、ok に戻る。時刻は失敗のときのまま
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, later),
+            PushOutcome::NothingToPush
+        );
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW));
+        assert_eq!(s.last_success_at_ms, None);
     }
 
     #[test]
@@ -1593,9 +1658,6 @@ mod fetch_origin_tests {
         let (r, _) = dp.get(&p).unwrap();
         // get の lazy fetch が別スレッドで始めた push（送るものは無い）が、記録のロックの待ちと重ならないように
         dp.wait_background_push();
-        // その push は「送るものが無かった」ことが試みとして保存される（#33。1 時間の判定はそこから数える）。
-        // 以降のテストは「記録を書いてから初めての push」を見るので、保存した結果を消しておく
-        let _ = std::fs::remove_file(dp.cfg.state_dir().unwrap().join(PUSH_STATE_FILE));
         let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
@@ -1681,13 +1743,13 @@ mod fetch_origin_tests {
         let dp = open(&repo);
         get_release(&dp, crate::state::now_ms());
         let before = git(&repo.origin, &["rev-parse", "main"]);
+        // get の lazy fetch の push（送るものは無かった）の結果は残っている。dry-run はそれを変えない
+        let state_before = load_push_state(&dp.cfg.state_dir().unwrap());
         let r = dp.sync(true).unwrap();
         assert_eq!(git(&repo.origin, &["rev-parse", "main"]), before);
         assert_eq!(r.to, before);
-        assert_eq!(
-            load_push_state(&dp.cfg.state_dir().unwrap()),
-            PushState::default()
-        );
+        assert_eq!(load_push_state(&dp.cfg.state_dir().unwrap()), state_before);
+        assert_eq!(state_before.last_attempt_at_ms, None);
         // 記録はローカルに残っていて、あとで通常の fetch のときに送られる
         assert!(
             !read_local(&dp.cfg.git, "Test User")

@@ -19,13 +19,15 @@ use super::{ANALYTICS_DIR, KEEP_DAYS};
 pub struct AnalyticsStatus {
     /// 記録を取っているか（`[user] analytics = false` なら false）。
     pub enabled: bool,
-    /// 最後に push できた時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
+    /// 最後に記録を main に送れた（Pushed になった）時刻。一度も無ければ null。失敗が続いていても、最後に成功した時刻のまま。
+    /// 「送るものが無かった」push では進まない（`last_push_status` は ok でも、この時刻は古いままのことがある）。
     pub last_push_at: Option<String>,
-    /// `ok`（最後の試みが成功）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
+    /// `ok`（最後の試みが成功、または送るものが無かった）・`failed`（最後の試みが失敗）・`not_yet`（まだ push していない）。
     pub last_push_status: &'static str,
     /// `failed` のときの理由。
     pub last_push_error: Option<String>,
-    /// 最後に push を試みた時刻（成否を問わない）。
+    /// 最後に記録を送ろうとした（Pushed か Failed になった）時刻。成否は問わない。
+    /// 「送るものが無かった」push では進まない。次の push はここから 1 時間後から。
     pub last_attempt_at: Option<String>,
     /// origin の公開ブランチの自分のファイルに、ローカルの記録を比べて足りない件数。
     /// 数えられないとき（origin に公開ブランチが無い・読めない・opt-out）は null。
@@ -387,7 +389,9 @@ mod tests {
         let s = dp.analytics_status_at(later);
         assert_eq!(s.last_push_status, "ok");
         assert_eq!(s.last_push_error, None);
-        assert!(s.last_push_at.is_some());
+        // 何も送っていないので、時刻は進まない（最後に送ろうとしたのは失敗のとき。成功した時刻は無いまま）
+        assert_eq!(s.last_push_at, None);
+        assert_eq!(s.last_attempt_at.as_deref(), Some("2026-12-11T12:00:00Z"));
     }
 
     #[test]
