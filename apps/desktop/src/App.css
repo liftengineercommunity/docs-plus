@@ -878,6 +878,12 @@ mark {
   white-space: nowrap;
 }
 
+/* セルの最小の幅（DocumentView.tsx の MarkdownCell）を中身の幅として測る。WebKit は min-width に余白を
+   含めて測り、Chrome は含めないので、そろえないと WebKit では 1.5 文字分ほど狭くなる */
+.doc-body td {
+  box-sizing: content-box;
+}
+
 /* Mermaid の図。コードブロックと同じ面に載せ、本文の流れの中の図版として見せる（類似）。
    図が主役で、種類と操作は下に小さく薄く置く（階層） */
 .doc-body .diagram {

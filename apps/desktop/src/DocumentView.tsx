@@ -170,6 +170,7 @@ function DocumentBody({ doc, openDocument, back, star }: {
           img: ({ alt }) => <>{alt}</>,
           pre: MarkdownPre,
           table: MarkdownTable,
+          td: MarkdownCell,
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
@@ -235,6 +236,29 @@ function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & Extr
       <table {...props} />
     </div>
   );
+}
+
+/**
+ * セルの最小の幅（em）。日本語は文字の間で折り返せるので、セルの最小の幅はもともと 1 文字しかなく、
+ * 余りの幅が少ない列では 1 行 2〜3 文字で折り返す。短い文で 1 行が読める 6 文字分は残す
+ */
+const MIN_CELL_EM = 6;
+
+/**
+ * 本文の表のセル。最小の幅は MIN_CELL_EM か、セルの文字の幅の短いほう。どのセルにも同じ最小の幅を
+ * 付けると、「#」や「決定」のような短い列まで広がり、表がすぐ横スクロールになる
+ */
+function MarkdownCell({ node, style, ...props }: ComponentProps<"td"> & ExtraProps) {
+  // 全角は 1em、半角はおよそ 0.55em として、文字の幅を見積もる
+  const width = [...(node ? hastText(node) : "")].reduce((sum, char) => sum + (char.charCodeAt(0) > 0xff ? 1 : 0.55), 0);
+  return <td {...props} style={{ ...style, minWidth: `${Math.min(MIN_CELL_EM, width)}em` }} />;
+}
+
+type HastNode = NonNullable<ExtraProps["node"]>["children"][number];
+
+function hastText(node: HastNode | NonNullable<ExtraProps["node"]>): string {
+  if (node.type === "text") return node.value;
+  return "children" in node ? node.children.map(hastText).join("").trim() : "";
 }
 
 function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
