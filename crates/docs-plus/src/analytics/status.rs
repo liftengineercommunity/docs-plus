@@ -5,6 +5,7 @@
 //! status は Err にしない。読めない・数えられないものは既定値・null にし、理由を `warnings` に出す。
 
 use serde::Serialize;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::app::{DocsPlus, iso8601};
 use crate::error::Error;
@@ -68,27 +69,15 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
     }
 }
 
-/// 端末で行を偽装・並べ替えできる文字か（制御文字のほか、書式文字 Cf と行・段落区切り）。
-/// 依存クレートを足さないため、Unicode の Cf と Zl・Zp の主な範囲を自前で並べる。
+/// 端末で行を偽装・並べ替えできる文字か（制御文字 Cc・書式文字 Cf・行区切り Zl・段落区切り Zp）。
 fn is_line_breaking_or_format(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
+    matches!(
+        get_general_category(c),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
 }
 
 /// 改行などの制御文字・双方向制御文字・書式文字・行/段落区切りを空白にして 1 行にする
@@ -186,6 +175,24 @@ mod tests {
     fn one_line_replaces_control_bidi_format_and_separators() {
         let s = "a\nb\u{202A}c\u{202E}d\u{2066}e\u{2069}f\u{200B}g\u{2028}h\u{2029}i\u{FEFF}j";
         assert_eq!(one_line(s), "a b c d e f g h i j");
+        // 手で並べた一覧から抜けていた書式文字（Cf）も、一般カテゴリで判定するので空白になる
+        for c in [
+            '\u{08E2}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            // 制御文字（C1 を含む）・行区切り・段落区切り
+            '\u{1b}',
+            '\u{9b}',
+            '\u{2028}',
+            '\u{2029}',
+        ] {
+            assert_eq!(one_line(&format!("a{c}b")), "a b", "{:?}", c);
+        }
         assert_eq!(
             one_line("通常の文 abc.json（理由）"),
             "通常の文 abc.json（理由）"
