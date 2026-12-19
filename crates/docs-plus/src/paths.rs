@@ -473,17 +473,17 @@ mod tests {
             let e = validate_writable_doc_path(name).unwrap_err();
             assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
         }
-        // `C:/x.md` は、Windows では絶対パスなので相対パスにするよう断る（ほかの OS では
-        // `C:` というフォルダとして読み、書き込みでは `:` を断る。どちらも今までどおり）
+        // 読み取りの検証だけ OS で違う（Windows は絶対パス、ほかは `C:` というフォルダ）。
+        // 書き込みはドライブ付きパスを先に見るので、どの OS でも `:` ではなく「相対パスに」で断る
         for name in ["C:/x.md", "c:/a/b.md"] {
             if cfg!(windows) {
                 let e = validate_doc_path(name).unwrap_err();
                 assert!(e.message.contains("相対パスにしてください"), "{name}: {e}");
             } else {
                 assert!(validate_doc_path(name).is_ok(), "{name}");
-                let e = validate_writable_doc_path(name).unwrap_err();
-                assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
             }
+            let e = validate_writable_doc_path(name).unwrap_err();
+            assert!(e.message.contains("相対パスにしてください"), "{name}: {e}");
         }
         for (bad, why) in [
             ("../x.md", "`..` や `.`"),
