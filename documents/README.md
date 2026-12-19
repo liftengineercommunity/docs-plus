@@ -1,7 +1,7 @@
 ---
 title: documents/ の案内
 tags: [docs+, 案内]
-summary: documents/ の各文書の役割（今の正・決定の記録・図・経緯）と読む順をまとめる。
+summary: documents/ の各文書の役割（今の正・手順書・決定の記録・図・経緯）と読む順をまとめる。
 related: [SPEC.md, OPEN_DECISIONS.md]
 ---
 
@@ -19,6 +19,12 @@ docs+ の設計書と、決めたことの記録です。どれが今の正で�
 | [MCP_DESIGN.md](MCP_DESIGN.md) | AI 向けの口（MCP サーバー）。ツール・応答・書く前の確認・食い違いの判断 |
 | [DB_DESIGN.md](DB_DESIGN.md) | ローカルの状態（SQLite）と、データの置き場所の一覧。DDL は [db_schema.sql](db_schema.sql) と [db_migration_2.sql](db_migration_2.sql)（実装がそのまま流す） |
 | [SEARCH_ANALYTICS.md](SEARCH_ANALYTICS.md) | 検索の行動の記録と、検索の順位への反映 |
+
+## 手順書
+
+| 文書 | 中身 |
+|---|---|
+| [RELEASE-MACOS.md](RELEASE-MACOS.md) | Mac 版をビルドして GitHub Release で公開する手順（メンテナー向け） |
 
 ## 決めたことの記録
 

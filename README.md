@@ -110,9 +110,7 @@ sources: [https://github.com/org/repo/issues/1]
 
 ## リリース（メンテナー向け）
 
-1. `crates/docs-plus/Cargo.toml`・`apps/desktop/src-tauri/Cargo.toml`・`apps/desktop/src-tauri/tauri.conf.json` の版をそろえて上げ、main に入れる
-2. Apple Silicon の Mac で、最新の main を取り込んで `make mac-release` を実行する。下書きの Release ができる（もう一度実行すると中身を入れ替える）
-3. GitHub の Releases で中身を確かめて公開する。公開すると `mac-install.sh` がその版を入れるようになる
+Apple Silicon の Mac 版は、`make mac-release` でビルドして GitHub の下書きの Release に載せ、試してから公開します。手順は [documents/RELEASE-MACOS.md](documents/RELEASE-MACOS.md) にあります。
 
 ほかの OS の分は、その OS の上でビルドして同じ Release に足します。今あるのは Apple Silicon の Mac だけです。足すときは次の形にそろえます。
 
