@@ -2763,7 +2763,8 @@ mod tests {
         assert_eq!(e.code, Code::InvalidArgument, "{e}");
         assert!(!e.message.contains("delete"), "{e}");
         // 絶対パス（`/` 始まり・ドライブ付き）は、使えない文字を含んでいても「相対パスに」で断り、
-        // delete は勧めない（delete もできないパスなので）
+        // delete は勧めない（`/` 始まりと `C:\...` は delete もできない。`C:/...` は delete できるが、
+        // `C:` というフォルダの文書はまずできないので、パスの形ごとに案内を変えない）
         for path in ["/tmp/a:b.md", "/tmp/a?b.md", "C:\\x\\a.md", "C:/x/a.md"] {
             let e = dp
                 .update_doc(UpdateArgs {
