@@ -961,6 +961,13 @@ mod tests {
     #[test]
     fn status_advises_sync_when_documents_changed_on_origin() {
         let (repo, dp) = analytics_repo();
+        // 送っていない記録を先に送る。残しておくと、fetch のついでの push が status より先に終わるかどうかで
+        // origin の先行が 2 にも 3 にもなる
+        let (_, out) = push_now(&dp);
+        assert!(
+            matches!(out, crate::analytics::push::PushOutcome::Pushed { .. }),
+            "{out:?}"
+        );
         repo.push_from_other(
             &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
             "alice",
@@ -971,7 +978,7 @@ mod tests {
         let next = v["next_step"].as_str().unwrap();
         assert_eq!(
             next.lines().next().unwrap(),
-            "origin の公開ブランチがローカルより 2 コミット先にあります（うち文書の変更 1 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください"
+            "origin の公開ブランチがローカルより 3 コミット先にあります（うち文書の変更 1 件）。読んでいる内容は古い可能性があります。メンバーに伝え、了承を得たら sync で取り込んでください"
         );
     }
 
