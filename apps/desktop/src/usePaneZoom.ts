@@ -68,6 +68,14 @@ export function usePaneZoom() {
     activate: (p: Pane) => {
       active.current = p;
     },
+    toggleMaximize: (pane: Pane) => {
+      if (level.current > 0) {
+        goRef.current(0);
+      } else {
+        active.current = pane;
+        goRef.current(1);
+      }
+    },
     reset: () => goRef.current(0),
   };
 }

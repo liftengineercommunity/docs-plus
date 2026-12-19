@@ -1,0 +1,507 @@
+/* A案のアプリ枠・ナビゲーション・ドッキング。本文や一覧の見た目は App.css と共通。 */
+.app-header {
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+.app-header h1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.workspace-button {
+  flex: none;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-size: var(--font-xs);
+}
+
+.workspace-button:hover,
+.workspace-button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.workspace-button[aria-pressed="true"] {
+  background: var(--bg-selected);
+  font-weight: 600;
+}
+
+.workspace-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.workspace-shell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.workspace-shell[data-collapsed] {
+  grid-template-columns: 3.5rem minmax(0, 1fr);
+}
+
+.workspace-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-2) var(--space-1);
+  border-right: 1px solid var(--border);
+  background: var(--bg-sub);
+  overflow: auto;
+}
+
+.workspace-nav button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 36px;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  font-size: var(--font-xs);
+}
+
+.workspace-nav button:hover,
+.workspace-nav button[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--accent);
+}
+
+.workspace-nav button[aria-pressed="true"] {
+  font-weight: 600;
+}
+
+.workspace-nav button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.workspace-nav .nav-collapse {
+  margin-bottom: var(--space-1);
+  color: var(--text-sub);
+}
+
+.nav-icon {
+  flex: none;
+  width: 1.25rem;
+  font-size: var(--font-md);
+  text-align: center;
+}
+
+.nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.nav-count {
+  flex: none;
+  min-width: 1em;
+  padding: 0 3px;
+  color: var(--text-sub);
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.nav-item.is-urgent .nav-count {
+  border-radius: var(--radius-sm);
+  background: var(--issue-bg);
+  color: var(--issue-text);
+  font-weight: 700;
+}
+
+.nav-item.is-some .nav-count {
+  border-radius: var(--radius-sm);
+  background: var(--stale-bg);
+  color: var(--stale-text);
+  font-weight: 700;
+}
+
+.workspace-shell[data-collapsed] .nav-label {
+  display: none;
+}
+
+.workspace-shell[data-collapsed] .workspace-nav button {
+  position: relative;
+  justify-content: center;
+  padding-inline: var(--space-1);
+}
+
+.workspace-shell[data-collapsed] .nav-count {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 0;
+  font-size: 10px;
+}
+
+.workspace-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-content[hidden] {
+  display: none;
+}
+
+.search-form {
+  padding: var(--space-2) var(--space-3);
+}
+
+.search-row input {
+  min-width: 0;
+}
+
+.search-shortcut {
+  align-self: center;
+  font-size: 10px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.app-status {
+  flex: none;
+  padding: 5px var(--space-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg-sub);
+}
+
+.app-status .index-status {
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.zoom-status {
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-sub);
+}
+
+/* 配置を変えても 2 つのペインは同じ DOM に留める。 */
+.dock-workspace {
+  --dock-divider: 5px;
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-1);
+  overflow: hidden;
+  background: var(--bg-sub);
+}
+
+.dock-workspace[data-docked="both"][data-side="left"] {
+  grid-template-columns: minmax(0, var(--dock-split)) var(--dock-divider) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: "results divider doc";
+}
+
+.dock-workspace[data-docked="both"][data-side="right"] {
+  grid-template-columns: minmax(0, 1fr) var(--dock-divider) minmax(0, var(--dock-split));
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: "doc divider results";
+}
+
+.dock-workspace[data-docked="both"][data-side="top"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, var(--dock-split)) var(--dock-divider) minmax(0, 1fr);
+  grid-template-areas: "results" "divider" "doc";
+}
+
+.dock-workspace[data-docked="both"][data-side="bottom"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) var(--dock-divider) minmax(0, var(--dock-split));
+  grid-template-areas: "doc" "divider" "results";
+}
+
+.dock-workspace[data-docked="results"] {
+  grid-template: "results" minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.dock-workspace[data-docked="doc"] {
+  grid-template: "doc" minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.dock-panel {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.dock-panel[hidden] {
+  display: none;
+}
+
+.dock-panel[data-pane="results"] { grid-area: results; }
+.dock-panel[data-pane="doc"] { grid-area: doc; }
+
+.dock-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.dock-titlebar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 2px var(--space-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sub);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.dock-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-xs);
+  font-weight: 600;
+}
+
+.dock-title-button {
+  padding: 0 var(--space-1);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: var(--font-md);
+  line-height: 1.5;
+}
+
+.dock-title-button:hover,
+.dock-title-button[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--bg-selected);
+}
+
+.dock-menu-container {
+  position: relative;
+}
+
+.dock-menu {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 100%;
+  min-width: 10rem;
+  overflow: auto;
+  padding: var(--space-1);
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  box-shadow: 0 5px 15px rgb(0 0 0 / 0.15);
+  z-index: 5;
+}
+
+.dock-menu[data-above] {
+  top: auto;
+  bottom: 100%;
+}
+
+.dock-menu button {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  font-size: var(--font-xs);
+  white-space: nowrap;
+}
+
+.dock-menu button:hover {
+  background: var(--bg-selected);
+}
+
+.dock-divider {
+  grid-area: divider;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.dock-divider:hover,
+.dock-divider:focus-visible {
+  background: var(--accent);
+}
+
+.dock-workspace[data-side="top"] .dock-divider,
+.dock-workspace[data-side="bottom"] .dock-divider {
+  cursor: row-resize;
+}
+
+.dock-panel[data-floating] {
+  grid-area: auto;
+  position: absolute;
+  border-color: var(--accent);
+  box-shadow: 0 7px 24px rgb(0 0 0 / 0.2);
+  z-index: 2;
+}
+
+.dock-panel[data-floating][data-front] { z-index: 3; }
+.dock-panel[data-menu] { z-index: 4; }
+.dock-panel[data-floating] .dock-titlebar { cursor: move; }
+.dock-workspace[data-max] .dock-titlebar { cursor: default; }
+
+.dock-floating-label {
+  color: var(--accent);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.dock-targets {
+  position: absolute;
+  inset: var(--space-1);
+  display: grid;
+  grid-template: ". top ." 1fr "left floating right" 1fr ". bottom ." 1fr / 1fr 1fr 1fr;
+  gap: var(--space-1);
+  pointer-events: none;
+  z-index: 8;
+}
+
+.dock-targets span {
+  display: grid;
+  place-items: center;
+  padding: var(--space-1);
+  border: 1px dashed var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--bg-selected);
+  color: var(--accent);
+  opacity: 0.8;
+  text-align: center;
+  font-size: var(--font-xs);
+}
+
+.dock-targets [data-placement="left"] { grid-area: left; }
+.dock-targets [data-placement="right"] { grid-area: right; }
+.dock-targets [data-placement="top"] { grid-area: top; }
+.dock-targets [data-placement="bottom"] { grid-area: bottom; }
+.dock-targets [data-placement="floating"] { grid-area: floating; }
+.dock-targets [data-active] {
+  opacity: 1;
+  border-style: solid;
+  font-weight: 700;
+}
+
+.settings-view {
+  min-width: 0;
+  overflow: auto;
+  padding: var(--space-4);
+  background: var(--bg);
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-3);
+}
+
+.settings-header h2 {
+  margin: 0;
+  font-size: var(--font-lg);
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+}
+
+.setting-row h3 {
+  margin: 0;
+  font-size: var(--font-sm);
+}
+
+.setting-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.shortcuts dl {
+  width: 100%;
+  margin: 0;
+  font-size: var(--font-xs);
+}
+
+.shortcuts dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+}
+
+.shortcuts dd {
+  margin: 0;
+  text-align: end;
+  color: var(--text-sub);
+}
+
+.shortcuts kbd {
+  padding: 0 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.app[data-density="compact"] .workspace-nav button {
+  min-height: 29px;
+}
+
+.app[data-density="compact"] .result-item {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+
+@media (max-width: 520px) {
+  .workspace-shell,
+  .workspace-shell[data-collapsed] {
+    grid-template-columns: 3.5rem minmax(0, 1fr);
+  }
+  .workspace-nav .nav-label { display: none; }
+  .workspace-nav button {
+    position: relative;
+    justify-content: center;
+    padding-inline: var(--space-1);
+  }
+  .workspace-nav .nav-count {
+    position: absolute;
+    inset-inline-end: 0;
+    top: 0;
+    font-size: 10px;
+  }
+  .search-shortcut { display: none; }
+}
