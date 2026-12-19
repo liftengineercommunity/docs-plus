@@ -921,7 +921,7 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
             &mut l,
             0,
             format!(
-                "{} の public_branch に、ブランチ名として使える値（英数字と . _ / - だけ）を書いてください。直すまで、この値を使うコマンドは案内しません",
+                "{} の public_branch に、ブランチ名として使える値（文字・数字と . _ / - だけ。日本語などの文字も使えます）を書いてください。直すまで、この値を使うコマンドは案内しません",
                 branch_file(p)
             ),
         );
@@ -1244,6 +1244,32 @@ mod tests {
             ("conin$", "Windows の予約名"),
             ("a:b", "Windows で使えない文字"),
             ("docs.", "`.` か空白で終わる"),
+        ] {
+            let bad = TestRepo::new();
+            let e = run(&Overrides {
+                repo: Some(bad.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir}: {e}");
+            assert!(e.message.contains(why), "{dir}: {e}");
+            assert!(!bad.clone.join(".docs-plus").exists(), "{dir}");
+            assert!(!bad.clone.join(".gitignore").exists(), "{dir}");
+        }
+    }
+
+    /// `--docs-dir` が git の拒む名前か先頭が `.docs-plus` なら、設定ファイルを作る前に断る
+    #[test]
+    fn rejects_docs_dir_option_git_rejects_or_docs_plus_dir() {
+        for (dir, why) in [
+            ("a//b", "空のフォルダ名"),
+            (".git", "`.git` の別名"),
+            (".GIT.", "`.git` の別名"),
+            (".docs-plus", "`.docs-plus`"),
+            ("git~1", "`.git` の別名"),
+            ("\u{200c}git~1", "`.git` の別名"),
+            ("git\u{200c}~1", "`.git` の別名"),
+            ("docs/GIT~1\u{feff}", "`.git` の別名"),
         ] {
             let bad = TestRepo::new();
             let e = run(&Overrides {

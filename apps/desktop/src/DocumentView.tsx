@@ -1,9 +1,12 @@
 import { useMemo, useState } from "react";
+import type { ComponentProps } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Markdown from "react-markdown";
+import type { ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { loadDocument } from "./api";
 import type { DocDetail, DocRef, OpenDocument } from "./api";
+import MermaidDiagram from "./MermaidDiagram";
 import { DocBadges, Notice, formatDate } from "./presentation";
 import { errorMessage, useRequest } from "./useRequest";
 
@@ -165,6 +168,7 @@ function DocumentBody({ doc, openDocument, back, star }: {
               : <>{children}</>;
           },
           img: ({ alt }) => <>{alt}</>,
+          pre: MarkdownPre,
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
@@ -194,6 +198,25 @@ function DocumentBody({ doc, openDocument, back, star }: {
       </details>
     </article>
   );
+}
+
+/**
+ * 本文のコードブロック。```mermaid なら図にする。
+ * 描画のたびに作る関数を渡すと、React は別の部品とみなして図を作り直し、Mermaid の描画を
+ * 最初からやり直す（ズームや status の読み直しで App が描き直されるたびに重くなる）。
+ * そのため、文書に依らないこの部品はモジュールの直下に置き、同じ関数を渡し続ける
+ */
+function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
+  const source = node && mermaidSource(node);
+  return source === undefined ? <pre>{children}</pre> : <MermaidDiagram source={source} />;
+}
+
+function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
+  const [code] = pre.children;
+  if (code?.type !== "element" || code.tagName !== "code") return;
+  const className = code.properties.className;
+  if (!Array.isArray(className) || !className.includes("language-mermaid")) return;
+  return code.children.map((child) => (child.type === "text" ? child.value : "")).join("");
 }
 
 function markdownDocPath(current: string, href: string): string | undefined {
