@@ -481,3 +481,79 @@ fn writes_records_deferred_by_the_lock_when_flushed() {
         .unwrap();
     assert_eq!(note.signals.unwrap().query_opens, 1.0);
 }
+
+/// ローカルの記録の、人間の 0 件だった語（全部の日をまとめる）
+fn human_zero_queries(core: &DocsPlus) -> Vec<String> {
+    let local = docs_plus::analytics::store::read_local(&core.cfg.git, &core.cfg.user).unwrap();
+    local
+        .log
+        .days
+        .values()
+        .flat_map(|day| day.human.zero.iter().cloned())
+        .collect()
+}
+
+#[test]
+fn records_zero_result_screen_search_as_human() {
+    let (_repo, core) = filter_fixture();
+    let all = ScreenFilters::default();
+    let (result, _) = search_docs(&core, "展開 カナリア".into(), &all, 0).unwrap();
+    assert!(result.hits.is_empty());
+    let outcome = record_screen_zero(&core, "展開 カナリア".into(), &all, &result);
+    assert!(matches!(outcome, RecordOutcome::Written(_)), "{outcome:?}");
+    // CLI の search と同じく、語を並べ替えた形で人間の記録に入る
+    assert_eq!(human_zero_queries(&core), ["カナリア 展開"]);
+}
+
+#[test]
+fn does_not_record_screen_searches_that_hit_or_are_narrowed() {
+    let (_repo, core) = filter_fixture();
+    let all = ScreenFilters::default();
+    let ops = ScreenFilters {
+        tag: Some("ops".into()),
+        ..ScreenFilters::default()
+    };
+    let folder = ScreenFilters {
+        folder: Some("ops".into()),
+        ..ScreenFilters::default()
+    };
+    for (query, filters, offset) in [
+        // 当たる検索
+        ("デプロイ", &all, 0),
+        // タグ・フォルダ・`[ラベル]` で絞った検索
+        ("カナリア", &ops, 0),
+        ("カナリア", &folder, 0),
+        ("[api] カナリア", &all, 0),
+        // 2 ページ目以降の検索（続きが空なだけ）
+        ("デプロイ", &all, 20),
+    ] {
+        let (result, _) = search_docs(&core, query.into(), filters, offset).unwrap();
+        assert_eq!(
+            record_screen_zero(&core, query.into(), filters, &result),
+            RecordOutcome::Unchanged,
+            "{query} {filters:?} {offset}"
+        );
+    }
+    assert!(human_zero_queries(&core).is_empty());
+}
+
+#[test]
+fn writes_zero_result_records_deferred_by_the_lock_when_flushed() {
+    let (_repo, core) = filter_fixture();
+    let all = ScreenFilters::default();
+    // 別の docs+ が書き込みのロックを持っている間に、0 件の検索をする
+    let lock = core.cfg.state_dir().unwrap().join("write.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let (result, _) = search_docs(&core, "カナリア".into(), &all, 0).unwrap();
+    assert_eq!(
+        record_screen_zero(&core, "カナリア".into(), &all, &result),
+        RecordOutcome::Deferred
+    );
+    assert!(human_zero_queries(&core).is_empty());
+
+    // ロックが空いたあとに書き出せば、保留の記録が残る（アプリを閉じるときも同じ関数で書く）
+    std::fs::remove_file(&lock).unwrap();
+    flush_deferred_records(&core, Duration::from_secs(1));
+    assert_eq!(human_zero_queries(&core), ["カナリア"]);
+}

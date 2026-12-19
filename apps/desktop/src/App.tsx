@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStars, loadStartupStatus, refreshStatus,
   searchDocuments, setDocumentStar,
 } from "./api";
 import type { Facets, Filters, Repository, ReviewDocument, Sort, StarredDoc } from "./api";
+import AttentionMenu from "./AttentionMenu";
 import AuditView from "./AuditView";
 import BranchView from "./BranchView";
 import ConflictView from "./ConflictView";
@@ -12,12 +14,41 @@ import ReviewView from "./ReviewView";
 import StarView from "./StarView";
 import SyncView from "./SyncView";
 import SearchView from "./SearchView";
+import Splitter from "./Splitter";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
 import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
+import { THEMES, useTheme } from "./theme";
+import type { Theme } from "./theme";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
+
+/** 一覧と文書に最低限残す幅。App.css の .panes の clamp と同じ値 */
+const MIN_RESULTS = 288;
+const MIN_DOC = 360;
+/** 変えた幅を覚えておく localStorage の名前 */
+const RESULTS_WIDTH_KEY = "results-width";
+const APP_WIDTH_KEY = "app-width";
+
+/** 前に変えた幅。変えていなければ null（CSS の既定の幅） */
+function savedWidth(key: string): number | null {
+  try {
+    const value = Number(localStorage.getItem(key));
+    return value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveWidth(key: string, width: number | null) {
+  try {
+    if (width === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(width));
+  } catch {
+    // 保存できなくても、いま開いている間は変えた幅で表示を続ける
+  }
+}
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
 type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
@@ -49,6 +80,13 @@ export default function App() {
   const currentDoc = docHistory[docHistory.length - 1] as { path: string; fromQuery?: string } | undefined;
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
+  const app = useRef<HTMLDivElement>(null);
+  const panes = useRef<HTMLDivElement>(null);
+  const resultsPane = useRef<HTMLElement>(null);
+  /** 確定した一覧の幅。ドラッグ中の幅は入れない（動くたびに、開いている文書まで描き直すことになる） */
+  const [resultsWidth, setResultsWidth] = useState(() => savedWidth(RESULTS_WIDTH_KEY));
+  /** 確定した、画面の中身の最大幅（中央に置き、残りが左右の余白になる）。ドラッグ中の幅は同じく入れない */
+  const [appWidth, setAppWidth] = useState(() => savedWidth(APP_WIDTH_KEY));
 
   // 古い応答で新しい結果を上書きしないための連番
   const statusSeq = useRef(0);
@@ -165,10 +203,6 @@ export default function App() {
     ));
   }
 
-  function toggleList(view: Exclude<ListView, "results">) {
-    setListView(listView === view ? "results" : view);
-  }
-
   const conflicts = repository?.status.open_conflicts ?? [];
   /** origin が先にあるコミット数（直近の fetch の時点。分からなければ undefined） */
   const incomingCommits = repository?.status.origin_ahead?.commits;
@@ -183,8 +217,31 @@ export default function App() {
     ? { starred: (path: string) => starredPaths.has(path), setStar }
     : undefined;
 
+  /** 画面の中身の左右の端。どちらを動かしても、中央に置いたまま両側の余白が同じだけ変わる */
+  const appEdge = (side: "left" | "right") => (
+    <Splitter
+      className={"app-edge is-" + side}
+      label={side === "left" ? "画面の中身の幅（左端）" : "画面の中身の幅（右端）"}
+      container={app}
+      target={panes}
+      side={side}
+      scale={2}
+      width={appWidth}
+      bounds={() => ({
+        min: MIN_RESULTS + MIN_DOC,
+        max: Math.max(MIN_RESULTS + MIN_DOC, app.current?.clientWidth ?? 0),
+      })}
+      onDrag={(width) => app.current?.style.setProperty("--app-max", width + "px")}
+      onCommit={(width) => {
+        setAppWidth(width);
+        saveWidth(APP_WIDTH_KEY, width);
+      }}
+    />
+  );
+
   return (
-    <div className="app">
+    <div ref={app} className="app"
+      style={appWidth === null ? undefined : { "--app-max": appWidth + "px" } as CSSProperties}>
       <header className="app-header">
         <h1>
           docs+
@@ -193,60 +250,32 @@ export default function App() {
         {repository && (
           <>
             <StatusLine status={repository.status} asOf={repository.asOf} />
-            <nav className="attention-nav" aria-label="気にかけること">
-              <button
-                type="button"
-                className={"attention-button" + (conflicts.length > 0 ? " is-urgent" : "")}
-                aria-pressed={listView === "conflicts"}
-                onClick={() => toggleList("conflicts")}
-              >
-                要判断 <span className="attention-count">{conflicts.length}</span>
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (reviewCount ? " is-some" : "")}
-                aria-pressed={listView === "review"}
-                onClick={() => toggleList("review")}
-              >
-                確認が要る文書{" "}
-                <span className="attention-count">
-                  {reviewCount ?? (review.status === "error" ? "!" : "…")}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "stars"}
-                onClick={() => toggleList("stars")}
-              >
-                ☆ スター{" "}
-                <span className="attention-count">{starCount ?? (stars.status === "error" ? "!" : "…")}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "branches"}
-                onClick={() => toggleList("branches")}
-              >
-                自分のブランチ <span className="attention-count">{repository.status.my_branches.branches.length}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "audit"}
-                onClick={() => toggleList("audit")}
-              >
-                監査
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (incomingCommits ? " is-some" : "")}
-                aria-pressed={listView === "sync"}
-                onClick={() => toggleList("sync")}
-              >
-                取り込み <span className="attention-count">{incomingCommits ?? "?"}</span>
-              </button>
-            </nav>
+            <div className="header-controls">
+              <ThemeSelect />
+              <AttentionMenu
+                current={listView}
+                onSelect={setListView}
+                items={[
+                  { view: "results", label: query ? "検索結果" : "文書の一覧" },
+                  {
+                    view: "conflicts", label: "要判断", count: conflicts.length,
+                    ...(conflicts.length > 0 && { tone: "urgent", badge: "要判断" }),
+                  },
+                  {
+                    view: "review", label: "確認が要る文書",
+                    count: reviewCount ?? (review.status === "error" ? "!" : "…"),
+                    ...(reviewCount && { tone: "some", badge: "要確認" }),
+                  },
+                  { view: "stars", label: "☆ スター", count: starCount ?? (stars.status === "error" ? "!" : "…") },
+                  { view: "branches", label: "自分のブランチ", count: repository.status.my_branches.branches.length },
+                  { view: "audit", label: "監査" },
+                  {
+                    view: "sync", label: "取り込み", count: incomingCommits ?? "?",
+                    ...(incomingCommits && { tone: "some", badge: "取り込み" }),
+                  },
+                ]}
+              />
+            </div>
             {zoom.maximized && (
               <p className="zoom-status" role="status">
                 {PANE_LABEL[zoom.maximized]}を最大化
@@ -341,8 +370,11 @@ export default function App() {
         </div>
       )}
       {repository && (
-        <div className="panes" data-max={zoom.maximized ?? undefined}>
+        <div ref={panes} className="panes" data-max={zoom.maximized ?? undefined}
+          style={resultsWidth === null ? undefined : { "--results-w": resultsWidth + "px" } as CSSProperties}>
+          {appEdge("left")}
           <section
+            ref={resultsPane}
             className="pane pane-results"
             aria-label="一覧"
             onPointerDown={() => zoom.activate("results")}
@@ -384,6 +416,22 @@ export default function App() {
               <ReviewView review={review} openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
           </section>
+          <Splitter
+            className="splitter"
+            label="一覧の幅"
+            container={panes}
+            target={resultsPane}
+            width={resultsWidth}
+            bounds={() => ({
+              min: MIN_RESULTS,
+              max: Math.max(MIN_RESULTS, (panes.current?.clientWidth ?? 0) - MIN_DOC),
+            })}
+            onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
+            onCommit={(width) => {
+              setResultsWidth(width);
+              saveWidth(RESULTS_WIDTH_KEY, width);
+            }}
+          />
           <section
             className="pane pane-doc"
             aria-label="文書"
@@ -400,8 +448,22 @@ export default function App() {
               star={starControl}
             />
           </section>
+          {appEdge("right")}
         </div>
       )}
     </div>
+  );
+}
+
+/** 配色の選択（システム・ライト・ダーク） */
+function ThemeSelect() {
+  const [theme, setTheme] = useTheme();
+  return (
+    <label className="theme-select">
+      <span aria-hidden="true">◐</span>
+      <select aria-label="配色" value={theme} onChange={(event) => setTheme(event.currentTarget.value as Theme)}>
+        {THEMES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>
   );
 }
