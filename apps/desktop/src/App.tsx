@@ -76,6 +76,7 @@ export default function App() {
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
   const panes = useRef<HTMLDivElement>(null);
+  /** 確定した一覧の幅。ドラッグ中の幅は入れない（動くたびに、開いている文書まで描き直すことになる） */
   const [resultsWidth, setResultsWidth] = useState(savedResultsWidth);
 
   // 古い応答で新しい結果を上書きしないための連番
@@ -420,8 +421,11 @@ export default function App() {
               min: MIN_RESULTS,
               max: Math.max(MIN_RESULTS, (panes.current?.getBoundingClientRect().width ?? 0) - MIN_DOC),
             })}
-            onChange={setResultsWidth}
-            onCommit={saveResultsWidth}
+            onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
+            onCommit={(width) => {
+              setResultsWidth(width);
+              saveResultsWidth(width);
+            }}
           />
           <section
             className="pane pane-doc"
