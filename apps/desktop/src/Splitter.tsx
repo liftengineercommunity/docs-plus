@@ -1,14 +1,22 @@
-// 一覧と文書の境界（git-log の Splitter を、docs-plus の 2 ペインの並びに合わせて移したもの）。
+// 幅を変えるためにつかむ境界。一覧と文書の間と、画面の中身の左右の端に置く（git-log の Splitter を移したもの）。
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent, RefObject, SyntheticEvent } from "react";
 
 /** ←→ キー 1 回で動かす幅 */
 const STEP = 24;
 
-/** ドラッグか ←→ キーで一覧の幅を変え、ダブルクリックで既定の幅に戻す。width が null なら既定の幅 */
-export default function Splitter({ container, width, bounds, onDrag, onCommit }: {
-  /** ペインを並べている要素。一覧の幅はこの左端から測る */
+/** ドラッグか ←→ キーで target の幅を変え、ダブルクリックで既定の幅に戻す。width が null なら既定の幅 */
+export default function Splitter({ className, label, container, target, width, side = "right", scale = 1, bounds, onDrag, onCommit }: {
+  className: string;
+  label: string;
+  /** target を入れている要素。大きさが変わると、取れる幅の範囲も変わる */
   container: RefObject<HTMLElement | null>;
+  /** 幅を変える要素 */
+  target: RefObject<HTMLElement | null>;
+  /** target のどちらの端に置くか。left なら、左へ動かすと広がる */
+  side?: "left" | "right";
+  /** 境界を 1px 動かしたときに変わる幅。中央に置く要素は反対の端も動くので 2 */
+  scale?: 1 | 2;
   /** 確定した幅。ドラッグ中の幅は onDrag で伝えるだけで、離すまでここには来ない */
   width: number | null;
   /** その時点で取れる幅の範囲 */
@@ -19,7 +27,7 @@ export default function Splitter({ container, width, bounds, onDrag, onCommit }:
   onCommit: (width: number | null) => void;
 }) {
   /** ドラッグ中だけ入る。width は最後に onDrag で伝えた幅（まだ動かしていなければ、確定した幅） */
-  const drag = useRef<{ pointerId: number; width: number | null } | null>(null);
+  const drag = useRef<{ pointerId: number; startX: number; startWidth: number; width: number | null } | null>(null);
   // 描いている最中には幅を測れない（初回は要素が無く、幅を戻した直後は前の幅が残る）ので、
   // ウィンドウやペインの大きさが変わるたびに測り直して、aria-valuenow・aria-valuemax を合わせる。
   // useLayoutEffect では、親の ref（container）がまだ付いていない
@@ -27,25 +35,26 @@ export default function Splitter({ container, width, bounds, onDrag, onCommit }:
   const [, setContainerWidth] = useState(0);
   useEffect(() => {
     const element = container.current;
-    const results = element?.querySelector(".pane-results");
-    if (!element || !results) return;
+    const resized = target.current;
+    if (!element || !resized) return;
     const observer = new ResizeObserver(() => {
-      setMeasured(results.getBoundingClientRect().width);
+      setMeasured(resized.getBoundingClientRect().width);
       setContainerWidth(element.getBoundingClientRect().width);
     });
     observer.observe(element);
-    observer.observe(results);
+    observer.observe(resized);
     return () => observer.disconnect();
-  }, [container]);
+  }, [container, target]);
 
   const clamp = (w: number) => {
     const { min, max } = bounds();
     return Math.round(Math.min(max, Math.max(min, w)));
   };
-  // キーでは、いま描かれている一覧の幅から動かす（覚えた幅がウィンドウより広いと、CSS が縮めて描いている）。
+  // いま描かれている幅から動かす（覚えた幅がウィンドウより広いと、CSS が縮めて描いている）。
   // measured は 1 フレーム遅れて届くので、押した時点で測る
-  const rendered = () =>
-    container.current?.querySelector(".pane-results")?.getBoundingClientRect().width ?? width ?? bounds().min;
+  const rendered = () => target.current?.getBoundingClientRect().width ?? width ?? bounds().min;
+  /** 境界を右へ 1px 動かしたときの、幅の増え方 */
+  const direction = side === "right" ? scale : -scale;
 
   // ドラッグ中はページ全体の文字選択を止める。WebKit はポインタを捕まえていても、ドラッグした先の文字を選択する
   const setResizing = (on: boolean) => {
@@ -57,13 +66,13 @@ export default function Splitter({ container, width, bounds, onDrag, onCommit }:
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     // 右クリックはメニューが開いて pointerup が届かず、ドラッグが終わらなくなる
     if (event.button !== 0) return;
-    drag.current = { pointerId: event.pointerId, width };
+    drag.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: rendered(), width };
     setResizing(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current || !container.current) return;
-    const next = clamp(event.clientX - container.current.getBoundingClientRect().left - container.current.clientLeft);
+    if (!drag.current) return;
+    const next = clamp(drag.current.startWidth + (event.clientX - drag.current.startX) * direction);
     drag.current.width = next;
     onDrag(next);
   };
@@ -81,16 +90,16 @@ export default function Splitter({ container, width, bounds, onDrag, onCommit }:
     const delta = event.key === "ArrowRight" ? STEP : event.key === "ArrowLeft" ? -STEP : 0;
     if (!delta) return;
     event.preventDefault();
-    onCommit(clamp(rendered() + delta));
+    onCommit(clamp(rendered() + delta * direction));
   };
 
   const { min, max } = bounds();
   return (
     <div
-      className="splitter"
+      className={className}
       role="separator"
       aria-orientation="vertical"
-      aria-label="一覧の幅"
+      aria-label={label}
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={Math.round(measured ?? width ?? min)}
