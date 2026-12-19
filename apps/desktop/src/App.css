@@ -791,7 +791,7 @@ mark {
 .doc-body ul,
 .doc-body ol,
 .doc-body pre,
-.doc-body table,
+.doc-body .table-scroll,
 .doc-body blockquote {
   margin: 0 0 1.1em;
 }
@@ -855,14 +855,32 @@ mark {
   font-size: 0.9em;
 }
 
+/* 本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする */
+.doc-body .table-scroll {
+  overflow-x: auto;
+}
+
 .doc-body table {
   border-collapse: collapse;
 }
 
+/* 本文の overflow-wrap: anywhere はセルの最小の幅を 1 文字まで下げ、列の多い表で文字が縦 1 列に
+   並ぶ。セルでは単語の途中で折らない。見出しは短いので折り返さず、列の最小の幅を見出しで決める */
 .doc-body th,
 .doc-body td {
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--border);
+  overflow-wrap: break-word;
+}
+
+.doc-body th {
+  white-space: nowrap;
+}
+
+/* セルの最小の幅（DocumentView.tsx の MarkdownCell）を中身の幅として測る。WebKit は min-width に余白を
+   含めて測り、Chrome は含めないので、そろえないと WebKit では 1.5 文字分ほど狭くなる */
+.doc-body td {
+  box-sizing: content-box;
 }
 
 /* Mermaid の図。コードブロックと同じ面に載せ、本文の流れの中の図版として見せる（類似）。
