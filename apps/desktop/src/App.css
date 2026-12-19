@@ -228,51 +228,6 @@ button {
 /* ---- 気にかけること（要判断・点検待ち・整理候補） ----
    色は件数があるときだけ付ける。要判断は人間の判断待ちなので一番強く（強調） */
 
-.attention-nav {
-  /* 狭いウィンドウではボタンごと次の行に送る。ボタンを縮めてラベルを途中で切らない */
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.attention-button {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-1);
-  padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg);
-  font-size: var(--font-xs);
-  color: var(--text-sub);
-  white-space: nowrap;
-}
-
-.attention-count {
-  font-weight: 700;
-}
-
-.attention-button.is-urgent {
-  border-color: currentColor;
-  background: var(--issue-bg);
-  color: var(--issue-text);
-}
-
-.attention-button.is-some {
-  border-color: currentColor;
-  background: var(--stale-bg);
-  color: var(--stale-text);
-}
-
-.attention-button:hover {
-  border-color: var(--accent);
-}
-
-.attention-button[aria-pressed="true"] {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 /* ヘッダーのメニュー（AttentionMenu.tsx）。一覧への入口を 1 つのボタンにまとめ、機能が増えてもヘッダーを
    広げない。対応が要るものだけ、閉じたままのボタンに同じ色の印で出す（類同） */
 .menu {
