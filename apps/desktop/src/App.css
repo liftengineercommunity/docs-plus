@@ -40,7 +40,7 @@
   --issue-text: #9b1c1c;
   /* Mermaid の図。面（--bg-sub）の上にノードを一段浮かせ、まとまりは一段沈める（図と地）。
      枠と線は面に対して 3:1 以上（ノートの枠はノートの地に対しても）。強調はノートの黄だけにして、色を増やさない */
-  --diagram-surface: #f5f6f8;
+  --diagram-surface: var(--bg-sub);
   --diagram-node: #ffffff;
   --diagram-border: #80868f;
   --diagram-line: #5f6670;
@@ -76,7 +76,6 @@
     --issue-bg: #4d1f1f;
     --issue-text: #ffc4c4;
     /* 黒い地に既定の配色の図を置くと、線と文字が沈む。面より明るいノードと、明るい線で描く */
-    --diagram-surface: #23262b;
     --diagram-node: #30343b;
     --diagram-border: #7d848f;
     --diagram-line: #a1a7b0;
