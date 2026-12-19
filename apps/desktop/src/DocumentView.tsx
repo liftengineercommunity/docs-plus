@@ -211,7 +211,6 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   return source === undefined ? <pre>{children}</pre> : <MermaidDiagram source={source} />;
 }
 
-/** ```mermaid のコードブロックなら、その中身を返す */
 function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
   const [code] = pre.children;
   if (code?.type !== "element" || code.tagName !== "code") return;

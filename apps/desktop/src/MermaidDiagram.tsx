@@ -143,7 +143,6 @@ export default function MermaidDiagram({ source }: { source: string }) {
   const dark = useDarkScheme();
   const id = "mermaid-" + useId().replace(/[^\w-]/g, "");
   const [rendered, setRendered] = useState<Rendered>({ status: "loading" });
-  /** 全体を見る: 文字が小さくなっても、図の全体を幅に収める */
   const [overview, setOverview] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [naturalWidth, setNaturalWidth] = useState(0);
