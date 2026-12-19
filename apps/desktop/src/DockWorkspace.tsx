@@ -1,10 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent, ReactNode, Ref } from "react";
-import type { DockLayout, DockSide, FloatPosition } from "./WorkspacePreferences";
+import type { DockLayout, DockSide } from "./WorkspacePreferences";
 import type { Pane } from "./usePaneZoom";
-
-type Placement = DockSide | "floating";
-type Size = { width: number; height: number };
 
 const directions = [
   ["left", "左に配置"],
@@ -20,43 +17,30 @@ function clamp(value: number, min = 0, max = 1) {
   return Math.min(max, Math.max(min, value));
 }
 
-function floatingSize(size: Size): Size {
-  return {
-    width: Math.max(0, Math.min(size.width - 8, Math.max(260, size.width * 0.65), 620)),
-    height: Math.max(0, Math.min(size.height - 8, Math.max(190, size.height * 0.8), 620)),
-  };
-}
-
-function floatingStyle(position: FloatPosition, size: Size): CSSProperties {
-  const dimensions = floatingSize(size);
-  return {
-    ...dimensions,
-    left: position.x * Math.max(0, size.width - dimensions.width),
-    top: position.y * Math.max(0, size.height - dimensions.height),
-  };
-}
-
-function dropTarget(bounds: DOMRect, x: number, y: number): Placement {
-  const horizontal = (x - bounds.left) / Math.max(1, bounds.width);
-  const vertical = (y - bounds.top) / Math.max(1, bounds.height);
-  if (horizontal < 0.22) return "left";
-  if (horizontal > 0.78) return "right";
-  if (vertical < 0.22) return "top";
-  if (vertical > 0.78) return "bottom";
-  return "floating";
+/** ドラッグ先のペインの辺に合わせて、挿入する方向を求める。 */
+function dropTarget(bounds: DOMRect, x: number, y: number, narrow: boolean): DockSide | undefined {
+  // ペイン間の境界でもドロップできるように、数 px の余裕を取る。
+  const margin = 8;
+  if (x < bounds.left - margin || x > bounds.right + margin
+    || y < bounds.top - margin || y > bounds.bottom + margin) return;
+  const horizontal = clamp((x - bounds.left) / Math.max(1, bounds.width));
+  const vertical = clamp((y - bounds.top) / Math.max(1, bounds.height));
+  if (!narrow && Math.min(horizontal, 1 - horizontal) < Math.min(vertical, 1 - vertical)) {
+    return horizontal < 0.5 ? "left" : "right";
+  }
+  return vertical < 0.5 ? "top" : "bottom";
 }
 
 interface DragStart {
   pane: Pane;
   x: number;
   y: number;
-  initial?: FloatPosition;
+  moved: boolean;
 }
 
 interface DragPreview {
   pane: Pane;
-  target: Placement;
-  position?: FloatPosition;
+  target: DockSide;
 }
 
 interface Props {
@@ -77,8 +61,7 @@ export default function DockWorkspace({
   listTitle, listContent, documentContent, documentRef,
 }: Props) {
   const workspace = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
-  const [front, setFront] = useState<Pane>("doc");
+  const [width, setWidth] = useState(0);
   const [menu, setMenu] = useState<Pane | null>(null);
   const [menuPosition, setMenuPosition] = useState({ above: false, height: 180 });
   const [preview, setPreview] = useState<DragPreview>();
@@ -90,9 +73,7 @@ export default function DockWorkspace({
     const element = workspace.current;
     if (!element) return;
     const measure = () => {
-      const width = element.clientWidth;
-      const height = element.clientHeight;
-      if (width && height) setSize({ width, height });
+      if (element.clientWidth > 0) setWidth(element.clientWidth);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -118,51 +99,35 @@ export default function DockWorkspace({
   }, [menu]);
 
   // 狭い画面で横に並べると本文が読めないため、その間だけ縦並びにする。
-  const side = size.width > 0 && size.width < 520
+  const narrow = width > 0 && width < 520;
+  const side = narrow
     ? layout.side === "left" ? "top" : layout.side === "right" ? "bottom" : layout.side
     : layout.side;
   const horizontal = side === "left" || side === "right";
-  const resultFloating = Boolean(layout.floating.results);
-  const docFloating = Boolean(layout.floating.doc);
-  const docked = maximized ?? (resultFloating && docFloating ? "none"
-    : resultFloating ? "doc" : docFloating ? "results" : "both");
+  const docked = maximized ?? "both";
 
-  function place(pane: Pane, target: Placement, position?: FloatPosition) {
+  function place(pane: Pane, target: DockSide) {
     if (maximized) onToggleMaximize(maximized);
-    const floating = { ...layout.floating };
-    let nextSide = layout.side;
-    if (target === "floating") {
-      floating[pane] = position ?? { x: pane === "doc" ? 0.9 : 0.1, y: pane === "doc" ? 0.2 : 0.1 };
-      setFront(pane);
-    } else {
-      delete floating[pane];
-      nextSide = pane === "results" ? target : opposite[target];
-    }
+    const nextSide = pane === "results" ? target : opposite[target];
     setMenu(null);
-    onLayoutChange({ ...layout, side: nextSide, floating });
+    if (nextSide !== layout.side) onLayoutChange({ ...layout, side: nextSide });
   }
 
   function beginDrag(pane: Pane, event: PointerEvent<HTMLElement>) {
     if (maximized || event.button !== 0 || (event.target instanceof Element && event.target.closest("button"))) return;
-    drag.current = { pane, x: event.clientX, y: event.clientY, initial: layout.floating[pane] };
+    drag.current = { pane, x: event.clientX, y: event.clientY, moved: false };
     event.currentTarget.setPointerCapture(event.pointerId);
     setMenu(null);
   }
 
   function dragPosition(start: DragStart, event: PointerEvent<HTMLElement>): DragPreview | undefined {
-    const element = workspace.current;
-    const dx = event.clientX - start.x;
-    const dy = event.clientY - start.y;
-    if (!element || (!preview && Math.hypot(dx, dy) < 6)) return;
-    const bounds = element.getBoundingClientRect();
-    const dimensions = floatingSize(size);
-    const availableX = Math.max(1, size.width - dimensions.width);
-    const availableY = Math.max(1, size.height - dimensions.height);
-    const position = start.initial
-      ? { x: clamp(start.initial.x + dx / availableX), y: clamp(start.initial.y + dy / availableY) }
-      : { x: clamp((event.clientX - bounds.left - dimensions.width / 2) / availableX),
-          y: clamp((event.clientY - bounds.top - dimensions.height / 2) / availableY) };
-    return { pane: start.pane, target: dropTarget(bounds, event.clientX, event.clientY), position };
+    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
+    start.moved = true;
+    const other = start.pane === "results" ? "doc" : "results";
+    const bounds = workspace.current?.querySelector('[data-pane="' + other + '"]')?.getBoundingClientRect();
+    if (!bounds) return;
+    const target = dropTarget(bounds, event.clientX, event.clientY, narrow);
+    if (target) return { pane: start.pane, target };
   }
 
   function moveDrag(event: PointerEvent<HTMLElement>) {
@@ -174,7 +139,7 @@ export default function DockWorkspace({
     const result = start && dragPosition(start, event);
     drag.current = undefined;
     setPreview(undefined);
-    if (result) place(result.pane, result.target, result.position);
+    if (result) place(result.pane, result.target);
   }
 
   function cancelDrag() {
@@ -208,22 +173,15 @@ export default function DockWorkspace({
   }
 
   function pane(key: Pane, title: string, content: ReactNode, bodyRef?: Ref<HTMLDivElement>) {
-    const position = !maximized ? layout.floating[key] : undefined;
-    const currentPosition = position && preview?.pane === key ? preview.position ?? position : position;
-    const restoreSide = key === "results" ? layout.side : opposite[layout.side];
     return (
       <section key={key} className={"dock-panel pane-" + key} aria-label={title}
-        data-pane={key} data-floating={position ? "" : undefined}
-        data-front={front === key ? "" : undefined} data-menu={menu === key ? "" : undefined}
+        data-pane={key} data-menu={menu === key ? "" : undefined}
         hidden={Boolean(maximized && maximized !== key)}
-        style={currentPosition ? floatingStyle(currentPosition, size) : undefined}
-        onPointerDown={() => { onActivate(key); setFront(key); }}
-        onFocus={() => { onActivate(key); setFront(key); }}>
+        onPointerDown={() => onActivate(key)} onFocus={() => onActivate(key)}>
         <header className="dock-titlebar" onPointerDown={(event) => beginDrag(key, event)}
           onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={cancelDrag}
           onLostPointerCapture={cancelDrag}>
           <span className="dock-title">{title}</span>
-          {position && <span className="dock-floating-label">フローティング</span>}
           <button type="button" className="dock-title-button" aria-label={maximized ? title + "の拡大を解除" : title + "を最大化"}
             title={maximized ? "拡大を解除" : "最大化"} onClick={() => onToggleMaximize(key)}>
             {maximized ? "❐" : "□"}
@@ -238,9 +196,6 @@ export default function DockWorkspace({
                 {directions.map(([target, label]) => (
                   <button key={target} type="button" onClick={() => place(key, target)}>{label}</button>
                 ))}
-                {position
-                  ? <button type="button" onClick={() => place(key, restoreSide)}>ドックに戻す</button>
-                  : <button type="button" onClick={() => place(key, "floating")}>フローティング化</button>}
               </div>
             )}
           </div>
@@ -282,13 +237,9 @@ export default function DockWorkspace({
       )}
       {pane("doc", "文書", documentContent, documentRef)}
       {preview && (
-        <div className="dock-targets" aria-hidden="true">
-          {directions.map(([target, label]) => (
-            <span key={target} data-placement={target} data-active={preview.target === target ? "" : undefined}>{label}</span>
-          ))}
-          <span data-placement="floating" data-active={preview.target === "floating" ? "" : undefined}>
-            {layout.floating[preview.pane] ? "移動" : "フローティング化"}
-          </span>
+        <div className="dock-insertion" data-side={preview.target} aria-hidden="true"
+          style={{ "--insertion-share": (preview.pane === "results" ? layout.split : 1 - layout.split) * 100 + "%" } as CSSProperties}>
+          {directions.find(([target]) => target === preview.target)?.[1]}
         </div>
       )}
     </div>

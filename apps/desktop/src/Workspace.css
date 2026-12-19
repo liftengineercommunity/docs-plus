@@ -358,57 +358,43 @@
   cursor: row-resize;
 }
 
-.dock-panel[data-floating] {
-  grid-area: auto;
-  position: absolute;
-  border-color: var(--accent);
-  box-shadow: 0 7px 24px rgb(0 0 0 / 0.2);
-  z-index: 2;
-}
-
-.dock-panel[data-floating][data-front] { z-index: 3; }
 .dock-panel[data-menu] { z-index: 4; }
-.dock-panel[data-floating] .dock-titlebar { cursor: move; }
 .dock-workspace[data-max] .dock-titlebar { cursor: default; }
 
-.dock-floating-label {
-  color: var(--accent);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.dock-targets {
+/* 再配置後のペインの領域だけを示し、ドロップするまで現状の配置を維持する。 */
+.dock-insertion {
   position: absolute;
-  inset: var(--space-1);
-  display: grid;
-  grid-template: ". top ." 1fr "left floating right" 1fr ". bottom ." 1fr / 1fr 1fr 1fr;
-  gap: var(--space-1);
-  pointer-events: none;
   z-index: 8;
-}
-
-.dock-targets span {
   display: grid;
   place-items: center;
-  padding: var(--space-1);
-  border: 1px dashed var(--accent);
+  pointer-events: none;
+  border: 2px solid var(--accent);
   border-radius: var(--radius-sm);
-  background: var(--bg-selected);
   color: var(--accent);
-  opacity: 0.8;
-  text-align: center;
+  background: var(--bg-selected);
   font-size: var(--font-xs);
+  font-weight: 600;
+  opacity: 0.85;
 }
 
-.dock-targets [data-placement="left"] { grid-area: left; }
-.dock-targets [data-placement="right"] { grid-area: right; }
-.dock-targets [data-placement="top"] { grid-area: top; }
-.dock-targets [data-placement="bottom"] { grid-area: bottom; }
-.dock-targets [data-placement="floating"] { grid-area: floating; }
-.dock-targets [data-active] {
-  opacity: 1;
-  border-style: solid;
-  font-weight: 700;
+.dock-insertion[data-side="left"] {
+  inset: var(--space-1) auto var(--space-1) var(--space-1);
+  width: var(--insertion-share);
+}
+
+.dock-insertion[data-side="right"] {
+  inset: var(--space-1) var(--space-1) var(--space-1) auto;
+  width: var(--insertion-share);
+}
+
+.dock-insertion[data-side="top"] {
+  inset: var(--space-1) var(--space-1) auto var(--space-1);
+  height: var(--insertion-share);
+}
+
+.dock-insertion[data-side="bottom"] {
+  inset: auto var(--space-1) var(--space-1) var(--space-1);
+  height: var(--insertion-share);
 }
 
 .settings-view {

@@ -1,20 +1,13 @@
 import { createContext, useEffect, useLayoutEffect, useState } from "react";
-import type { Pane } from "./usePaneZoom";
 
 export type Theme = "system" | "light" | "dark";
 export type Density = "standard" | "compact";
 export type DockSide = "left" | "right" | "top" | "bottom";
 
-export interface FloatPosition {
-  x: number;
-  y: number;
-}
-
 export interface DockLayout {
   /** 一覧ペインの位置と、ドック時に占める割合。 */
   side: DockSide;
   split: number;
-  floating: Partial<Record<Pane, FloatPosition>>;
 }
 
 export interface Preferences {
@@ -24,7 +17,7 @@ export interface Preferences {
   dock: DockLayout;
 }
 
-export const DEFAULT_DOCK_LAYOUT: DockLayout = { side: "left", split: 0.4, floating: {} };
+export const DEFAULT_DOCK_LAYOUT: DockLayout = { side: "left", split: 0.4 };
 const defaults: Preferences = {
   theme: "system",
   density: "standard",
@@ -47,15 +40,6 @@ function readPreferences(): Preferences {
   try {
     const saved = object(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}"));
     const dock = object(saved.dock);
-    const savedFloating = object(dock.floating);
-    const floating: DockLayout["floating"] = {};
-    for (const pane of ["results", "doc"] as const) {
-      const position = savedFloating[pane];
-      if (position && typeof position === "object") {
-        const { x, y } = object(position);
-        floating[pane] = { x: fraction(x, 0.5), y: fraction(y, 0.5) };
-      }
-    }
     const side = dock.side;
     return {
       theme: saved.theme === "light" || saved.theme === "dark" ? saved.theme : "system",
@@ -64,7 +48,6 @@ function readPreferences(): Preferences {
       dock: {
         side: side === "right" || side === "top" || side === "bottom" ? side : "left",
         split: fraction(dock.split, defaults.dock.split, 0.25, 0.75),
-        floating,
       },
     };
   } catch {
