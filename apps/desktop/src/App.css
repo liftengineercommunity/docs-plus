@@ -10,6 +10,14 @@
   --space-4: 16px;
   --space-6: 24px;
   --space-8: 32px;
+
+  /* 画面の中身の最大幅。広いウィンドウでは中央にまとめ、左端の一覧と右端のメニュー・文書のあいだを
+     視線が行き来しないようにする。一覧（2）と文書（3）の比で、文書の幅が本文の幅（--measure と
+     .doc の余白で 784px）に届くところで止める */
+  --app-max: 1280px;
+  /* 端まで続ける帯（ヘッダー・検索条件など）の左右の余白。中身だけを --app-max の中に寄せる。
+     100% は帯の幅（ウィンドウの幅）。使う側で余白の基本の値を足す */
+  --app-inset: max(0px, calc((100% - var(--app-max)) / 2));
   --font-xs: 12px;
   --font-sm: 14px;
   --font-md: 16px;
@@ -137,7 +145,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-3) calc(var(--app-inset) + var(--space-4));
   border-bottom: 1px solid var(--border);
 }
 
@@ -196,7 +204,7 @@ button {
 }
 
 .banner {
-  padding: var(--space-2) var(--space-4) 0;
+  padding: var(--space-2) calc(var(--app-inset) + var(--space-4)) 0;
 }
 
 .attention-item .chip {
@@ -210,7 +218,7 @@ button {
 /* origin に届かなかったことは隠さない（原則 7）。ヘッダーの直下に帯で出す */
 .fetch-failure {
   margin: 0;
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-2) calc(var(--app-inset) + var(--space-4));
   border-bottom: 1px solid var(--border);
   background: var(--issue-bg);
   font-size: var(--font-xs);
@@ -369,7 +377,7 @@ button {
 /* ---- 検索条件 ---- */
 
 .search-form {
-  padding: var(--space-4) var(--space-4) var(--space-3);
+  padding: var(--space-4) calc(var(--app-inset) + var(--space-4)) var(--space-3);
   border-bottom: 1px solid var(--border);
   background: var(--bg-sub);
 }
@@ -444,7 +452,18 @@ button {
 .panes {
   display: grid;
   grid-template-columns: minmax(18rem, 2fr) 3fr;
+  /* 縦に積む .app の中で auto の余白を付けると、中身の幅まで縮むので幅を決めておく */
+  width: 100%;
+  max-width: var(--app-max);
   min-height: 0;
+  margin: 0 auto;
+}
+
+/* 中央にまとめたときだけ、ペインの左右の端に線を引いて、ウィンドウの地との境を見せる */
+@media (min-width: 1281px) {
+  .panes {
+    border-inline: 1px solid var(--border);
+  }
 }
 
 .pane {
@@ -457,7 +476,7 @@ button {
 }
 
 .placeholder {
-  padding: var(--space-8) var(--space-6);
+  padding: var(--space-8) calc(var(--app-inset) + var(--space-6));
   color: var(--text-sub);
 }
 
@@ -1123,7 +1142,10 @@ mark {
 
 /* ---- ⌘/Ctrl + + で、選んでいるペインだけにする（もう一方は畳むだけで、中身と位置は残す） ---- */
 
+/* 最大化はペインに場所を譲る操作なので、中央にまとめる幅の上限も外す */
 .panes[data-max] {
+  max-width: none;
+  border-inline: none;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
