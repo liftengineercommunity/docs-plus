@@ -170,6 +170,25 @@ fn star_label(signals: Option<&docs_plus::analytics::signals::HitSignals>) -> St
     }
 }
 
+/// `docs+ status` の「origin が先にある」行。文書が変わっていない先行（検索の記録の push など）では、
+/// 取り込みを勧めない。勧めると、記録を push するたびに全員へ出る。
+fn origin_ahead_lines(branch: &str, a: &docs_plus::sync::OriginAhead) -> Vec<String> {
+    let mut lines = Vec::new();
+    if a.doc_commits > 0 {
+        lines.push(format!(
+            "origin の {branch} がローカルより {} コミット先にあります（うち文書の変更 {} 件）。sync で取り込めます",
+            a.commits, a.doc_commits
+        ));
+    }
+    if a.local_only_commits > 0 {
+        lines.push(format!(
+            "ローカルの {branch} に origin に無いコミットが {} 件あります（sync は止まります）",
+            a.local_only_commits
+        ));
+    }
+    lines
+}
+
 /// `docs+ status` の「検索の記録」の行。失敗のときは理由と、記録がローカルに残っていることを出す。
 fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<String> {
     let unpushed = match a.unpushed {
@@ -449,18 +468,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 } else {
                     println!("設定ファイル: {}", s.config_files.join(" / "));
                 }
-                if let Some(a) = &s.origin_ahead
-                    && (a.commits > 0 || a.local_only_commits > 0)
-                {
-                    println!(
-                        "origin の {} がローカルより {} コミット先にあります（うち文書の変更 {} 件）。sync で取り込めます",
-                        s.public_branch, a.commits, a.doc_commits
-                    );
-                    if a.local_only_commits > 0 {
-                        println!(
-                            "  ローカルの {} に origin に無いコミットが {} 件あります（sync は止まります）",
-                            s.public_branch, a.local_only_commits
-                        );
+                if let Some(a) = &s.origin_ahead {
+                    for line in origin_ahead_lines(&s.public_branch, a) {
+                        println!("{line}");
                     }
                 }
                 println!(
@@ -632,6 +642,7 @@ mod tests {
     use super::*;
     use docs_plus::analytics::signals::HitSignals;
     use docs_plus::analytics::status::AnalyticsStatus;
+    use docs_plus::sync::OriginAhead;
 
     fn sig(reads_30d: f64) -> HitSignals {
         HitSignals {
@@ -675,6 +686,38 @@ mod tests {
         assert_eq!(
             analytics_lines(&a),
             vec!["検索の記録: まだ push していません（未 push 1 件）"]
+        );
+    }
+
+    fn ahead(commits: usize, doc_commits: usize, local_only_commits: usize) -> OriginAhead {
+        OriginAhead {
+            commits,
+            doc_commits,
+            local_only_commits,
+        }
+    }
+
+    #[test]
+    fn origin_ahead_lines_stay_silent_for_commits_that_do_not_touch_documents() {
+        assert!(origin_ahead_lines("main", &ahead(0, 0, 0)).is_empty());
+        assert!(origin_ahead_lines("main", &ahead(3, 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn origin_ahead_lines_advise_sync_when_documents_changed() {
+        assert_eq!(
+            origin_ahead_lines("main", &ahead(3, 1, 0)),
+            vec![
+                "origin の main がローカルより 3 コミット先にあります（うち文書の変更 1 件）。sync で取り込めます"
+            ]
+        );
+    }
+
+    #[test]
+    fn origin_ahead_lines_report_local_only_commits_even_without_document_changes() {
+        assert_eq!(
+            origin_ahead_lines("main", &ahead(1, 0, 2)),
+            vec!["ローカルの main に origin に無いコミットが 2 件あります（sync は止まります）"]
         );
     }
 
