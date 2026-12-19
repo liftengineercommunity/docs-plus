@@ -170,6 +170,48 @@ fn star_label(signals: Option<&docs_plus::analytics::signals::HitSignals>) -> St
     }
 }
 
+/// `docs+ status` の「検索の記録」の行。失敗のときは理由と、記録がローカルに残っていることを出す。
+fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<String> {
+    let unpushed = match a.unpushed {
+        Some(n) => format!("未 push {n} 件"),
+        None => "未 push 件数は数えられません".to_string(),
+    };
+    let last = a.last_push_at.as_deref().unwrap_or("なし");
+    let mut lines = if !a.enabled {
+        vec!["検索の記録: 取っていません（[user] analytics = false）".to_string()]
+    } else if a.pushing {
+        // 前回の結果（失敗が残っていることがある）は、いまの push で変わりうるので出さない
+        vec!["検索の記録: 送信中です（結果は次の status に出ます）".to_string()]
+    } else {
+        match a.last_push_status {
+            "ok" => vec![format!(
+                "検索の記録: push 成功（最後に push: {last} / {unpushed}）"
+            )],
+            "failed" => vec![
+                format!(
+                    "検索の記録: push に失敗しています（{}）",
+                    a.last_push_error.as_deref().unwrap_or("理由は不明")
+                ),
+                format!(
+                    "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: {} / 最後に push できた時刻: {last} / {unpushed}）",
+                    a.last_attempt_at.as_deref().unwrap_or("不明")
+                ),
+            ],
+            _ => vec![format!("検索の記録: まだ push していません（{unpushed}）")],
+        }
+    };
+    lines.extend(a.warnings.iter().map(|w| format!("  警告: {w}")));
+    lines
+}
+
+/// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
+fn warning_lines(warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| format!("docs+: 警告: {}", docs_plus::analytics::status::one_line(w)))
+        .collect()
+}
+
 fn render_excerpt(segs: &[Segment]) -> String {
     use std::io::IsTerminal;
     let bold = std::io::stdout().is_terminal();
@@ -238,6 +280,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
             };
             let (r, as_of) = dp.search(&p)?;
+            // 全員分の記録で読めなかった人の警告。stdout・終了コードは変えず、stderr に 1 行ずつ出す。
+            for line in warning_lines(&dp.analytics_warnings()) {
+                eprintln!("{line}");
+            }
             if as_json {
                 json(&r, &as_of)?;
             } else {
@@ -413,6 +459,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
+                for line in analytics_lines(&s.analytics) {
+                    println!("{line}");
+                }
             }
         }
         Command::Audit {
@@ -544,11 +593,25 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use docs_plus::analytics::signals::HitSignals;
+    use docs_plus::analytics::status::AnalyticsStatus;
 
     fn sig(reads_30d: f64) -> HitSignals {
         HitSignals {
             query_opens: 0.0,
             reads_30d,
+        }
+    }
+
+    fn status(last_push_status: &'static str) -> AnalyticsStatus {
+        AnalyticsStatus {
+            enabled: true,
+            last_push_at: None,
+            last_push_status,
+            last_push_error: None,
+            last_attempt_at: None,
+            pushing: false,
+            unpushed: Some(0),
+            warnings: Vec::new(),
         }
     }
 
@@ -559,5 +622,126 @@ mod tests {
         assert_eq!(star_label(Some(&sig(12.5))), "  ★ 12.5 人日");
         assert_eq!(star_label(Some(&sig(0.0))), "");
         assert_eq!(star_label(None), "");
+    }
+
+    #[test]
+    fn analytics_lines_not_yet() {
+        let mut a = status("not_yet");
+        a.unpushed = Some(3);
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: まだ push していません（未 push 3 件）"]
+        );
+        // 初めての利用者の最初の get のあと（送る記録が無いまま、記録が 1 件増えた）
+        a.unpushed = Some(1);
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: まだ push していません（未 push 1 件）"]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_ok_has_time() {
+        let mut a = status("ok");
+        a.last_push_at = Some("2026-12-11T12:00:00Z".into());
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: push 成功（最後に push: 2026-12-11T12:00:00Z / 未 push 0 件）"]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_failed_has_reason_and_local_note() {
+        let mut a = status("failed");
+        a.last_push_error = Some("権限がありません".into());
+        a.last_attempt_at = Some("2026-12-11T13:00:00Z".into());
+        a.unpushed = Some(2);
+        assert_eq!(
+            analytics_lines(&a),
+            vec![
+                "検索の記録: push に失敗しています（権限がありません）",
+                "  記録はローカルに残っています。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します（最後に試した時刻: 2026-12-11T13:00:00Z / 最後に push できた時刻: なし / 未 push 2 件）",
+            ]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_while_pushing_do_not_show_the_previous_failure() {
+        let mut a = status("failed");
+        a.last_push_error = Some("権限がありません".into());
+        a.last_attempt_at = Some("2026-12-11T13:00:00Z".into());
+        a.pushing = true;
+        a.unpushed = None;
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: 送信中です（結果は次の status に出ます）"]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_show_warnings() {
+        let mut a = status("not_yet");
+        a.unpushed = None;
+        a.warnings = vec![
+            "未 push の件数を数えられません（origin に公開ブランチ main がありません）".into(),
+        ];
+        assert_eq!(
+            analytics_lines(&a),
+            vec![
+                "検索の記録: まだ push していません（未 push 件数は数えられません）",
+                "  警告: 未 push の件数を数えられません（origin に公開ブランチ main がありません）",
+            ]
+        );
+    }
+
+    #[test]
+    fn analytics_lines_show_warnings_one_line_each() {
+        let mut a = status("ok");
+        a.warnings = vec![
+            "bob.json を読めないため、bob の記録は使いません".into(),
+            "carol.json を読めません".into(),
+        ];
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].contains("bob.json"), "{lines:?}");
+        assert!(lines[2].contains("carol.json"), "{lines:?}");
+        // 警告が無ければ増えない
+        assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        // opt-out では analytics_status が全員分の警告を作らない（warnings が空）ので、行も増えない
+        let mut off = status("ok");
+        off.enabled = false;
+        assert_eq!(analytics_lines(&off).len(), 1);
+    }
+
+    #[test]
+    fn warning_lines_are_single_lines_for_stderr() {
+        let lines = warning_lines(&["bob.json を読めません\n（{ broken\r\n）".to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("docs+: 警告: bob.json"), "{lines:?}");
+        assert!(!lines[0].contains('\n') && !lines[0].contains('\r'));
+        assert!(warning_lines(&[]).is_empty());
+        // 双方向制御・書式文字・行/段落区切りも空白になる
+        let w = "a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{2028}f\u{2029}g\u{FEFF}h".to_string();
+        let lines = warning_lines(&[w]);
+        assert_eq!(lines[0], "docs+: 警告: a b c d e f g h");
+    }
+
+    #[test]
+    fn analytics_lines_disabled_and_uncountable() {
+        let mut a = status("not_yet");
+        a.enabled = false;
+        assert_eq!(
+            analytics_lines(&a),
+            vec!["検索の記録: 取っていません（[user] analytics = false）"]
+        );
+        let mut b = status("ok");
+        b.last_push_at = Some("2026-12-11T12:00:00Z".into());
+        b.unpushed = None;
+        assert_eq!(
+            analytics_lines(&b),
+            vec![
+                "検索の記録: push 成功（最後に push: 2026-12-11T12:00:00Z / 未 push 件数は数えられません）"
+            ]
+        );
     }
 }

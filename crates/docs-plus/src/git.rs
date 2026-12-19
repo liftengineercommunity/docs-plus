@@ -70,8 +70,8 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// 時間切れのエラーの文言に入れる印。`is_timeout` で見分ける。
-const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
+/// 時間切れのエラーの文言に入れる印。`is_timeout` と、push の失敗の分類（analytics）が見分けに使う。
+pub(crate) const TIMED_OUT_MARK: &str = "秒以内に終わらなかった";
 
 /// `push`・`fetch_branch` が時間切れで止められたときのエラーか（同じ原因で続けて試しても、
 /// ロックを持ったまま待つ時間が増えるだけなので、呼び出し側はやり直さない）。
@@ -147,31 +147,6 @@ struct RawTreeEntry {
     kind: String,
     oid: String,
     name: Vec<u8>,
-}
-
-/// `.git` の別名として断る名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する。
-/// HFS の別名として、見えない文字（U+200C〜U+200F・U+202A〜U+202E・U+206A〜U+206F・U+FEFF）も無視する）か。
-/// 一時 index を使っていたときに git が拒んでいたもの（`core.protectNTFS` はどの OS でも、`core.protectHFS` は
-/// macOS で既定で有効）で、`git fsck` も `hasDotgit` として扱う。HFS の別名も OS を問わず断る（`git fsck` は
-/// OS を問わず `hasDotgit` とし、受け取る側が fsck していると push が断られ、macOS では取り出せないため）。
-/// 見えない文字を消した後で NTFS の判定もするので、git が `.git` とみなす名前より少し広く断る
-/// （`git\u{200c}~1`・`.git\u{200c}.` なども断る。断りすぎる向きで壊れるものは無い）。
-fn is_dotgit_name(part: &str) -> bool {
-    let visible: String = part
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-            )
-        })
-        .collect();
-    let core = visible
-        .split(':')
-        .next()
-        .unwrap_or(&visible)
-        .trim_end_matches(['.', ' ']);
-    core.eq_ignore_ascii_case(".git") || core.eq_ignore_ascii_case("git~1")
 }
 
 /// 1つのリポジトリに対する git の操作。
@@ -258,6 +233,10 @@ impl SshEnv {
     }
 }
 
+/// https で資格情報が保存されていないときの手順。`git push` を手で打つ案内にしないのは、上流のないブランチでは
+/// 通信の前に失敗して資格情報が保存されず、上流を付けると origin にブランチができ、公開ブランチに未 push のコミットがあればそれを送るため。
+pub(crate) const HTTPS_CREDENTIAL_GUIDE: &str = "https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください";
+
 /// push の失敗の文言に、認証が通らなかったときの次の手順を足す（該当しなければそのまま）。
 fn with_auth_hint(message: String) -> String {
     let lower = message.to_lowercase();
@@ -274,7 +253,7 @@ fn with_auth_hint(message: String) -> String {
     }
     format!(
         "{message}\n認証で対話が必要だった可能性があります（docs+ は push のときに入力を待たず、すぐ失敗させます）。\
-         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、パスワードだけで入れるサーバーは鍵認証に切り替え（docs+ はパスワードを聞かない）、https なら資格情報ヘルパー（git credential）にサインインを保存してから、もう一度実行してください。\
+         ssh なら鍵を ssh-agent に登録し（ssh-add）、初めてつなぐホストなら先に ssh で一度つないでホストの鍵を確かめ、パスワードだけで入れるサーバーは鍵認証に切り替え（docs+ はパスワードを聞かない）、{HTTPS_CREDENTIAL_GUIDE}。\
          記録はローカルに残っており、次回に送り直します"
     )
 }
@@ -501,6 +480,45 @@ impl Git {
         .filter(|s| !s.is_empty())
     }
 
+    /// `<rev>:<path>` のオブジェクト ID（フォルダならツリー ID）。無ければ None。
+    pub fn object_at(&self, rev: &str, path: &str) -> Option<String> {
+        self.text(&["rev-parse", "--verify", "-q", &format!("{rev}:{path}")])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 完全な ref（`refs/...`）のコミットにある `path`（フォルダ）のオブジェクト ID。
+    /// ref やパスが本当に無いときだけ `Ok(None)`、それ以外の git の失敗（オブジェクトが壊れている・
+    /// git を実行できない等）は Err にする。`object_at` は失敗も None にする（`rev-parse -q` は
+    /// 失敗を黙って終了コード 1 にする）ので、結果をキャッシュする側ではこちらを使う。
+    pub fn tree_at(&self, full_ref: &str, path: &str) -> Result<Option<String>> {
+        // `for-each-ref` は ref が無くても成功で空を返し、失敗とは区別できる。
+        let refs = self.text(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            full_ref,
+        ])?;
+        let Some(commit) = refs
+            .lines()
+            .find_map(|l| l.strip_prefix(full_ref)?.strip_prefix(' '))
+        else {
+            return Ok(None);
+        };
+        // `ls-tree`（-r なし）は、パスが無ければ成功で空、あれば `<mode> <type> <oid>\t<path>`。
+        let out = self.run(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+        let line = String::from_utf8_lossy(&out);
+        let oid = line
+            .split('\0')
+            .filter_map(|rec| rec.split_once('\t'))
+            .filter(|(_, p)| *p == path)
+            .find_map(|(meta, _)| {
+                let mut it = meta.split(' ');
+                let (_mode, kind, oid) = (it.next()?, it.next()?, it.next()?);
+                (kind == "tree").then(|| oid.to_string())
+            });
+        Ok(oid)
+    }
+
     /// git config の値。無ければ None。
     pub fn config(&self, key: &str) -> Option<String> {
         self.text(&["config", "--get", key])
@@ -710,7 +728,7 @@ impl Git {
             // git は `\` も区切りとみなすので、`\` で分けたそれぞれを確かめる
             let dotgit = path
                 .split('/')
-                .find(|part| part.split('\\').any(is_dotgit_name));
+                .find(|part| part.split('\\').any(crate::paths::is_dot_git_alias));
             if let (Some(part), Some(_)) = (dotgit, blob) {
                 return Err(Error::invalid(format!(
                     "ツリーに入れられないパスです（{part:?} は git が `.git` とみなす名前なので、フォルダ名・ファイル名に\
@@ -1100,6 +1118,44 @@ pub(crate) mod testutil {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `rev` のコミットのルートのツリーのオブジェクト（ゆるいファイル）を消して、
+    /// そのコミットを読むと git が失敗する状態にする。
+    pub fn delete_root_tree_object(dir: &Path, rev: &str) {
+        let tree = git(dir, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        delete_loose_object(dir, &tree);
+    }
+
+    /// ゆるいオブジェクト（`oid`）のファイルを消して、そのオブジェクトを読むと git が失敗する状態にする。
+    pub fn delete_loose_object(dir: &Path, oid: &str) {
+        let p = dir.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        let mut perm = std::fs::metadata(&p)
+            .expect("ゆるいオブジェクト")
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&p, perm).unwrap();
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// 作業ツリーと index を通さずに、`documents/` の直下に `docs`（名前, 内容）だけを持つ
+    /// 親の無いコミットを作り、その OID を返す。ref は動かさない。Windows の作業ツリーや
+    /// index に入れられない名前（`a:b.md` など。ほかの OS で書かれて main に残りうる）の文書を作るのに使う。
+    pub fn commit_docs_without_worktree(dir: &Path, docs: &[(&str, &str)]) -> String {
+        let g = super::Git::discover(dir).expect("discover");
+        let blobs: Vec<(&str, String)> = docs
+            .iter()
+            .map(|(name, content)| (*name, g.hash_object(content.as_bytes(), true).unwrap()))
+            .collect();
+        let pairs: Vec<(&str, &str)> = blobs.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let inner = g.mktree_blobs(&pairs).unwrap();
+        let input = format!("040000 tree {inner}\tdocuments\0");
+        let out = g
+            .run_with(&["mktree", "-z"], Some(input.as_bytes()), &[])
+            .unwrap();
+        let tree = String::from_utf8_lossy(&out).trim().to_string();
+        g.commit_tree(&tree, &[], "docs", true).unwrap()
     }
 
     pub struct TestRepo {
@@ -1652,6 +1708,9 @@ mod tests {
             "documents/\u{200c}.git/a.md",
             "a/.g\u{200d}IT/b.md",
             "\u{feff}.git\u{206a}/x.md",
+            "documents/\u{200c}git~1/a.md",
+            "documents/git\u{200c}~1/a.md",
+            "documents/GIT~1\u{feff}/a.md",
             // `\` の後ろ（git は `\` も区切りとみなす）
             "documents/a\\.git/b.md",
             "x\\GIT~1/a.md",

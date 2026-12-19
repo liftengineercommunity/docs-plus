@@ -91,6 +91,8 @@ pub struct Status {
     /// origin の公開ブランチがローカルより何コミット先にあるか（直近の fetch の時点。どちらかが無ければ null）。
     /// 先にあれば、利用者に伝えて、了承を得てから sync で進める（OPEN_DECISIONS #13・#21）
     pub origin_ahead: Option<crate::sync::OriginAhead>,
+    /// push できないことが黙って続かないよう、失敗は理由つきで出す。
+    pub analytics: crate::analytics::status::AnalyticsStatus,
 }
 
 pub struct DocsPlus {
@@ -192,7 +194,8 @@ impl DocsPlus {
         self.refresh_for_read();
         let idx = self.index()?;
         let r = if self.cfg.analytics {
-            // 自分の記録で順位に倍率を掛ける（記録が無い・読めないときは空の表で、倍率は 1.0）。
+            // 全員分の記録（自分の未 push 分つき）で順位に倍率を掛ける（記録が無い・読めないときは
+            // 読めた分だけの表で、記録の無い文書の倍率は 1.0）。
             let now_ms = crate::state::now_ms();
             let signals = self.ranking_signals(now_ms);
             search::search_with(&idx, p, &signals, now_ms / 1000)
@@ -261,6 +264,7 @@ impl DocsPlus {
             open_conflicts,
             my_branches: self.my_branches()?,
             origin_ahead: self.origin_ahead()?,
+            analytics: self.analytics_status(),
         };
         Ok((status, self.as_of(&idx)?))
     }
