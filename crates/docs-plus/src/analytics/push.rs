@@ -109,7 +109,8 @@ pub fn redact_url_credentials(raw: &str) -> String {
 }
 
 /// last_error に保存する最大の文字数。status・docs+ status に 1 行で出せる長さの目安で、測った値ではない。
-/// 大きくしても分類は変わらない。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
+/// 分類は切ったあとの文から語を探すので、大きくすると、今は切れている後ろの行の語（`rejected`・`connection` など）でも
+/// 分類するようになる。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
 /// 切れて、分類できなくなる。
 const ERROR_MAX_CHARS: usize = 300;
 
@@ -244,7 +245,7 @@ pub fn classify_push_error(error: &str) -> &'static str {
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
 /// NothingToPush は「main に全部ある」ので、前の失敗を消す。状態は、push できたことがあれば ok、一度も無ければ
 /// 「まだ push していない」に戻す（送ったことが無いのに ok と出すと、記録が main にあると誤読される。
-/// 初めての利用者の最初の get は、記録を書く前に push が走るので、必ずここを通る）。
+/// 初めての利用者の最初の get は、記録を書く前に fetch が済むので、送るものが無く、必ずここを通る）。
 /// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
 /// NotDue になり、設計の「前回の push から 1 時間」より送るのが遅れる。
 /// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
@@ -324,6 +325,9 @@ impl DocsPlus {
     /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を満たせば、
     /// push を別スレッドで始めて待たずに戻る（始めたら true）。ロックはスレッドに渡し、push が終われば外れる。
     /// その間、ほかの lazy fetch はロックを取れずにスキップし、書き込み系はロックを待つ。
+    /// 送るものが無い（未 push が 0 件）ときは、スレッドを始めない。始めると、書き込みのロックを push の間持ち、
+    /// 記録が無い人の status にも「送信中」と出る。数えられないとき（利用者名の問題・git の失敗など）は始めて、
+    /// 失敗として残す。
     /// 保留分の記録は、呼び出し元の `fetch_origin_with` が書いてあること。
     pub(crate) fn push_analytics_in_background(
         &self,
@@ -332,6 +336,10 @@ impl DocsPlus {
         now_ms: i64,
     ) -> bool {
         if !self.cfg.analytics || self.push_not_due(fetched, now_ms).is_some() {
+            return false;
+        }
+        if self.count_unpushed(now_ms).is_ok_and(|n| n == 0) {
+            finish_push(&self.cfg, PushOutcome::NothingToPush, now_ms);
             return false;
         }
         let Ok(mut slot) = self.background_push().handle.lock() else {
@@ -1841,8 +1849,6 @@ mod fetch_origin_tests {
             ..Default::default()
         };
         let (r, _) = dp.get(&p).unwrap();
-        // get の lazy fetch が別スレッドで始めた push（送るものは無い）が、記録のロックの待ちと重ならないように
-        dp.wait_background_push();
         let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
@@ -2021,6 +2027,73 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn lazy_fetch_with_nothing_to_send_starts_no_push_and_keeps_the_state() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        let now = crate::state::now_ms();
+        record(&dp, vec![open_event("ops/release.md")], now);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, now - PUSH_INTERVAL_MS - 5 * 60_000),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        let before = load_push_state(&dir);
+        make_lazy_fetch_due(&dp);
+        assert_eq!(
+            dp.lazy_fetch().unwrap(),
+            crate::lazy_fetch::LazyFetch::Fetched
+        );
+        assert_eq!(dp.wait_background_push(), None);
+        assert!(WriteLock::try_acquire(&dir).unwrap().is_some());
+        assert_eq!(load_push_state(&dir), before);
+    }
+
+    #[test]
+    fn lazy_fetch_with_nothing_to_send_clears_an_old_failure() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        let now = crate::state::now_ms();
+        record(&dp, vec![open_event("ops/release.md")], now);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, now - 3 * PUSH_INTERVAL_MS),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        // 送れなかった記録は、その間に別の経路で main に入った（送るものが無い）
+        let mut failed = load_push_state(&dir);
+        failed.last_attempt_at_ms = Some(now - 2 * PUSH_INTERVAL_MS);
+        failed.last_outcome = Some("failed".into());
+        failed.last_error = Some("権限がありません".into());
+        save_push_state(&dir, &failed).unwrap();
+        make_lazy_fetch_due(&dp);
+        dp.lazy_fetch().unwrap();
+        assert_eq!(dp.wait_background_push(), None);
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, failed.last_attempt_at_ms);
+        assert_eq!(s.last_success_at_ms, failed.last_success_at_ms);
+    }
+
+    #[test]
+    fn lazy_fetch_still_records_the_failure_of_a_user_that_cannot_push() {
+        // 記録が無くても、利用者名の問題は status で分かるように、1 時間ごとに失敗を残す
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", "unknown"]);
+        let dp = open(&repo);
+        make_lazy_fetch_due(&dp);
+        dp.lazy_fetch().unwrap();
+        let Some(PushOutcome::Failed(reason)) = dp.wait_background_push() else {
+            panic!("Failed ではない");
+        };
+        assert!(reason.starts_with("利用者名が既定値"), "{reason}");
+    }
+
+    #[test]
     fn startup_fetch_pushes_to_main() {
         // DocsPlus::fetch（画面の起動時に呼ぶ）でも送る
         let repo = repo();
@@ -2154,6 +2227,29 @@ mod fetch_origin_tests {
         });
         assert!(start.elapsed() >= std::time::Duration::from_secs(12));
         assert!(own_log_on_main(&repo));
+    }
+
+    #[test]
+    fn zero_hit_record_deferred_by_a_long_background_push_is_written_after_waiting() {
+        // 記録のロックの待ち（0.5 秒）も、flush の待ち（10 秒）も超える push の間に 0 件の検索を記録しても、
+        // push が終わるのを待って書く（CLI の終わりで消えない）
+        use crate::analytics::recorder::RecordOutcome;
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        slow_down_push(&repo, 12);
+        let held = lock(&dp);
+        let p = crate::search::SearchParams {
+            query: "存在しない語".into(),
+            ..Default::default()
+        };
+        let (r, _) = dp.search(&p).unwrap();
+        assert!(dp.push_analytics_in_background(held, true, crate::state::now_ms()));
+        let deferred = dp.record_zero(crate::analytics::Actor::Human, &p, &r, NOW);
+        assert_eq!(deferred, RecordOutcome::Deferred);
+        let settled = dp.settle_record(deferred, std::time::Duration::from_secs(10), NOW);
+        assert!(matches!(settled, RecordOutcome::Written(_)), "{settled:?}");
+        assert!(dp.analytics().pending.lock().unwrap().is_empty());
     }
 
     #[test]

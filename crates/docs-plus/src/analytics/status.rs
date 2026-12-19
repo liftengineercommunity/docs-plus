@@ -5,6 +5,7 @@
 //! status は Err にしない。読めない・数えられないものは既定値・null にし、理由を `warnings` に出す。
 
 use serde::Serialize;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::app::{DocsPlus, iso8601};
 use crate::error::Error;
@@ -68,6 +69,31 @@ fn from_push_state(enabled: bool, s: &PushState) -> AnalyticsStatus {
     }
 }
 
+/// 端末で行を偽装・並べ替えできる文字か（制御文字 Cc・書式文字 Cf・行区切り Zl・段落区切り Zp）。
+fn is_line_breaking_or_format(c: char) -> bool {
+    matches!(
+        get_general_category(c),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
+}
+
+/// 改行などの制御文字・双方向制御文字・書式文字・行/段落区切りを空白にして 1 行にする
+/// （警告は人やファイル名・エラー文を含むため）。
+pub fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if is_line_breaking_or_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 impl DocsPlus {
     /// push の状況。Err にしない（読めないものは既定値・null に落とし、理由を `warnings` に出す）。
     pub fn analytics_status(&self) -> AnalyticsStatus {
@@ -76,6 +102,13 @@ impl DocsPlus {
 
     /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
     pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
+        self.ranking_signals(now_ms);
+        self.analytics_status_after_ranking(now_ms)
+    }
+
+    /// `analytics_status_at` の、順位の表を直前に作ってある版。警告はその表を作ったときのものを使う。
+    /// 表を使う側（status）が同じ表から作るので、警告と表が別の時点のものにならず、表の作り直しも 1 回で済む。
+    pub(crate) fn analytics_status_after_ranking(&self, now_ms: i64) -> AnalyticsStatus {
         let mut warnings = Vec::new();
         // push の結果を読む前に調べる。終わっていれば、結果は保存されたあとなので、読む状態は新しい
         let pushing = self.cfg.analytics && self.background_push_running();
@@ -102,6 +135,9 @@ impl DocsPlus {
                 Err(e) => warnings.push(format!("未 push の件数を数えられません（{e}）")),
             }
         }
+        if self.cfg.analytics {
+            warnings.extend(self.analytics_warnings().iter().map(|w| one_line(w)));
+        }
         // 理由には git の出力などが入るので、push の失敗の理由と同じ整え方で 1 行にする
         st.warnings = warnings.iter().map(|w| sanitize_push_error(w)).collect();
         st
@@ -113,7 +149,7 @@ impl DocsPlus {
     /// （git の失敗を「全部未 push」と見せない）。ファイルが本当に無いときだけ空と比べる。
     /// push と同じ規則で、90 日より古い日は数えない。
     /// まだ書かれていない保留分は数えない（ロックを取らず、書き込みもしない）。
-    fn count_unpushed(&self, now_ms: i64) -> crate::error::Result<usize> {
+    pub(super) fn count_unpushed(&self, now_ms: i64) -> crate::error::Result<usize> {
         // push しない名前（unknown・ASCII 以外など）は、main に自分のファイルが書かれない。`山田 taro` は
         // `taro.json` に、`山田太郎` は `user.json` に落ちて、ほかの人のファイルと比べてしまうので、数えない
         if let Some(reason) = user_push_refusal(&self.cfg.user) {
@@ -137,6 +173,34 @@ mod tests {
     use crate::write::WriteLock;
 
     const NOW: i64 = 1_796_990_400_000; // 2026-12-11T12:00:00Z
+
+    #[test]
+    fn one_line_replaces_control_bidi_format_and_separators() {
+        let s = "a\nb\u{202A}c\u{202E}d\u{2066}e\u{2069}f\u{200B}g\u{2028}h\u{2029}i\u{FEFF}j";
+        assert_eq!(one_line(s), "a b c d e f g h i j");
+        // 手で並べた一覧から抜けていた書式文字（Cf）も、一般カテゴリで判定するので空白になる
+        for c in [
+            '\u{08E2}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            // 制御文字（C1 を含む）・行区切り・段落区切り
+            '\u{1b}',
+            '\u{9b}',
+            '\u{2028}',
+            '\u{2029}',
+        ] {
+            assert_eq!(one_line(&format!("a{c}b")), "a b", "{:?}", c);
+        }
+        assert_eq!(
+            one_line("通常の文 abc.json（理由）"),
+            "通常の文 abc.json（理由）"
+        );
+    }
 
     fn repo() -> TestRepo {
         let repo = TestRepo::new();
@@ -303,9 +367,16 @@ mod tests {
         crate::git::testutil::git(&repo.clone, &["fetch", "origin"]);
         let s = dp.analytics_status_at(NOW);
         assert_eq!(s.unpushed, None);
-        assert_eq!(s.warnings.len(), 1, "{s:?}");
+        // 数えられない理由と、全員分の読み込み（#32）で読めなかった人の警告の 2 つが出る
+        assert_eq!(s.warnings.len(), 2, "{s:?}");
         assert!(
             s.warnings[0].starts_with("未 push の件数を数えられません（main の .docs-plus/analytics/Test-User.json を読めないため"),
+            "{s:?}"
+        );
+        assert!(
+            s.warnings[1].starts_with(
+                "Test-User.json を読めないため、main にある Test-User の記録は使いません"
+            ),
             "{s:?}"
         );
     }
@@ -572,6 +643,100 @@ mod tests {
             );
             assert!(s.warnings[0].contains("[user] name"), "{name}: {s:?}");
         }
+    }
+
+    fn alice_json() -> String {
+        let mut l = UserLog::new("alice");
+        l.add(
+            &crate::analytics::day::day_key(day_index(NOW)),
+            Actor::Human,
+            &Event::Open {
+                path: "ops/release.md".into(),
+            },
+        );
+        l.to_json()
+    }
+
+    #[test]
+    fn corrupt_bob_goes_to_warnings_and_alice_is_used() {
+        let repo = repo();
+        repo.commit_files(
+            &[
+                (".docs-plus/analytics/alice.json", &alice_json()),
+                (".docs-plus/analytics/bob.json", "{ broken"),
+            ],
+            "team",
+        );
+        let dp = open(&repo);
+        let s = dp.analytics_status_at(NOW);
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("bob.json"), "{:?}", s.warnings);
+        assert!(s.warnings.iter().all(|w| !w.contains('\n')));
+        // alice の記録は使われる
+        assert_eq!(dp.ranking_signals(NOW).reads_30d("ops/release.md"), 1.0);
+        // 検索は壊れた記録があっても結果を返す
+        let r = dp
+            .search(&crate::search::SearchParams {
+                query: "本文".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        assert!(!r.hits.is_empty());
+        // 警告は status の JSON にも出る
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v["warnings"][0].as_str().unwrap().contains("bob.json"));
+    }
+
+    #[test]
+    fn knowledge_gaps_count_team_and_own_local_records() {
+        let repo = repo();
+        let yesterday = crate::analytics::day::day_key(day_index(NOW) - 1);
+        repo.commit_files(
+            &[(
+                ".docs-plus/analytics/alice.json",
+                &UserLog::with_zero_queries("alice", &yesterday, &["カナリア", "ひとり"]).to_json(),
+            )],
+            "alice",
+        );
+        let mut dp = open(&repo);
+        // 自分のまだ push していない記録も数える。alice と別の人・別の日に探した「カナリア」で 2 人日になる
+        let out = dp.record_events(
+            Actor::Human,
+            vec![Event::Zero {
+                query: "カナリア".into(),
+            }],
+            NOW,
+        );
+        assert!(
+            matches!(out, super::super::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+        let v = serde_json::to_value(dp.ranking_signals(NOW).zero_queries()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
+        );
+        // opt-out では出さない
+        dp.cfg.analytics = false;
+        assert!(dp.ranking_signals(NOW).zero_queries().is_empty());
+    }
+
+    #[test]
+    fn warnings_empty_without_issues_and_on_opt_out() {
+        let repo = repo();
+        repo.commit_files(&[(".docs-plus/analytics/alice.json", &alice_json())], "a");
+        let mut dp = open(&repo);
+        assert!(dp.analytics_status_at(NOW).warnings.is_empty());
+        repo.commit_files(&[(".docs-plus/analytics/bob.json", "{ broken")], "b");
+        dp.cfg.analytics = false;
+        assert!(dp.analytics_status_at(NOW).warnings.is_empty());
+    }
+
+    #[test]
+    fn warnings_are_single_line() {
+        assert_eq!(one_line("a\nb\r\nc\td"), "a b  c d");
+        assert_eq!(one_line("bob.json を読めません"), "bob.json を読めません");
     }
 
     /// 名前を変える前に取った記録は、新しい名前では読まれず、送られない。受け入れた制限なので、

@@ -27,7 +27,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
+use crate::paths::{WINDOWS_INVALID_CHARS, is_dot_git_alias, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
@@ -99,6 +99,8 @@ pub struct Config {
     /// 文書フォルダをどう決めたか（config / option / auto / default）
     pub docs_dir_source: &'static str,
     pub public_branch: String,
+    /// 公開ブランチをどこから決めたか
+    pub public_branch_from: PublicBranchFrom,
     /// ブランチの名前空間に使う利用者名
     pub user: String,
     /// 検索の行動を記録するか（`config.local.toml` の `[user] analytics = false` で止める）
@@ -112,6 +114,10 @@ pub struct Config {
 /// （`< > : " | ? *`・制御文字を含まない・区切りが予約名でない・区切りが `.` か空白で終わらない）。
 /// git for Windows はこうしたフォルダの中の文書を取り出せず、上付き数字の予約名のほかは書き込みも
 /// 全部 `invalid path` で失敗する。設定はチームで共有するので、どの OS でも断る。
+///
+/// 次も断る。空の区切り、`.git` とその別名（書き込みの `edit_tree` が断るものと同じ範囲）、
+/// 先頭の区切りが `.docs-plus`（docs+ 自身の置き場所）。`.` で始まる区切りは、`.github/docs` のように
+/// 使われているので、これらを除いて断らない。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let trimmed = dir.trim();
     let d = trimmed.trim_matches('/').to_string();
@@ -146,7 +152,29 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
             "文書フォルダに制御文字は使えません: {shown}"
         )));
     }
+    // 空（リポジトリ全体）は区切りを持たないので、空の区切りとはみなさない
+    if !d.is_empty() && d.split('/').any(str::is_empty) {
+        return Err(Error::invalid(format!(
+            "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {shown}"
+        )));
+    }
+    // 入れ子の `docs/.docs-plus` は断らない。docs+ の記録の置き場所はリポジトリ直下の `.docs-plus` だけ
+    if d.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(".docs-plus"))
+    {
+        return Err(Error::invalid(format!(
+            "文書フォルダに docs+ 自身の置き場所 `.docs-plus` は使えません。名前を変えてください: {shown}"
+        )));
+    }
     for seg in d.split('/') {
+        if is_dot_git_alias(seg) {
+            return Err(Error::invalid(format!(
+                "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
+                 名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
+            )));
+        }
         if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・\
@@ -166,7 +194,8 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
 }
 
 /// 表示できない文字を `\u{..}` の見える形にする。共有の設定に書いた ESC などで読み込んだ人の
-/// 端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` がエラーに出す値に使う。
+/// 端末を操作させず、U+202E などで実際と違う値に見せないため、`clean_dir` がエラーに出す値と、
+/// init が案内に出す公開ブランチの値に使う。
 /// 対象は次のとおり。
 /// - 結合文字（一般カテゴリが Mn・Me）はそのまま出す。濁点を分けた形（NFD）の日本語や異体字
 ///   セレクタなどを、断られた値として読めるようにするため
@@ -177,7 +206,7 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
 ///   文字で書いた値と ESC を含む値は同じに見える。どちらも断る値なので、読みやすさを選んだ）
 /// - それ以外は `char::escape_debug` と同じ（制御文字・全角空白・NBSP・私用領域・未割り当てなども
 ///   `\u{..}` になる）
-fn escape_hidden(s: &str) -> String {
+pub(crate) fn escape_hidden(s: &str) -> String {
     s.chars()
         .map(|c| match get_general_category(c) {
             _ if matches!(c, '"' | '\'' | '\\') => c.to_string(),
@@ -200,21 +229,41 @@ pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
     .and_then(|s| s.strip_prefix(&format!("{REMOTE}/")).map(str::to_string))
 }
 
-/// 公開ブランチを決める: 設定ファイルの値（前後の空白を除き、空なら無いものとする）→ origin/HEAD → main。
-/// `Config::load` と init が使う。
-pub(crate) fn resolve_public_branch(git: &Git, configured: Option<&str>) -> String {
-    configured
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(str::to_string)
-        .or_else(|| origin_head_branch(git))
-        .unwrap_or_else(|| DEFAULT_PUBLIC_BRANCH.to_string())
+/// 公開ブランチをどこから決めたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicBranchFrom {
+    /// `.docs-plus/config.local.toml` の `[docs] public_branch`
+    LocalConfig,
+    /// `.docs-plus/config.toml` の `[docs] public_branch`
+    SharedConfig,
+    /// origin/HEAD が指すブランチ
+    OriginHead,
+    /// どれも無いので既定（main）
+    Default,
 }
 
-/// `config.toml`（チームで共通の設定だけ。`config.local.toml` は見ない）に書いた `public_branch`。
-/// ファイルが無い・値が無ければ None。読めなければエラー。
-pub(crate) fn shared_public_branch(git: &Git) -> Result<Option<String>> {
-    Ok(read_file_config(&git.root().join(CONFIG_FILE))?.and_then(|f| f.docs.public_branch))
+/// 公開ブランチを決める: 人ごとの設定 → 共通の設定 → origin/HEAD → main。
+/// 設定の値は前後の空白を除き、空なら無いものとして自動判定に進む（人ごとの値が空なら、共通の値があっても使わない）。
+/// `Config::load` と init が使う。
+pub(crate) fn resolve_public_branch(
+    git: &Git,
+    local: Option<&str>,
+    shared: Option<&str>,
+) -> (String, PublicBranchFrom) {
+    let configured = match (local, shared) {
+        (Some(b), _) => Some((b, PublicBranchFrom::LocalConfig)),
+        (None, Some(b)) => Some((b, PublicBranchFrom::SharedConfig)),
+        (None, None) => None,
+    };
+    if let Some((b, from)) = configured
+        && !b.trim().is_empty()
+    {
+        return (b.trim().to_string(), from);
+    }
+    match origin_head_branch(git) {
+        Some(b) => (b, PublicBranchFrom::OriginHead),
+        None => (DEFAULT_PUBLIC_BRANCH.to_string(), PublicBranchFrom::Default),
+    }
 }
 
 /// ローカルの公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
@@ -284,9 +333,12 @@ impl Config {
         } else {
             CONFIG_FILE
         };
+        let (public_branch, public_branch_from) = resolve_public_branch(
+            &git,
+            local.docs.public_branch.as_deref(),
+            shared.docs.public_branch.as_deref(),
+        );
         let file = local.or(shared);
-
-        let public_branch = resolve_public_branch(&git, file.docs.public_branch.as_deref());
 
         let configured: Vec<String> = file
             .docs
@@ -308,6 +360,7 @@ impl Config {
             docs_dirs: configured.clone(),
             docs_dir_source: "default",
             public_branch,
+            public_branch_from,
             user: file
                 .user
                 .name
@@ -409,6 +462,33 @@ mod tests {
             docs_dir: docs_dir.map(str::to_string),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn public_branch_reports_where_it_came_from() {
+        let repo = TestRepo::new();
+        let from = |repo: &TestRepo| {
+            let c = load(repo, None);
+            (c.public_branch, c.public_branch_from)
+        };
+        let write = |name: &str, text: &str| {
+            let p = repo.clone.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        assert_eq!(from(&repo), ("main".into(), PublicBranchFrom::OriginHead));
+        git(&repo.clone, &["remote", "set-head", "origin", "-d"]);
+        assert_eq!(from(&repo), ("main".into(), PublicBranchFrom::Default));
+        write(CONFIG_FILE, "[docs]\npublic_branch = \" shared \"\n");
+        assert_eq!(
+            from(&repo),
+            ("shared".into(), PublicBranchFrom::SharedConfig)
+        );
+        write(LOCAL_CONFIG_FILE, "[docs]\npublic_branch = \"mine\"\n");
+        assert_eq!(from(&repo), ("mine".into(), PublicBranchFrom::LocalConfig));
+        // 人ごとの値が空なら、共通の値があっても使わず自動判定に進む
+        write(LOCAL_CONFIG_FILE, "[docs]\npublic_branch = \" \"\n");
+        assert_eq!(from(&repo), ("main".into(), PublicBranchFrom::Default));
     }
 
     /// 全文字で、`escape_hidden` と `char::escape_debug` の違いが 2 種類だけ（結合文字 Mn・Me をそのまま
@@ -732,6 +812,108 @@ mod tests {
             "a#b",
         ] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, dir);
+        }
+    }
+
+    /// 文書フォルダが git の拒む名前（空の区切り・`.git` とその別名）か先頭が `.docs-plus` なら、
+    /// 設定の読み込みで断る。`.` で始まるだけのフォルダ（`.github/docs` など）は使える
+    #[test]
+    fn rejects_docs_dir_git_rejects_or_docs_plus_dir() {
+        const EMPTY: &str = "空のフォルダ名";
+        const OWN: &str = "`.docs-plus`";
+        const ALIAS: &str = "`.git` の別名";
+        let bad = [
+            ("a//b", EMPTY),
+            ("docs///x", EMPTY),
+            ("a//b/", EMPTY),
+            (".git", ALIAS),
+            ("docs/.GIT", ALIAS),
+            (".git.", ALIAS),
+            (".git /x", ALIAS),
+            (".docs-plus", OWN),
+            (".DOCS-PLUS/x", OWN),
+            ("git~1", ALIAS),
+            ("GIT~1", ALIAS),
+            ("docs/git~1", ALIAS),
+            ("git~1./x", ALIAS),
+            ("git~1 /x", ALIAS),
+            ("\u{200c}.git", ALIAS),
+            ("docs/\u{feff}.GIT\u{200d}", ALIAS),
+            ("\u{200c}git~1", ALIAS),
+            ("git\u{200c}~1", ALIAS),
+            ("docs/GIT~1\u{feff}", ALIAS),
+        ];
+        for (dir, why) in bad {
+            let shown = escape_hidden(dir);
+            // config.toml の dirs（先頭でなくても断る）
+            let repo = TestRepo::new();
+            let shared = repo.clone.join(CONFIG_FILE);
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(
+                &shared,
+                format!(
+                    "[docs]\ndirs = [\"documents\", {}]\n",
+                    toml::Value::from(dir)
+                ),
+            )
+            .unwrap();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: None,
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(
+                e.message
+                    .starts_with(&format!("リポジトリの {CONFIG_FILE} の `[docs] dirs`: ")),
+                "{dir:?}: {e}"
+            );
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
+
+            // --docs-dir
+            let repo = TestRepo::new();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(e.message.starts_with("文書フォルダ"), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
+        }
+        // 表示できない文字は、区切りの表示でも見える形にする
+        let repo = TestRepo::new();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("docs/\u{200c}.git".into()),
+        })
+        .unwrap_err();
+        assert!(e.message.contains("`\\u{200c}.git`"), "{e}");
+        assert!(!e.message.contains('\u{200c}'), "{e:?}");
+        // 近いが git が受け付ける名前は使える。空（前後の `/` だけ）はリポジトリ全体のまま
+        let repo = TestRepo::new();
+        for dir in [
+            "git~2",
+            "agit~1",
+            "git~1x",
+            "git~1.x",
+            "gitmod~1",
+            "x.git",
+            "docs/ .git",
+            "docs.d/x",
+            "\u{200c}.gitx",
+            "\u{200b}git",
+            ".github/docs",
+            ".docs",
+            "docs/.hidden",
+            "docs/.docs-plus",
+        ] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, dir, "{dir:?}");
+        }
+        for dir in ["", "/", "//"] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, "", "{dir:?}");
         }
     }
 
