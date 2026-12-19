@@ -9,6 +9,12 @@ function loadMermaid(): Promise<Mermaid> {
   return loading;
 }
 
+/**
+ * mermaid.render は描き始めに、渡した id の要素を document から消す。表示中の図と同じ id で
+ * 描き直すと、配色を変えたときに表示中の図が消えるので、描くたびに別の id を使う
+ */
+let renderCount = 0;
+
 const DARK = "(prefers-color-scheme: dark)";
 
 /** OS の配色。変わったら図を描き直すために購読する */
@@ -136,15 +142,16 @@ export default function MermaidDiagram({ source }: { source: string }) {
 
   useEffect(() => {
     let current = true;
+    const renderId = id + "-" + ++renderCount;
     loadMermaid()
       .then(async (mermaid) => {
         mermaid.initialize(themeConfig(dark));
-        const { svg } = await mermaid.render(id, source);
+        const { svg } = await mermaid.render(renderId, source);
         if (current) setRendered({ status: "done", svg });
       })
       .catch((error: unknown) => {
         // 失敗した描画の作業用の要素が body に残ることがあるので片付ける
-        document.getElementById("d" + id)?.remove();
+        document.getElementById("d" + renderId)?.remove();
         if (current) setRendered({ status: "error", message: errorMessage(error) });
       });
     return () => {
