@@ -202,27 +202,12 @@ pub(crate) fn escape_ref_part(s: &str) -> String {
     out.trim_end_matches(".lock").to_string()
 }
 
-/// ref 名の区切り 1 つが、git for Windows の作れない予約名か（最初の `.` より前が
-/// `CON`・`PRN`・`AUX`・`NUL`・`COM1`〜`COM9`・`LPT0`〜`LPT9` のどれか。大文字小文字は問わない）。
-/// git は loose ref をファイルとして作るので、こうした区切りのブランチは Windows では作れず、
-/// ほかの OS で作って push すると Windows のメンバーの fetch が失敗する（#66）。
-/// 範囲は git for Windows が拒む名前に合わせた（`COM0` は拒まれず、`LPT0` は拒まれる）。
-fn is_windows_reserved_part(part: &str) -> bool {
-    let base = part.split('.').next().unwrap_or_default();
-    matches!(
-        base.to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'0'..=b'9']
-    )
-}
-
 /// 区切りが Windows の予約名なら、予約名の部分の直後に `_` を足す（`con` → `con_`、`Aux.Team` → `Aux_.Team`）。
+/// git は loose ref をファイルとして作るので、予約名の区切りのブランチは Windows では作れず、
+/// ほかの OS で作って push すると Windows のメンバーの fetch が失敗する（#66）。判定は文書のパスと同じ
+/// [`paths::is_windows_reserved_part`] を使い、ref 名・ファイル名・文書のパスで範囲をそろえる（#99）。
 fn avoid_windows_reserved(part: &str) -> String {
-    if !is_windows_reserved_part(part) {
+    if !paths::is_windows_reserved_part(part) {
         return part.to_string();
     }
     let (base, rest) = part.split_at(part.find('.').unwrap_or(part.len()));
@@ -2002,44 +1987,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_reserved_parts_are_detected() {
-        for s in [
-            "con",
-            "CON",
-            "Prn",
-            "aux",
-            "nul",
-            "com1",
-            "COM9",
-            "lpt0",
-            "lpt9",
-            "aux.team",
-            "Aux.Team",
-            "nul.v2-abc123",
-        ] {
-            assert!(is_windows_reserved_part(s), "{s}");
-        }
-        // git for Windows は COM0 を拒まない（LPT0 は拒む）
-        for s in [
-            "",
-            "com0",
-            "COM10",
-            "lpt10",
-            "com",
-            "lpt",
-            "conx",
-            "console",
-            "con_",
-            "con-abc123",
-            "aux_.team",
-            "user",
-            ".con",
-        ] {
-            assert!(!is_windows_reserved_part(s), "{s}");
-        }
-    }
-
-    #[test]
     fn avoid_windows_reserved_appends_underscore_after_reserved_base() {
         assert_eq!(avoid_windows_reserved("con"), "con_");
         assert_eq!(avoid_windows_reserved("CON"), "CON_");
@@ -2048,7 +1995,8 @@ mod tests {
         assert_eq!(avoid_windows_reserved("lpt9.a.b"), "lpt9_.a.b");
         assert_eq!(avoid_windows_reserved("con_"), "con_");
         assert_eq!(avoid_windows_reserved("conx"), "conx");
-        assert_eq!(avoid_windows_reserved("com0"), "com0");
+        // COM0 は Microsoft の文書が予約名とするので、文書のパスと同じく避ける（#99）
+        assert_eq!(avoid_windows_reserved("com0"), "com0_");
         assert_eq!(avoid_windows_reserved(""), "");
     }
 
