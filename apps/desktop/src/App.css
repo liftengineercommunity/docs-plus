@@ -857,7 +857,6 @@ mark {
 
 /* 本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする */
 .doc-body .table-scroll {
-  max-width: 100%;
   overflow-x: auto;
 }
 
