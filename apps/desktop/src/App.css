@@ -470,6 +470,14 @@ button {
   touch-action: none;
 }
 
+/* ドラッグ中（Splitter.tsx）は文字を選択させず、境界から外れても列を動かすカーソルのままにする */
+:root[data-resizing],
+:root[data-resizing] * {
+  cursor: col-resize !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .splitter:hover,
 .splitter:focus-visible {
   background: color-mix(in oklab, var(--accent) 40%, transparent);

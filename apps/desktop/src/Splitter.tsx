@@ -46,8 +46,16 @@ export default function Splitter({ container, width, bounds, onChange, onCommit 
   const rendered = () =>
     container.current?.querySelector(".pane-results")?.getBoundingClientRect().width ?? latest.current ?? bounds().min;
 
+  // ドラッグ中はページ全体の文字選択を止める。WebKit はポインタを捕まえていても、ドラッグした先の文字を選択する
+  const setResizing = (on: boolean) => {
+    if (on) document.documentElement.dataset.resizing = "";
+    else delete document.documentElement.dataset.resizing;
+  };
+  useEffect(() => () => setResizing(false), []);
+
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     dragging.current = true;
+    setResizing(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -57,6 +65,7 @@ export default function Splitter({ container, width, bounds, onChange, onCommit 
   const onPointerUp = () => {
     if (!dragging.current) return;
     dragging.current = false;
+    setResizing(false);
     onCommit(latest.current);
   };
   const onKeyDown = (event: KeyboardEvent) => {
