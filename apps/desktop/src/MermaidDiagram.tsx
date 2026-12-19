@@ -201,21 +201,22 @@ export default function MermaidDiagram({ source }: { source: string }) {
   }
 
   return (
-    <figure className="diagram" aria-busy={rendered.status === "loading"}>
-      {/* 横にはみ出したときはキーボードでもスクロールできるよう、面にフォーカスを置ける */}
+    <figure className="diagram" aria-busy={rendered.status === "loading"} aria-labelledby={id + "-kind"}>
+      {/* 横にはみ出したときはキーボードでもスクロールできるよう、面にフォーカスを置ける。
+          role="img" にすると図の中の文字が支援技術から読めなくなるので、svg をそのまま見せる */}
       <div
         ref={canvas}
         className="diagram-canvas"
         data-scrolls={scrolls && !overview ? "" : undefined}
-        role="img"
-        aria-label={kind}
+        role={scrolls && !overview ? "group" : undefined}
+        aria-labelledby={scrolls && !overview ? id + "-kind" : undefined}
         tabIndex={scrolls && !overview ? 0 : undefined}
         {...(rendered.status === "done"
           ? { dangerouslySetInnerHTML: { __html: rendered.svg } }
           : { children: <span className="diagram-placeholder">図を描いています…</span> })}
       />
       <figcaption className="diagram-bar">
-        <span className="diagram-kind">{kind}</span>
+        <span id={id + "-kind"} className="diagram-kind">{kind}</span>
         <span className="diagram-actions">
           {(scrolls || overview) && (
             <button type="button" className="diagram-action" onClick={() => setOverview(!overview)}>
