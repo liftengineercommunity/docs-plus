@@ -592,7 +592,9 @@ impl DocsPlus {
     /// 自分のブランチが変えた文書（公開ブランチとの共通祖先からの差分。文書フォルダと判断ファイル）。
     fn changed_paths(&self, public: &str, tip: &str) -> Result<Vec<String>> {
         let mut args = vec![
-            "diff".to_string(),
+            // 文書フォルダの名前の `[` `]` を glob として読ませない（`Git::changed_paths_since_merge_base` と同じ。#105）
+            "--literal-pathspecs".to_string(),
+            "diff".into(),
             "--name-only".into(),
             "-z".into(),
             "--no-renames".into(),
@@ -2371,6 +2373,24 @@ mod tests {
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn changed_paths_treats_brackets_in_docs_dir_literally() {
+        // `d[1]` を glob として読むと、文書フォルダの外の `d1` も当たる（#105）
+        let repo = TestRepo::new();
+        git(&repo.clone, &["switch", "-q", "-c", "br"]);
+        std::fs::create_dir_all(repo.clone.join("d[1]")).unwrap();
+        std::fs::write(repo.clone.join("d1"), "外のファイル\n").unwrap();
+        std::fs::write(repo.clone.join("d[1]/y.md"), "文書\n").unwrap();
+        git(&repo.clone, &["add", "-A"]);
+        git(&repo.clone, &["commit", "-q", "-m", "br"]);
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("d[1]".into()),
+        })
+        .unwrap();
+        assert_eq!(dp.changed_paths("main", "br").unwrap(), ["d[1]/y.md"]);
     }
 
     fn base_repo() -> TestRepo {
