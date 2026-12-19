@@ -1,7 +1,7 @@
 /* 見た目は姉妹ツール docs-minus にそろえる（色・余白・文字の段階・ライト / ダーク）。
    古い WebKitGTK でも動くよう、light-dark() や CSS の入れ子は使わない */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
 
   /* 余白は 4px 基準、文字は 4 段階（グリッドとリズムを揃える） */
   --space-1: 4px;
@@ -57,33 +57,32 @@
   accent-color: var(--accent);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1b1d21;
-    --bg-sub: #23262b;
-    --bg-selected: #233554;
-    --border: #3a3e45;
-    --text: #d9dce1;
-    --text-strong: #f4f5f7;
-    --text-sub: #a1a7b0;
-    --text-faint: #8a9099;
-    --accent: #7fb0ff;
-    --mark-bg: #6b5a12;
-    --mark-text: #fff6d0;
-    --chip-bg: #2f3339;
-    --stale-bg: #4a3212;
-    --stale-text: #ffd6a3;
-    --issue-bg: #4d1f1f;
-    --issue-text: #ffc4c4;
-    /* 黒い地に既定の配色の図を置くと、線と文字が沈む。面より明るいノードと、明るい線で描く */
-    --diagram-node: #30343b;
-    --diagram-border: #7d848f;
-    --diagram-line: #a1a7b0;
-    --diagram-text: #e6e8eb;
-    --diagram-group: #1e2125;
-    --diagram-note: #4a4015;
-    --diagram-note-border: #a89140;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1b1d21;
+  --bg-sub: #23262b;
+  --bg-selected: #233554;
+  --border: #3a3e45;
+  --text: #d9dce1;
+  --text-strong: #f4f5f7;
+  --text-sub: #a1a7b0;
+  --text-faint: #8a9099;
+  --accent: #7fb0ff;
+  --mark-bg: #6b5a12;
+  --mark-text: #fff6d0;
+  --chip-bg: #2f3339;
+  --stale-bg: #4a3212;
+  --stale-text: #ffd6a3;
+  --issue-bg: #4d1f1f;
+  --issue-text: #ffc4c4;
+  /* 黒い地に既定の配色の図を置くと、線と文字が沈む。面より明るいノードと、明るい線で描く */
+  --diagram-node: #30343b;
+  --diagram-border: #7d848f;
+  --diagram-line: #a1a7b0;
+  --diagram-text: #e6e8eb;
+  --diagram-group: #1e2125;
+  --diagram-note: #4a4015;
+  --diagram-note-border: #a89140;
 }
 
 *,
@@ -227,51 +226,6 @@ button {
 
 /* ---- 気にかけること（要判断・点検待ち・整理候補） ----
    色は件数があるときだけ付ける。要判断は人間の判断待ちなので一番強く（強調） */
-
-.attention-nav {
-  /* 狭いウィンドウではボタンごと次の行に送る。ボタンを縮めてラベルを途中で切らない */
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.attention-button {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-1);
-  padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg);
-  font-size: var(--font-xs);
-  color: var(--text-sub);
-  white-space: nowrap;
-}
-
-.attention-count {
-  font-weight: 700;
-}
-
-.attention-button.is-urgent {
-  border-color: currentColor;
-  background: var(--issue-bg);
-  color: var(--issue-text);
-}
-
-.attention-button.is-some {
-  border-color: currentColor;
-  background: var(--stale-bg);
-  color: var(--stale-text);
-}
-
-.attention-button:hover {
-  border-color: var(--accent);
-}
-
-.attention-button[aria-pressed="true"] {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
 
 .attention-head {
   display: flex;
@@ -441,21 +395,6 @@ button {
 
 /* ---- 左右の欄 ---- */
 
-.panes {
-  display: grid;
-  grid-template-columns: minmax(18rem, 2fr) 3fr;
-  min-height: 0;
-}
-
-.pane {
-  overflow-y: auto;
-  min-height: 0;
-}
-
-.pane-results {
-  border-right: 1px solid var(--border);
-}
-
 .placeholder {
   padding: var(--space-8) var(--space-6);
   color: var(--text-sub);
@@ -468,10 +407,6 @@ button {
 .hint {
   font-size: var(--font-xs);
   color: var(--text-sub);
-}
-
-.panes {
-  flex: 1;
 }
 
 .open-by-path {
@@ -1123,20 +1058,6 @@ mark {
 
 /* ---- ⌘/Ctrl + + で、選んでいるペインだけにする（もう一方は畳むだけで、中身と位置は残す） ---- */
 
-.panes[data-max] {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-}
-
-.panes[data-max="results"] > .pane-doc,
-.panes[data-max="doc"] > .pane-results {
-  display: none;
-}
-
-.panes[data-max] > .pane {
-  border: none;
-}
-
 /* 最大化と戻すときに、ペインが伸び縮みして見えるようにする（View Transitions のある環境だけ） */
 .pane-results {
   view-transition-name: pane-results;
@@ -1169,16 +1090,4 @@ mark {
 
 .zoom-reset:hover {
   border-color: var(--accent);
-}
-
-@media (max-width: 760px) {
-  .panes {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr 1fr;
-  }
-
-  .pane-results {
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-  }
 }
