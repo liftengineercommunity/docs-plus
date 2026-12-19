@@ -30,6 +30,8 @@ make build            # target/debug/docs-plus
 make release          # target/release/docs-plus
 ```
 
+Windowsでは、Rust/Cargoが使える開発環境でルートの `build.bat` を実行すると、上の `make release` と同じCLI版のリリースビルドが行われます。通常の利用者はREADMEのインストール手順を使ってください。
+
 ## 使い方（人間）
 
 リポジトリの中で実行します（`--repo` で別のリポジトリも指定できます）。

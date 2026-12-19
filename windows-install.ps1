@@ -2,7 +2,8 @@
 # DOCS_PLUS_BASE_URL and -InstallDir can be used to test a different distribution.
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\docs-plus')
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\docs-plus'),
+    [switch]$SkipPathUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +76,16 @@ try {
     Copy-Item -LiteralPath (Join-Path $cliDir 'docs-plus.exe') -Destination $payload
     Copy-Item -LiteralPath (Join-Path $appDir 'docs-plus-desktop.exe') -Destination $payload
     Copy-Item -LiteralPath (Join-Path $cliDir 'LICENSE') -Destination $payload
+    $launcher = @"
+@echo off
+setlocal
+if "%~1"=="" (
+    start "" "%~dp0docs-plus-desktop.exe" --repo "%CD%"
+) else (
+    start "" "%~dp0docs-plus-desktop.exe" --repo "%~1"
+)
+"@
+    [System.IO.File]::WriteAllText((Join-Path $payload 'docs-plus-app.cmd'), $launcher, [System.Text.Encoding]::ASCII)
     $null = New-Item -ItemType File -Path (Join-Path $payload '.docs-plus-installed')
 
     if (Test-Path -LiteralPath $InstallDir) {
@@ -90,8 +101,23 @@ try {
         throw
     }
 
+    if (-not $SkipPathUpdate) {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $alreadyOnPath = @($userPath -split ';' | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\') -ieq $InstallDir.TrimEnd('\')
+        }).Count -gt 0
+        try {
+            if (-not $alreadyOnPath) {
+                $newPath = if ($userPath) { "$InstallDir;$userPath" } else { $InstallDir }
+                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+            }
+            Write-Host 'Open a new PowerShell window to use docs-plus and docs-plus-app.'
+        } catch {
+            Write-Warning "Could not update PATH. Run the commands directly from $InstallDir."
+        }
+    }
     Write-Host "docs+ is installed in $InstallDir"
-    Write-Host 'Run docs-plus-desktop.exe --repo <path> to open a repository.'
+    Write-Host 'Run docs-plus-app from your Git repository to open the desktop app.'
 } finally {
     # Preserve the previous installation if a failed rollback still needs it.
     if ((Test-Path -LiteralPath $backup) -and -not $installed) {
