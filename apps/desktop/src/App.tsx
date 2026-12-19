@@ -4,6 +4,8 @@ import {
   searchDocuments, setDocumentStar,
 } from "./api";
 import type { Facets, Filters, Repository, ReviewDocument, Sort, StarredDoc } from "./api";
+import AttentionNavigation from "./AttentionNavigation";
+import type { AttentionItem, AttentionView } from "./AttentionNavigation";
 import AuditView from "./AuditView";
 import BranchView from "./BranchView";
 import ConflictView from "./ConflictView";
@@ -20,7 +22,7 @@ import type { RequestState } from "./useRequest";
 import "./App.css";
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
-type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
+type ListView = "results" | AttentionView;
 
 export default function App() {
   const [startup, setStartup] = useState<RequestState<Repository>>({ status: "loading" });
@@ -175,6 +177,37 @@ export default function App() {
   const reviewCount = review.status === "success" ? review.data.length : undefined;
   const showResults = () => setListView("results");
   const starCount = stars.status === "success" ? stars.data.length : undefined;
+  const attentionItems: AttentionItem[] = [
+    {
+      view: "conflicts",
+      label: "要判断",
+      count: conflicts.length,
+      tone: conflicts.length > 0 ? "urgent" : undefined,
+    },
+    {
+      view: "review",
+      label: "確認が要る文書",
+      count: reviewCount ?? (review.status === "error" ? "!" : "…"),
+      tone: reviewCount ? "some" : undefined,
+    },
+    {
+      view: "stars",
+      label: "☆ スター",
+      count: starCount ?? (stars.status === "error" ? "!" : "…"),
+    },
+    {
+      view: "branches",
+      label: "自分のブランチ",
+      count: repository?.status.my_branches.branches.length ?? 0,
+    },
+    { view: "audit", label: "監査" },
+    {
+      view: "sync",
+      label: "取り込み",
+      count: incomingCommits ?? "?",
+      tone: incomingCommits ? "some" : undefined,
+    },
+  ];
   const starredPaths = useMemo(
     () => new Set(stars.status === "success" ? stars.data.map((star) => star.path) : []),
     [stars],
@@ -193,60 +226,7 @@ export default function App() {
         {repository && (
           <>
             <StatusLine status={repository.status} asOf={repository.asOf} />
-            <nav className="attention-nav" aria-label="気にかけること">
-              <button
-                type="button"
-                className={"attention-button" + (conflicts.length > 0 ? " is-urgent" : "")}
-                aria-pressed={listView === "conflicts"}
-                onClick={() => toggleList("conflicts")}
-              >
-                要判断 <span className="attention-count">{conflicts.length}</span>
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (reviewCount ? " is-some" : "")}
-                aria-pressed={listView === "review"}
-                onClick={() => toggleList("review")}
-              >
-                確認が要る文書{" "}
-                <span className="attention-count">
-                  {reviewCount ?? (review.status === "error" ? "!" : "…")}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "stars"}
-                onClick={() => toggleList("stars")}
-              >
-                ☆ スター{" "}
-                <span className="attention-count">{starCount ?? (stars.status === "error" ? "!" : "…")}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "branches"}
-                onClick={() => toggleList("branches")}
-              >
-                自分のブランチ <span className="attention-count">{repository.status.my_branches.branches.length}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "audit"}
-                onClick={() => toggleList("audit")}
-              >
-                監査
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (incomingCommits ? " is-some" : "")}
-                aria-pressed={listView === "sync"}
-                onClick={() => toggleList("sync")}
-              >
-                取り込み <span className="attention-count">{incomingCommits ?? "?"}</span>
-              </button>
-            </nav>
+            <AttentionNavigation items={attentionItems} activeView={listView} onSelect={toggleList} />
             {zoom.maximized && (
               <p className="zoom-status" role="status">
                 {PANE_LABEL[zoom.maximized]}を最大化

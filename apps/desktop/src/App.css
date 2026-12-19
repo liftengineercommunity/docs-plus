@@ -273,6 +273,86 @@ button {
   outline-offset: 1px;
 }
 
+/* A/B UI 案: A はメニュー集約、B は要判断と取り込みを常時表示する */
+.proposal-nav {
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+.proposal-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-sub);
+}
+
+.proposal-switch button {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 2px var(--space-2);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.proposal-switch button[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.proposal-switch button:hover {
+  color: var(--accent);
+}
+
+.proposal-menu {
+  position: relative;
+}
+
+.proposal-menu-trigger {
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.proposal-menu-icon {
+  font-size: var(--font-md);
+  line-height: 1;
+}
+
+.proposal-menu-badge {
+  font-weight: 600;
+}
+
+.proposal-menu-panel {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + var(--space-2));
+  z-index: 20;
+  display: grid;
+  gap: var(--space-1);
+  width: min(17rem, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100dvh - 10rem);
+  overflow-y: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+}
+
+.proposal-menu-panel .attention-button {
+  justify-content: space-between;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  white-space: normal;
+}
+
 .attention-head {
   display: flex;
   flex-direction: column;
