@@ -156,7 +156,7 @@ struct RawTreeEntry {
 /// OS を問わず `hasDotgit` とし、受け取る側が fsck していると push が断られ、macOS では取り出せないため）。
 /// 見えない文字を消した後で NTFS の判定もするので、git が `.git` とみなす名前より少し広く断る
 /// （`git\u{200c}~1`・`.git\u{200c}.` なども断る。断りすぎる向きで壊れるものは無い）。
-fn is_dotgit_name(part: &str) -> bool {
+pub(crate) fn is_dotgit_name(part: &str) -> bool {
     let visible: String = part
         .chars()
         .filter(|c| {
