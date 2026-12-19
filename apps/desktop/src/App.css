@@ -444,7 +444,16 @@ button {
 .panes {
   display: grid;
   grid-template-columns: minmax(18rem, 2fr) 3fr;
+  grid-template-areas: "results doc";
   min-height: 0;
+}
+
+.pane-results {
+  grid-area: results;
+}
+
+.pane-doc {
+  grid-area: doc;
 }
 
 .pane {
@@ -1128,6 +1137,14 @@ mark {
   grid-template-rows: minmax(0, 1fr);
 }
 
+.panes[data-max="results"] {
+  grid-template-areas: "results";
+}
+
+.panes[data-max="doc"] {
+  grid-template-areas: "doc";
+}
+
 .panes[data-max="results"] > .pane-doc,
 .panes[data-max="doc"] > .pane-results {
   display: none;
@@ -1175,6 +1192,7 @@ mark {
   .panes {
     grid-template-columns: 1fr;
     grid-template-rows: 1fr 1fr;
+    grid-template-areas: "results" "doc";
   }
 
   .pane-results {
