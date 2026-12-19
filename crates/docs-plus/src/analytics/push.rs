@@ -1420,8 +1420,8 @@ mod push_tests {
             ("Aux.Team", "Aux_.Team.json"),
             ("com1", "com1_.json"),
             ("NUL", "NUL_.json"),
-            // `com0` は git for Windows も通すので、そのまま
-            ("com0", "com0.json"),
+            // `com0` も文書のパスと同じく予約名として避ける（#99）
+            ("com0", "com0_.json"),
         ] {
             let repo = repo();
             git(&repo.clone, &["config", "user.name", name]);
