@@ -24,6 +24,26 @@ import "./App.css";
 /** 一覧と文書に最低限残す幅。App.css の .panes の clamp と同じ値 */
 const MIN_RESULTS = 288;
 const MIN_DOC = 360;
+const RESULTS_WIDTH_KEY = "results-width";
+
+/** 前に変えた一覧の幅。変えていなければ null（CSS の既定の幅） */
+function savedResultsWidth(): number | null {
+  try {
+    const value = Number(localStorage.getItem(RESULTS_WIDTH_KEY));
+    return value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveResultsWidth(width: number | null) {
+  try {
+    if (width === null) localStorage.removeItem(RESULTS_WIDTH_KEY);
+    else localStorage.setItem(RESULTS_WIDTH_KEY, String(width));
+  } catch {
+    // 保存できなくても、いま開いている間は変えた幅で表示を続ける
+  }
+}
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
 type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
@@ -56,7 +76,7 @@ export default function App() {
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
   const panes = useRef<HTMLDivElement>(null);
-  const [resultsWidth, setResultsWidth] = useState<number | null>(null);
+  const [resultsWidth, setResultsWidth] = useState(savedResultsWidth);
 
   // 古い応答で新しい結果を上書きしないための連番
   const statusSeq = useRef(0);
@@ -401,7 +421,7 @@ export default function App() {
               max: Math.max(MIN_RESULTS, (panes.current?.getBoundingClientRect().width ?? 0) - MIN_DOC),
             })}
             onChange={setResultsWidth}
-            onCommit={() => {}}
+            onCommit={saveResultsWidth}
           />
           <section
             className="pane pane-doc"
