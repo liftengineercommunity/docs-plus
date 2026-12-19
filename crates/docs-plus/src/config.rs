@@ -232,6 +232,8 @@ pub(crate) fn origin_head_target(git: &Git) -> Option<String> {
 /// origin/HEAD が指すブランチ。指す先の `origin/<ブランチ>` が無い（GitHub で既定のブランチの名前を
 /// 変えて `fetch --prune` したあとなど、origin/HEAD が残る）ときは None にする。
 /// 消えた名前を公開ブランチにすると、どのコマンドも origin に無いブランチを探して止まる。
+/// ただし消えた名前が既定の名前（`DEFAULT_PUBLIC_BRANCH`）と同じときは、既定にしても同じ名前になる。
+/// その場合は init が、origin/HEAD を直す手順を案内する。
 /// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
 pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
     origin_head_target(git).filter(|b| {
