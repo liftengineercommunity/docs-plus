@@ -39,7 +39,7 @@
   --issue-bg: #fde2e2;
   --issue-text: #9b1c1c;
   /* Mermaid の図。面（--bg-sub）の上にノードを一段浮かせ、まとまりは一段沈める（図と地）。
-     枠と線は面に対して 3:1 以上。強調はノートの黄だけにして、色を増やさない */
+     枠と線は面に対して 3:1 以上（ノートの枠はノートの地に対しても）。強調はノートの黄だけにして、色を増やさない */
   --diagram-surface: #f5f6f8;
   --diagram-node: #ffffff;
   --diagram-border: #80868f;
@@ -47,7 +47,7 @@
   --diagram-text: #1d1f23;
   --diagram-group: #eceef2;
   --diagram-note: #fff6cc;
-  --diagram-note-border: #b89b2a;
+  --diagram-note-border: #a08420;
 
   font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", sans-serif;
   font-size: var(--font-sm);
