@@ -228,14 +228,15 @@ button {
 /* ---- 気にかけること（要判断・点検待ち・整理候補） ----
    色は件数があるときだけ付ける。要判断は人間の判断待ちなので一番強く（強調） */
 
-.attention-nav {
-  /* 狭いウィンドウではボタンごと次の行に送る。ボタンを縮めてラベルを途中で切らない */
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
+/* ヘッダーのメニュー（AttentionMenu.tsx）。一覧への入口を 1 つのボタンにまとめ、機能が増えてもヘッダーを
+   広げない。対応が要るものだけ、閉じたままのボタンに同じ色の印で出す（類同） */
+.menu {
+  position: relative;
+  /* 狭いウィンドウで次の行に送られても右端に置く。メニューは右端をそろえて左へ開くので、左端に来るとはみ出す */
+  margin-left: auto;
 }
 
-.attention-button {
+.menu-trigger {
   display: inline-flex;
   align-items: baseline;
   gap: var(--space-1);
@@ -248,29 +249,91 @@ button {
   white-space: nowrap;
 }
 
-.attention-count {
+.menu-trigger:hover,
+.menu-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+}
+
+.menu-current {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.menu-badge {
+  margin-left: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 1px solid currentColor;
+  border-radius: 999px;
   font-weight: 700;
 }
 
-.attention-button.is-urgent {
-  border-color: currentColor;
+.menu-badge.is-urgent,
+.menu-item.is-urgent {
   background: var(--issue-bg);
   color: var(--issue-text);
 }
 
-.attention-button.is-some {
-  border-color: currentColor;
+.menu-badge.is-some,
+.menu-item.is-some {
   background: var(--stale-bg);
   color: var(--stale-text);
 }
 
-.attention-button:hover {
-  border-color: var(--accent);
+/* 一覧の上に重ねる。ヘッダーの右端のボタンから開くので、右端をそろえて左へ伸ばす */
+.menu-list {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  min-width: 14rem;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.16);
 }
 
-.attention-button[aria-pressed="true"] {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+.menu-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  border-radius: calc(var(--radius) - 2px);
+  background: none;
+  font-size: var(--font-sm);
+  color: var(--text);
+  text-align: left;
+}
+
+/* 選んでいる一覧に印を付ける。印の幅は常にとって、名前の位置をそろえる */
+.menu-item::before {
+  content: "";
+  flex: none;
+  width: 1em;
+}
+
+.menu-item[aria-checked="true"]::before {
+  /* 代替テキストの書き方（/ ""）を知らない WebKit 向けに、先に印だけ書いておく */
+  content: "✓";
+  content: "✓" / "";
+}
+
+.menu-item-label {
+  flex: 1;
+}
+
+.menu-item-count {
+  font-weight: 700;
+}
+
+/* 指した項目にはフォーカスが移る（AttentionMenu.tsx）ので、:hover には付けない。付けると、指したまま
+   ↑↓ で動かしたときに 2 つの項目に枠が出る */
+.menu-item:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .attention-head {
