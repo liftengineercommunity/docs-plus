@@ -18,6 +18,8 @@ import Splitter from "./Splitter";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
 import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
+import { THEMES, useTheme } from "./theme";
+import type { Theme } from "./theme";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
@@ -219,29 +221,32 @@ export default function App() {
         {repository && (
           <>
             <StatusLine status={repository.status} asOf={repository.asOf} />
-            <AttentionMenu
-              current={listView}
-              onSelect={setListView}
-              items={[
-                { view: "results", label: query ? "検索結果" : "文書の一覧" },
-                {
-                  view: "conflicts", label: "要判断", count: conflicts.length,
-                  ...(conflicts.length > 0 && { tone: "urgent", badge: "要判断" }),
-                },
-                {
-                  view: "review", label: "確認が要る文書",
-                  count: reviewCount ?? (review.status === "error" ? "!" : "…"),
-                  ...(reviewCount && { tone: "some", badge: "要確認" }),
-                },
-                { view: "stars", label: "☆ スター", count: starCount ?? (stars.status === "error" ? "!" : "…") },
-                { view: "branches", label: "自分のブランチ", count: repository.status.my_branches.branches.length },
-                { view: "audit", label: "監査" },
-                {
-                  view: "sync", label: "取り込み", count: incomingCommits ?? "?",
-                  ...(incomingCommits && { tone: "some", badge: "取り込み" }),
-                },
-              ]}
-            />
+            <div className="header-controls">
+              <ThemeSelect />
+              <AttentionMenu
+                current={listView}
+                onSelect={setListView}
+                items={[
+                  { view: "results", label: query ? "検索結果" : "文書の一覧" },
+                  {
+                    view: "conflicts", label: "要判断", count: conflicts.length,
+                    ...(conflicts.length > 0 && { tone: "urgent", badge: "要判断" }),
+                  },
+                  {
+                    view: "review", label: "確認が要る文書",
+                    count: reviewCount ?? (review.status === "error" ? "!" : "…"),
+                    ...(reviewCount && { tone: "some", badge: "要確認" }),
+                  },
+                  { view: "stars", label: "☆ スター", count: starCount ?? (stars.status === "error" ? "!" : "…") },
+                  { view: "branches", label: "自分のブランチ", count: repository.status.my_branches.branches.length },
+                  { view: "audit", label: "監査" },
+                  {
+                    view: "sync", label: "取り込み", count: incomingCommits ?? "?",
+                    ...(incomingCommits && { tone: "some", badge: "取り込み" }),
+                  },
+                ]}
+              />
+            </div>
             {zoom.maximized && (
               <p className="zoom-status" role="status">
                 {PANE_LABEL[zoom.maximized]}を最大化
@@ -385,7 +390,8 @@ export default function App() {
             width={resultsWidth}
             bounds={() => ({
               min: MIN_RESULTS,
-              max: Math.max(MIN_RESULTS, (panes.current?.getBoundingClientRect().width ?? 0) - MIN_DOC),
+              // 広いウィンドウで左右に付く線は含めない（CSS の clamp の 100% とそろえる）
+              max: Math.max(MIN_RESULTS, (panes.current?.clientWidth ?? 0) - MIN_DOC),
             })}
             onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
             onCommit={(width) => {
@@ -412,5 +418,18 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+/** 配色の選択（システム・ライト・ダーク） */
+function ThemeSelect() {
+  const [theme, setTheme] = useTheme();
+  return (
+    <label className="theme-select">
+      <span aria-hidden="true">◐</span>
+      <select aria-label="配色" value={theme} onChange={(event) => setTheme(event.currentTarget.value as Theme)}>
+        {THEMES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>
   );
 }

@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { Mermaid, MermaidConfig } from "mermaid";
+import { useDarkScheme } from "./theme";
 import { errorMessage } from "./useRequest";
 
 /**
@@ -23,20 +24,6 @@ function loadMermaid(): Promise<Mermaid> {
  * 描き直すと、配色を変えたときに表示中の図が消えるので、描くたびに別の id を使う
  */
 let renderCount = 0;
-
-const DARK = "(prefers-color-scheme: dark)";
-
-/** OS の配色。変わったら図を描き直すために購読する */
-function useDarkScheme(): boolean {
-  const [dark, setDark] = useState(() => matchMedia(DARK).matches);
-  useEffect(() => {
-    const query = matchMedia(DARK);
-    const update = () => setDark(query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return dark;
-}
 
 /** 図の配色は App.css の --diagram-* から作る。色を CSS の 1 か所で決めるため */
 function themeConfig(dark: boolean): MermaidConfig {

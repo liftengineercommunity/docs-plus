@@ -63,7 +63,7 @@ export default function Splitter({ container, width, bounds, onDrag, onCommit }:
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     if (!drag.current || !container.current) return;
-    const next = clamp(event.clientX - container.current.getBoundingClientRect().left);
+    const next = clamp(event.clientX - container.current.getBoundingClientRect().left - container.current.clientLeft);
     drag.current.width = next;
     onDrag(next);
   };
