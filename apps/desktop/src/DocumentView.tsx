@@ -29,7 +29,7 @@ export default function DocumentView({ path, fromQuery, openDocument, back, star
   const result = response.status === "success" ? response.data : undefined;
   const doc = result?.docs[0];
 
-  if (!path) return <OpenByPath openDocument={openDocument} />;
+  if (!path) return <div className="placeholder">結果から文書を選ぶと、ここに本文を表示します。</div>;
   return (
     <section aria-label="文書詳細">
       {response.status === "loading" && <div className="placeholder" role="status">読み込み中…</div>}
@@ -53,27 +53,6 @@ function Failure({ path, message, back }: { path: string; message: string; back?
       <BackButton back={back} />
       <p>文書を開けませんでした: {path}</p>
       <p className="hint">{message}</p>
-    </div>
-  );
-}
-
-/** まだ何も開いていないときの案内。パスを直接入れて開くこともできる */
-function OpenByPath({ openDocument }: { openDocument: OpenDocument }) {
-  const [text, setText] = useState("");
-  return (
-    <div className="placeholder">
-      <p>結果から文書を選ぶと、ここに本文を表示します。</p>
-      <form className="open-by-path" onSubmit={(event) => {
-        event.preventDefault();
-        if (text.trim()) openDocument(text.trim());
-      }}>
-        <label htmlFor="doc-path" className="hint">文書フォルダ内のパスで開く</label>
-        <div className="search-row">
-          <input id="doc-path" required placeholder="例 guide/intro.md" value={text}
-            onChange={(event) => setText(event.currentTarget.value)} />
-          <button type="submit" disabled={!text.trim()}>開く</button>
-        </div>
-      </form>
     </div>
   );
 }

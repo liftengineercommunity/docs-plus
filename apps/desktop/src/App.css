@@ -642,15 +642,6 @@ button {
   flex: 1;
 }
 
-.open-by-path {
-  margin-top: var(--space-6);
-}
-
-.open-by-path label {
-  display: block;
-  margin-bottom: var(--space-1);
-}
-
 /* ---- 検索結果 ---- */
 
 .result-count {
