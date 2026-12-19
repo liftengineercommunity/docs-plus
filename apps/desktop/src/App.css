@@ -442,8 +442,11 @@ button {
 /* ---- 左右の欄 ---- */
 
 .panes {
+  /* 一覧の幅。境界をドラッグすると、App.tsx が変えた幅（px）で上書きする */
+  --results-w: 40%;
   display: grid;
-  grid-template-columns: minmax(18rem, 2fr) 3fr;
+  /* 変えた幅がウィンドウより広くても、一覧に 288px・文書に 360px は残す（App.tsx の MIN_RESULTS・MIN_DOC） */
+  grid-template-columns: clamp(288px, var(--results-w), calc(100% - 360px)) minmax(0, 1fr);
   grid-template-areas: "results doc";
   min-height: 0;
 }
@@ -454,6 +457,23 @@ button {
 
 .pane-doc {
   grid-area: doc;
+}
+
+/* 一覧と文書の境界。一覧の右端に重ねて置き、つかみやすいよう境界の線より少し広くとる */
+.splitter {
+  grid-area: results;
+  justify-self: end;
+  z-index: 2;
+  width: 7px;
+  margin-right: -4px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.splitter:hover,
+.splitter:focus-visible {
+  background: color-mix(in oklab, var(--accent) 40%, transparent);
+  outline: none;
 }
 
 .pane {
@@ -1145,6 +1165,7 @@ mark {
   grid-template-areas: "doc";
 }
 
+.panes[data-max] > .splitter,
 .panes[data-max="results"] > .pane-doc,
 .panes[data-max="doc"] > .pane-results {
   display: none;
@@ -1193,6 +1214,10 @@ mark {
     grid-template-columns: 1fr;
     grid-template-rows: 1fr 1fr;
     grid-template-areas: "results" "doc";
+  }
+
+  .splitter {
+    display: none;
   }
 
   .pane-results {
