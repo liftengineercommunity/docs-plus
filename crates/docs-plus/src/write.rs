@@ -3435,6 +3435,51 @@ mod tests {
         }
     }
 
+    /// `.` で始まるフォルダ（`.github/docs`）が文書フォルダでも、設定を読めて、その中の文書を読め、delete できる
+    #[test]
+    fn dot_prefixed_docs_dir_can_read_and_delete() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                ".github/docs/ops/oncall.md",
+                &doc("当番の手順", "ops", "夜間の当番", "夜間は電話する"),
+            )],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some(".github/docs".into()),
+        })
+        .unwrap();
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let (got, _) = dp
+            .get(&crate::docs::GetParams {
+                paths: vec!["ops/oncall.md".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(got.docs.len(), 1, "{got:#?}");
+
+        let args = |check_token, review| DeleteArgs {
+            path: "ops/oncall.md".into(),
+            base: blob.clone(),
+            reason: Some("消す".into()),
+            check_token,
+            review,
+            ..Default::default()
+        };
+        let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+        let r = written(first, |t, v| dp.delete_doc(args(t, v)).unwrap());
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, ".github/docs/ops/oncall.md").is_none());
+    }
+
     /// 文書フォルダがリポジトリのルートのとき、git が `.git` とみなす名前（`git~1`）のフォルダの文書が
     /// ほかの手段で main に入っていても、関係の無い文書の add・delete と、その文書の delete ができる。
     /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（Windows で使えない名前と同じ仕組み）。
