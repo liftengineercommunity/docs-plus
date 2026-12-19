@@ -13,10 +13,11 @@
 
   /* 画面の中身の最大幅。広いウィンドウでは中央にまとめ、左端の一覧と右端のメニュー・文書のあいだを
      視線が行き来しないようにする。一覧（2）と文書（3）の比で、文書の幅が本文の幅（--measure と
-     .doc の余白で 784px）に届くところで止める */
+     .doc の余白で 784px）に届くところで止める。
+     変えるときは、.panes に線を引く @media (min-width: 1281px) もそろえる */
   --app-max: 1280px;
   /* 端まで続ける帯（ヘッダー・検索条件など）の左右の余白。中身だけを --app-max の中に寄せる。
-     100% は帯の幅（ウィンドウの幅）。使う側で余白の基本の値を足す */
+     100% は使う要素の親の幅なので、.app の直下の帯にだけ使う。使う側で余白の基本の値を足す */
   --app-inset: max(0px, calc((100% - var(--app-max)) / 2));
   --font-xs: 12px;
   --font-sm: 14px;
@@ -209,7 +210,12 @@ button {
 }
 
 .banner {
-  padding: var(--space-2) calc(var(--app-inset) + var(--space-4)) 0;
+  padding: var(--space-2) var(--space-4) 0;
+}
+
+/* 帯と同じ幅に寄せるのは、ペインの外に出すときだけ（.app > .placeholder と同じ理由） */
+.app > .banner {
+  padding-inline: calc(var(--app-inset) + var(--space-4));
 }
 
 .attention-item .chip {
@@ -486,7 +492,8 @@ button {
   margin: 0 auto;
 }
 
-/* 中央にまとめたときだけ、ペインの左右の端に線を引いて、ウィンドウの地との境を見せる */
+/* 中央にまとめたときだけ、ペインの左右の端に線を引いて、ウィンドウの地との境を見せる。
+   1281px は --app-max + 1px（メディアクエリでは変数を使えない）。変えるときは --app-max とそろえる */
 @media (min-width: 1281px) {
   .panes {
     border-inline: 1px solid var(--border);
@@ -503,8 +510,14 @@ button {
 }
 
 .placeholder {
-  padding: var(--space-8) calc(var(--app-inset) + var(--space-6));
+  padding: var(--space-8) var(--space-6);
   color: var(--text-sub);
+}
+
+/* ペインの外（起動中・起動の失敗）に出すときだけ、帯と同じ幅に寄せる。ペインの中でも寄せると、
+   最大化でペインが --app-max より広くなったときに、案内文だけ右にずれる */
+.app > .placeholder {
+  padding-inline: calc(var(--app-inset) + var(--space-6));
 }
 
 .placeholder p {
