@@ -739,6 +739,37 @@ mod tests {
         assert_eq!(one_line("bob.json を読めません"), "bob.json を読めません");
     }
 
+    /// 名前を変える前に取った記録は、新しい名前では読まれず、送られない。受け入れた制限なので、
+    /// 案内（`user_push_refusal` の文）が、このことと残っている場所を利用者に伝える
+    #[test]
+    fn records_saved_under_the_old_name_are_not_sent_after_renaming() {
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", "unknown"]);
+        let dp = open(&repo);
+        record(&dp, &["ops/release.md"]);
+        let before = dp.analytics_status_at(NOW);
+        assert_eq!(before.unpushed, None);
+        // 案内は、名前を変えたあとの記録の行き先まで、切れずに出す
+        assert!(
+            before.warnings[0].ends_with(
+                "名前を変える前の記録は、ローカルの docs-plus-analytics ブランチの unknown.json に残りますが、新しい名前では読まれず、送られません）"
+            ),
+            "{before:?}"
+        );
+        let old_file = super::super::store::user_file("unknown");
+
+        git(&repo.clone, &["config", "user.name", "alice"]);
+        let dp = open(&repo);
+        assert_eq!(dp.cfg.user, "alice");
+        assert_eq!(dp.analytics_status_at(NOW).unpushed, Some(0));
+        assert_eq!(push(&dp, NOW), PushOutcome::NothingToPush);
+        let files = git(
+            &repo.clone,
+            &["ls-tree", "--name-only", "docs-plus-analytics"],
+        );
+        assert_eq!(files.trim(), old_file);
+    }
+
     #[test]
     fn json_shape() {
         let repo = repo();
