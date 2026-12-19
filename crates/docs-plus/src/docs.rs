@@ -5,7 +5,6 @@
 //! - `similar` は既存の検索の再利用で作る（SPEC 5.6）。新しい索引は作らない。
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -95,10 +94,7 @@ fn doc_at(cfg: &Config, commit: &str, path: &str) -> Option<Doc> {
         .ok()?
         .remove(&oid)?;
     let content = String::from_utf8_lossy(&bytes);
-    let stem = Path::new(path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
+    let stem = paths::doc_stem(path);
     let parsed = frontmatter::parse(&content, stem);
     Some(Doc {
         path: path.to_string(),
@@ -358,6 +354,20 @@ mod tests {
         assert_eq!(get(&cfg, &idx, &p).unwrap().missing, vec!["ops/oncall.md"]);
         p.git_ref = Some("no-such-ref".into());
         assert!(get(&cfg, &idx, &p).is_err());
+    }
+
+    /// ref の版の文書でも、title が無いときの代わりの名前は Windows で `a:b.md` を `a:b` にする（#75）
+    #[test]
+    fn stem_of_drive_like_name_at_ref_is_the_same_on_every_os() {
+        let (repo, cfg, idx) = setup();
+        let commit = crate::git::testutil::commit_docs_without_worktree(
+            &repo.clone,
+            &[("a:b.md", "本文だけ\n")],
+        );
+        let mut p = params(&["a:b.md"]);
+        p.git_ref = Some(commit);
+        let r = get(&cfg, &idx, &p).unwrap();
+        assert_eq!(r.docs[0].summary.title, "a:b");
     }
 
     #[test]

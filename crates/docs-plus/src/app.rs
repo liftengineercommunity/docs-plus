@@ -93,6 +93,11 @@ pub struct Status {
     pub origin_ahead: Option<crate::sync::OriginAhead>,
     /// push できないことが黙って続かないよう、失敗は理由つきで出す。
     pub analytics: crate::analytics::status::AnalyticsStatus,
+    /// 何度も 0 件だった語（探されているのに書かれていない知識の候補）。複数の人が探していて、人日も下限以上のものを、
+    /// 人日の多い順に上限まで（下限と上限は `signals` の `ZERO_QUERY_*`。全員分と自分のローカルの記録から数える）。
+    /// 無いときと、`[user] analytics = false` のときは出さない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub knowledge_gaps: Vec<crate::analytics::signals::ZeroQuery>,
 }
 
 pub struct DocsPlus {
@@ -194,7 +199,8 @@ impl DocsPlus {
         self.refresh_for_read();
         let idx = self.index()?;
         let r = if self.cfg.analytics {
-            // 自分の記録で順位に倍率を掛ける（記録が無い・読めないときは空の表で、倍率は 1.0）。
+            // 全員分の記録（自分の未 push 分つき）で順位に倍率を掛ける（記録が無い・読めないときは
+            // 読めた分だけの表で、記録の無い文書の倍率は 1.0）。
             let now_ms = crate::state::now_ms();
             let signals = self.ranking_signals(now_ms);
             search::search_with(&idx, p, &signals, now_ms / 1000)
@@ -241,6 +247,10 @@ impl DocsPlus {
         self.refresh_for_read();
         let idx = self.index()?;
         let open_conflicts = self.conflicts.open_conflicts()?;
+        let now_ms = crate::state::now_ms();
+        // 表は 1 回だけ作り、警告（読めなかったもの）も一覧も同じ表から出す
+        let signals = self.ranking_signals(now_ms);
+        let analytics = self.analytics_status_after_ranking(now_ms);
         let status = Status {
             repo: self.cfg.git.root().display().to_string(),
             docs_dir: self.cfg.docs_dir.clone(),
@@ -263,7 +273,8 @@ impl DocsPlus {
             open_conflicts,
             my_branches: self.my_branches()?,
             origin_ahead: self.origin_ahead()?,
-            analytics: self.analytics_status(),
+            analytics,
+            knowledge_gaps: signals.zero_queries(),
         };
         Ok((status, self.as_of(&idx)?))
     }

@@ -18,6 +18,8 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::analytics::WINDOW_DAYS;
+use crate::analytics::signals::{ZERO_QUERY_MAX, ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
 use crate::app::DocsPlus;
 use crate::config::Overrides;
 use crate::conflict::{Conflict, Decision};
@@ -72,7 +74,7 @@ fn destructive() -> ToolAnnotations {
 
 fn tool(
     name: &'static str,
-    description: &'static str,
+    description: impl Into<std::borrow::Cow<'static, str>>,
     schema: Value,
     ann: ToolAnnotations,
 ) -> Tool {
@@ -119,7 +121,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             "search",
-            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも自分の記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。既定の順位の最初のページには、AND では当たらないが同じ検索語で 2 人日以上開かれた文書が also_opened（最大 3 件、概要と query_opens）として別枠で付くことがある（言い換えの補い。通常の結果とは別に扱う）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
+            "全文検索。各文書の概要（path, title, tags, summary, updated_at）と本文の抜粋（excerpt の hit: true が一致箇所）を返す。既定の順位では各ヒットに signals も付く。query_opens は「今回の検索語をすべて含む過去の検索から、その文書を開いた人日」、reads_30d は「直近 30 日にその文書を開いた人日」で、どちらも公開ブランチにある全員分の記録（最後の fetch の時点）と自分のまだ push していない記録から数え（AI が開いたものは 0.5 人日）、score の倍率に使われている（0 なら記録が無い。倍率は新しさと合わせて 2 倍が上限なので、関連度に 2 倍を超える差があれば順位は入れ替わらないが、2 倍以下なら入れ替わりうる。検索語が無く全件 0 点のときは並びに効かない）。既定の順位の最初のページには、AND では当たらないが同じ検索語で 2 人日以上開かれた文書が also_opened（最大 3 件、概要と query_opens）として別枠で付くことがある（言い換えの補い。通常の結果とは別に扱う）。全件数は数えない。has_more が true なら next_offset を offset に渡すと続きが取れる（必要なときだけ）。ページ送りの間に記録が増えたり時刻が進んだりすると順位が動き、続きのページで文書が重なったり抜けたりしうる。",
             json!({ "type": "object", "properties": search_props }),
             read_only(),
         ),
@@ -147,7 +149,9 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "status",
-            "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）を返す。最初に呼ぶ。",
+            format!(
+                "鮮度（as_of）、文書フォルダと公開ブランチ、文書数（問題あり・archived・.docsplusignore で除外・読めない）、open_conflicts（未解決の食い違い）、my_branches（自分のブランチの stage 別件数と PR 作成 URL）、origin_ahead（origin の公開ブランチがローカルより何コミット先にあるか）、analytics（検索の行動の記録の push の状況。last_push_at=最後に push できた時刻、last_push_status=ok・failed・not_yet、失敗の理由 last_push_error、未 push の件数 unpushed、pushing=いま送信中か。true の間の last_push_* は前回までの結果で、unpushed は null。結果は次の status に出る、warnings=読めない・数えられない理由）、knowledge_gaps（直近 {WINDOW_DAYS} 日で検索結果が 0 件だった語と、その人日（人間 1・AI 0.5）。{ZERO_QUERY_MIN_USERS} 人以上が探していて、かつ {ZERO_QUERY_MIN_PERSON_DAYS} 人日以上のものだけ、多い順に最大 {ZERO_QUERY_MAX} 件。探されているのに書かれていない知識の候補。あれば、作業の中で関係する知見を得たときに文書として書くことを提案する。その語の文書を書いたあとも、探された記録が {WINDOW_DAYS} 日の窓から外れるまでは残る）を返す。最初に呼ぶ。"
+            ),
             json!({ "type": "object", "properties": {} }),
             read_only(),
         ),
@@ -335,7 +339,10 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 .map_err(Into::into)
                 .and_then(|v| envelope(dp, v, Some(next)))
                 .inspect_err(|_| dp.forget_search())?;
-            dp.remember_search(&p, &r, crate::state::now_ms());
+            let now = crate::state::now_ms();
+            dp.remember_search(&p, &r, now);
+            // 失敗しても search の結果は変えない（warn ログだけ）。
+            dp.record_zero(crate::analytics::Actor::Ai, &p, &r, now);
             Ok(out)
         }
         "list" => {
@@ -405,6 +412,12 @@ pub fn call(dp: &DocsPlus, name: &str, args: &Map<String, Value>) -> Result<Valu
                 };
                 steps.push(format!(
                     "検索の行動の記録を main に push できていません（{class}）。記録はローカルに残っており、消えていません。検索・閲覧のときの fetch や、文書の追加・更新・削除・sync のときに、前回に送ろうとしてから 1 時間たっていれば送り直します。{advice}"
+                ));
+            }
+            if !s.knowledge_gaps.is_empty() {
+                steps.push(format!(
+                    "直近 {WINDOW_DAYS} 日に、{ZERO_QUERY_MIN_USERS} 人以上が探して 0 件だった語が {} 件あります（knowledge_gaps）。作業の中でこれらに関係する知見を得たら、文書として書くことを提案してください",
+                    s.knowledge_gaps.len()
                 ));
             }
             if s.docs.with_issues > 0 {
@@ -667,11 +680,14 @@ pub fn serve(overrides: Overrides) -> Result<()> {
             .waiting()
             .await
             .map_err(|e| Error::internal(format!("MCP サーバーが止まりました: {e}")))?;
-        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。読み取りの fetch のあとに
-        // 別スレッドで始めた push がロックを持っていれば、先に終わるのを待つ（保留を書けずに終わらないように）。
+        // 終わるとき、ロックが取れず保留になっていた記録を書く（best effort）。保留が残っているかは
+        // 分からないので Deferred として渡す（無ければ何も書かない）。CLI と同じ判断で書き切る。
         let _ = tokio::task::spawn_blocking(move || {
-            dp_end.wait_background_push();
-            dp_end.flush_pending(std::time::Duration::from_secs(10), crate::state::now_ms())
+            dp_end.settle_record(
+                crate::analytics::recorder::RecordOutcome::Deferred,
+                crate::analytics::RECORD_SETTLE_WAIT,
+                crate::state::now_ms(),
+            )
         })
         .await;
         Ok(())
@@ -682,6 +698,25 @@ pub fn serve(overrides: Overrides) -> Result<()> {
 mod tests {
     use super::*;
     use crate::git::testutil::TestRepo;
+
+    #[test]
+    fn status_description_names_knowledge_gaps_with_the_limits_in_force() {
+        let t = tools();
+        let d = t
+            .iter()
+            .find(|t| t.name == "status")
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(
+            d.contains("knowledge_gaps（直近 30 日")
+                && d.contains("2 人以上が探していて、かつ 2 人日以上")
+                && d.contains("最大 20 件")
+                && !d.contains("zero_queries"),
+            "{d}"
+        );
+    }
 
     #[test]
     fn tools_have_explicit_hints() {
@@ -796,6 +831,70 @@ mod tests {
         assert_eq!(a["unpushed"], 0);
         let next = v["next_step"].as_str().unwrap_or("");
         assert!(!next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_lists_queries_with_no_hits_searched_by_two_people_and_hides_secrets() {
+        use crate::analytics::day::{day_index, day_key};
+        use crate::analytics::log::UserLog;
+        let (repo, dp) = analytics_repo();
+        let today = day_index(crate::state::now_ms());
+        let team_log = |user: &str, queries: &[&str], ago: i64| {
+            UserLog::with_zero_queries(user, &day_key(today - ago), queries)
+        };
+        // alice だけが 2 日にわたって探した語（2 人日だが 1 人）
+        let mut alice = team_log("alice", &["カナリア", "ひとり"], 1);
+        alice.add(
+            &day_key(today - 3),
+            crate::analytics::Actor::Human,
+            &crate::analytics::Event::Zero {
+                query: "ひとり".into(),
+            },
+        );
+        repo.commit_files(
+            &[
+                (".docs-plus/analytics/alice.json", &alice.to_json()),
+                (
+                    ".docs-plus/analytics/bob.json",
+                    &team_log("bob", &["カナリア"], 2).to_json(),
+                ),
+            ],
+            "team",
+        );
+        // AI が 0 件の検索をする（記録されるのは 1 つ目だけ。トークンは記録しない）
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for q in ["未記載の語", token.as_str()] {
+            let args = serde_json::json!({ "query": q })
+                .as_object()
+                .unwrap()
+                .clone();
+            let v = call(&dp, "search", &args).unwrap();
+            assert!(v["result"]["hits"].as_array().unwrap().is_empty());
+        }
+        // lazy fetch の push がロックを持っていると記録は保留になるので、CLI の終わりと同じく書き切る
+        dp.settle_record(
+            crate::analytics::recorder::RecordOutcome::Deferred,
+            crate::analytics::RECORD_SETTLE_WAIT,
+            crate::state::now_ms(),
+        );
+        let local =
+            crate::git::testutil::git(&repo.clone, &["show", "docs-plus-analytics:Test-User.json"]);
+        assert!(local.contains("未記載の語"), "{local}");
+        assert!(!local.contains(&token), "{local}");
+
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        assert_eq!(
+            v["result"]["knowledge_gaps"],
+            serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
+        );
+        assert!(v["result"]["analytics"].get("zero_queries").is_none());
+        let next = v["next_step"].as_str().unwrap();
+        assert!(
+            next.contains("0 件だった語が 1 件あります（knowledge_gaps）")
+                && next.contains("関係する知見を得たら、文書として書くことを提案"),
+            "{next}"
+        );
+        assert!(!v.to_string().contains(&token), "{v}");
     }
 
     #[test]
@@ -914,6 +1013,53 @@ mod tests {
         assert_eq!(a["unpushed"], 0);
         let next = v["next_step"].as_str().unwrap_or("");
         assert!(!next.contains("main に push できていません"), "{next}");
+    }
+
+    #[test]
+    fn status_after_an_hour_without_new_records_shows_success_and_starts_no_push() {
+        for minutes in [65, 70] {
+            let (_repo, dp) = analytics_repo();
+            let dir = dp.cfg.state_dir().unwrap();
+            let lock = crate::write::WriteLock::acquire(&dir).unwrap();
+            let out = dp.push_analytics(&lock, crate::state::now_ms() - minutes * 60_000);
+            assert!(
+                matches!(out, crate::analytics::push::PushOutcome::Pushed { .. }),
+                "{out:?}"
+            );
+            drop(lock);
+            let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+            let a = &v["result"]["analytics"];
+            assert_eq!(a["pushing"], false, "{minutes}: {a}");
+            assert_eq!(a["last_push_status"], "ok", "{minutes}: {a}");
+            assert_eq!(a["unpushed"], 0, "{minutes}: {a}");
+            // push のスレッドを始めていない（始めていれば、書き込みのロックを持つ）
+            assert_eq!(dp.wait_background_push(), None, "{minutes}");
+            assert!(
+                crate::write::WriteLock::try_acquire(&dir)
+                    .unwrap()
+                    .is_some(),
+                "{minutes}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_for_a_user_without_records_starts_no_push() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[("documents/a.md", "---\ntitle: 当番\n---\n夜間\n")],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["pushing"], false, "{a}");
+        assert_eq!(a["last_push_status"], "not_yet", "{a}");
+        assert_eq!(dp.wait_background_push(), None);
     }
 
     #[test]

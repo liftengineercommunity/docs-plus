@@ -6,6 +6,23 @@ docs+ は、リポジトリの中の文書（`documents/` の Markdown）を、A
 
 - 仕様: [documents/SPEC.md](documents/SPEC.md)／MCP: [documents/MCP_DESIGN.md](documents/MCP_DESIGN.md)／決めること: [documents/OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md)
 
+## インストール（Apple Silicon の Mac）
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
+```
+
+コマンド（`docs-plus`）とデスクトップアプリが入ります。もう一度実行すると最新の版に入れ替わります。アプリは、文書のあるリポジトリの中で開きます。
+
+```sh
+docs-plus-app         # 今いるリポジトリをアプリで開く（docs-plus-app <パス> で別のリポジトリ）
+```
+
+- Finder や Launchpad から開くと、どのリポジトリか分からないので読み込めません。
+- Apple の公証は受けていません。上のコマンドではなく、ブラウザで [Releases](https://github.com/liftengineercommunity/docs-plus/releases) から取ると、開くときに macOS が警告を出します。
+- 消すときは、インストールの最後に表示されるコマンドを使います。
+- ほかの OS と Intel の Mac では、下の手順でビルドしてください。
+
 ## ビルド
 
 ```sh
@@ -18,7 +35,7 @@ make release          # target/release/docs-plus
 リポジトリの中で実行します（`--repo` で別のリポジトリも指定できます）。
 
 ```sh
-docs-plus init                         # 導入: .docs-plus/config.toml を作り、.gitignore に足す（すでにあれば触らない）。MCP と監査の設定例を表示する
+docs-plus init                         # 導入: 設定ファイルを作り、前提を確かめて手順を案内する。MCP と監査の設定例を表示する
 docs-plus status                       # 鮮度・文書数・未解決の食い違い・自分のブランチ・origin の先行
 docs-plus search デプロイ 手順          # 空白区切りは AND
 docs-plus search 決済 [api]             # [ラベル] はタグでの絞り込み
@@ -90,3 +107,19 @@ sources: [https://github.com/org/repo/issues/1]
 
 本文
 ```
+
+## リリース（メンテナー向け）
+
+1. `crates/docs-plus/Cargo.toml`・`apps/desktop/src-tauri/Cargo.toml`・`apps/desktop/src-tauri/tauri.conf.json` の版をそろえて上げ、main に入れる
+2. Apple Silicon の Mac で、最新の main を取り込んで `make mac-release` を実行する。下書きの Release ができる（もう一度実行すると中身を入れ替える）
+3. GitHub の Releases で中身を確かめて公開する。公開すると `mac-install.sh` がその版を入れるようになる
+
+ほかの OS の分は、その OS の上でビルドして同じ Release に足します。今あるのは Apple Silicon の Mac だけです。足すときは次の形にそろえます。
+
+- `scripts/package-<os>.*` を作り、`target/dist/<os>-<arch>/` に配布物と `SHA256SUMS-<os>-<arch>` を置く（例: `windows-x64`。手本は `scripts/package-macos.sh`）
+- 配布物の名前は `docs-plus-<os>-<arch>.*`（コマンド）と `docs-plus-app-<os>-<arch>.*`（アプリ）にし、版は入れない
+- `scripts/release-draft.sh <os>-<arch>` で載せる。同じ版には、どの OS の分も同じコミットから作ったものだけを載せられる。公開したあとでも、まだ無い OS の分は足せる
+
+## ライセンス
+
+[MIT](LICENSE)

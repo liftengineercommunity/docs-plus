@@ -58,7 +58,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 導入する: 設定ファイルを用意し、MCP と監査の設定例を表示する
+    /// 導入する: 設定ファイルを作り、前提（コミット・公開ブランチ・origin）を確かめて手順を案内し、MCP と監査の設定例を表示する
     Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
@@ -223,6 +223,48 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     lines
 }
 
+/// `docs+ status` の「探されているのに 0 件だった語」の行。無ければ空。
+fn knowledge_gap_lines(gaps: &[docs_plus::analytics::signals::ZeroQuery]) -> Vec<String> {
+    use docs_plus::analytics::WINDOW_DAYS;
+    use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
+    )];
+    lines.extend(gaps.iter().map(|z| {
+        format!(
+            "  {}（{} 人日）",
+            docs_plus::analytics::status::one_line(&z.query),
+            z.person_days
+        )
+    }));
+    lines
+}
+
+/// 記録の結果を片づける。保留になったときは、CLI は終わると保留が消えるので書き切るまで待つ（`settle_record`）。
+/// 書けなくても検索・閲覧の結果と終了コードは変えない。CLI には tracing の購読が無いので、書けなかったことは
+/// stderr に 1 行出す（黙って消すと、記録されたと思い込む）。
+fn settle_record(dp: &DocsPlus, outcome: docs_plus::analytics::recorder::RecordOutcome, now: i64) {
+    use docs_plus::analytics::recorder::RecordOutcome;
+    match dp.settle_record(outcome, docs_plus::analytics::RECORD_SETTLE_WAIT, now) {
+        RecordOutcome::Failed(msg) => eprintln!("docs+: 検索の記録に失敗しました: {msg}"),
+        RecordOutcome::Deferred => {
+            eprintln!("docs+: 検索の記録を書けませんでした（別の docs+ がロックを持っています）");
+        }
+        _ => {}
+    }
+}
+
+/// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
+fn warning_lines(warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| format!("docs+: 警告: {}", docs_plus::analytics::status::one_line(w)))
+        .collect()
+}
+
 fn render_excerpt(segs: &[Segment]) -> String {
     use std::io::IsTerminal;
     let bold = std::io::stdout().is_terminal();
@@ -291,6 +333,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
             };
             let (r, as_of) = dp.search(&p)?;
+            // 全員分の記録で読めなかった人の警告。stdout・終了コードは変えず、stderr に 1 行ずつ出す。
+            for line in warning_lines(&dp.analytics_warnings()) {
+                eprintln!("{line}");
+            }
             if as_json {
                 json(&r, &as_of)?;
             } else {
@@ -318,6 +364,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("（続きは --offset {next}）");
                 }
             }
+            // 0 件だった語の記録。結果を出したあとに書く。0 件でない検索は何も書かないので、
+            // push の終わりは先に待たない（保留になったときだけ settle_record が待つ）。
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let now = docs_plus::state::now_ms();
+            settle_record(
+                &dp,
+                dp.record_zero(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::List {
             filters,
@@ -386,21 +441,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            // 開いた文書の記録。失敗しても get の結果・終了コードは変えない。
-            // 結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
-            // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
-            // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
-            // lazy fetch が別スレッドで始めた記録の push がロックを持っていると、記録が保留になったまま
-            // 終わってしまうので、先に push が終わるのを待つ（結果はもう出してある）。
-            dp.wait_background_push();
+            // 開いた文書の記録。結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
             let now = docs_plus::state::now_ms();
-            let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
-            if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
-                outcome = dp.flush_pending(std::time::Duration::from_secs(10), now);
-            }
-            if let docs_plus::analytics::recorder::RecordOutcome::Failed(msg) = outcome {
-                eprintln!("docs+: 検索の記録に失敗しました: {msg}");
-            }
+            settle_record(
+                &dp,
+                dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::Status { json: as_json } => {
             let (s, as_of) = dp.status()?;
@@ -457,7 +504,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
-                for line in analytics_lines(&s.analytics) {
+                for line in analytics_lines(&s.analytics)
+                    .into_iter()
+                    .chain(knowledge_gap_lines(&s.knowledge_gaps))
+                {
                     println!("{line}");
                 }
             }
@@ -726,6 +776,38 @@ mod tests {
     }
 
     #[test]
+    fn analytics_lines_show_warnings_one_line_each() {
+        let mut a = status("ok");
+        a.warnings = vec![
+            "bob.json を読めないため、bob の記録は使いません".into(),
+            "carol.json を読めません".into(),
+        ];
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].contains("bob.json"), "{lines:?}");
+        assert!(lines[2].contains("carol.json"), "{lines:?}");
+        // 警告が無ければ増えない
+        assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        // opt-out では analytics_status が全員分の警告を作らない（warnings が空）ので、行も増えない
+        let mut off = status("ok");
+        off.enabled = false;
+        assert_eq!(analytics_lines(&off).len(), 1);
+    }
+
+    #[test]
+    fn warning_lines_are_single_lines_for_stderr() {
+        let lines = warning_lines(&["bob.json を読めません\n（{ broken\r\n）".to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("docs+: 警告: bob.json"), "{lines:?}");
+        assert!(!lines[0].contains('\n') && !lines[0].contains('\r'));
+        assert!(warning_lines(&[]).is_empty());
+        // 双方向制御・書式文字・行/段落区切りも空白になる
+        let w = "a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{2028}f\u{2029}g\u{FEFF}h".to_string();
+        let lines = warning_lines(&[w]);
+        assert_eq!(lines[0], "docs+: 警告: a b c d e f g h");
+    }
+
+    #[test]
     fn analytics_lines_disabled_and_uncountable() {
         let mut a = status("not_yet");
         a.enabled = false;
@@ -742,5 +824,30 @@ mod tests {
                 "検索の記録: push 成功（最後に push: 2026-12-11T12:00:00Z / 未 push 件数は数えられません）"
             ]
         );
+    }
+
+    #[test]
+    fn knowledge_gap_lines_list_queries_with_person_days() {
+        use docs_plus::analytics::signals::ZeroQuery;
+        let gaps = vec![
+            ZeroQuery {
+                query: "カナリア".into(),
+                person_days: 2.0,
+            },
+            ZeroQuery {
+                query: "夜間\u{1b}[31m".into(),
+                person_days: 2.5,
+            },
+        ];
+        assert_eq!(
+            knowledge_gap_lines(&gaps),
+            vec![
+                "探されているのに 0 件だった語（直近 30 日・2 人以上・2 人日以上）:",
+                "  カナリア（2 人日）",
+                "  夜間 [31m（2.5 人日）",
+            ]
+        );
+        // 無ければ見出しも出さない
+        assert!(knowledge_gap_lines(&[]).is_empty());
     }
 }
