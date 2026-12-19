@@ -1081,6 +1081,25 @@ pub(crate) mod testutil {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// 作業ツリーと index を通さずに、`documents/` の直下に `docs`（名前, 内容）だけを持つ
+    /// 親の無いコミットを作り、その OID を返す。ref は動かさない。Windows の作業ツリーや
+    /// index に入れられない名前（`a:b.md` など。ほかの OS で書かれて main に残りうる）の文書を作るのに使う。
+    pub fn commit_docs_without_worktree(dir: &Path, docs: &[(&str, &str)]) -> String {
+        let g = super::Git::discover(dir).expect("discover");
+        let blobs: Vec<(&str, String)> = docs
+            .iter()
+            .map(|(name, content)| (*name, g.hash_object(content.as_bytes(), true).unwrap()))
+            .collect();
+        let pairs: Vec<(&str, &str)> = blobs.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let inner = g.mktree_blobs(&pairs).unwrap();
+        let input = format!("040000 tree {inner}\tdocuments\0");
+        let out = g
+            .run_with(&["mktree", "-z"], Some(input.as_bytes()), &[])
+            .unwrap();
+        let tree = String::from_utf8_lossy(&out).trim().to_string();
+        g.commit_tree(&tree, &[], "docs", true).unwrap()
+    }
+
     pub struct TestRepo {
         pub _tmp: tempfile::TempDir,
         pub origin: PathBuf,
