@@ -2207,6 +2207,29 @@ mod fetch_origin_tests {
     }
 
     #[test]
+    fn zero_hit_record_deferred_by_a_long_background_push_is_written_after_waiting() {
+        // 記録のロックの待ち（0.5 秒）も、flush の待ち（10 秒）も超える push の間に 0 件の検索を記録しても、
+        // push が終わるのを待って書く（CLI の終わりで消えない）
+        use crate::analytics::recorder::RecordOutcome;
+        let repo = repo();
+        let dp = open(&repo);
+        get_release(&dp, crate::state::now_ms());
+        slow_down_push(&repo, 12);
+        let held = lock(&dp);
+        let p = crate::search::SearchParams {
+            query: "存在しない語".into(),
+            ..Default::default()
+        };
+        let (r, _) = dp.search(&p).unwrap();
+        assert!(dp.push_analytics_in_background(held, true, crate::state::now_ms()));
+        let deferred = dp.record_zero(crate::analytics::Actor::Human, &p, &r, NOW);
+        assert_eq!(deferred, RecordOutcome::Deferred);
+        let settled = dp.settle_record(deferred, std::time::Duration::from_secs(10), NOW);
+        assert!(matches!(settled, RecordOutcome::Written(_)), "{settled:?}");
+        assert!(dp.analytics().pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn write_lock_is_taken_even_if_another_waiter_reaped_the_push() {
         // 書き込み W1 のロックの待ち（10 秒）が切れたとき、同じ push を別のスレッド W2 が先に待って回収していても、
         // W1 は push の後でロックを取る（待つ push が無いからといって失敗しない）

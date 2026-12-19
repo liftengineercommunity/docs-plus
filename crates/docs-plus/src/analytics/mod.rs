@@ -40,6 +40,9 @@ pub const PUSH_INTERVAL_MS: i64 = 60 * 60 * 1000;
 pub const PUSH_ATTEMPTS: usize = 3;
 /// 記録のときにロックを待つ時間。
 pub const RECORD_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// 終わる前に、保留になった記録を書き切るまで待つ時間。目安で、測ってはいない。短いと別の docs+ の
+/// 書き込み 1 回分を待ちきれず記録が消え、長いと書けないときに終了が遅れる。
+pub const RECORD_SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 /// 行動をした主体。JSON の `human` / `ai` に対応する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,11 +52,20 @@ pub enum Actor {
     Ai,
 }
 
-/// 記録する行動。`Zero`（0 件の検索）は #34 で足す。
+/// 記録する行動。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Open { path: String },
-    SearchOpen { query: String, path: String },
+    Open {
+        path: String,
+    },
+    SearchOpen {
+        query: String,
+        path: String,
+    },
+    /// 結果が 0 件だった検索。`query` は保存用の正規形（`link::query_key` の結果）。
+    Zero {
+        query: String,
+    },
 }
 
 /// まだ書けていない記録（ロックが取れなかったとき）。

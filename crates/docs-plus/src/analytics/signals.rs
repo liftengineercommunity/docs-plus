@@ -1,8 +1,9 @@
 //! 行動の記録から作る順位の入力（SEARCH_ANALYTICS 6 章）。
 //!
-//! 直近 30 日の記録から、2 つの表をメモリに作る。
+//! 直近 30 日の記録から、3 つの表をメモリに作る。
 //! - Q の元: 検索語ごとに、その検索から文書を開いた人日
 //! - R: 文書ごとに、直近 30 日に開いた人日
+//! - 0 件だった語: 検索語ごとに、0 件だった人日（順位には使わず、`status` に出す）
 //!
 //! 人日は（利用者, 日）の組。同じ人日に何度・何語から開いても 1 と数える。AI だけなら 0.5、
 //! 人間がいれば 1（足して 1.5 にはしない。D9）。
@@ -15,6 +16,7 @@ use serde::Serialize;
 use crate::app::DocsPlus;
 
 use super::day::{day_index, parse_day_key};
+use super::link::query_key;
 use super::log::{ActorDay, UserLog};
 use super::store::read_local;
 use super::team::{TeamLogs, read_team};
@@ -40,11 +42,37 @@ struct QueryOpen {
     weight: f64,
 }
 
+/// 0 件だった語を一覧に出す、人日の下限。AI だけの日は 0.5 なので、AI だけなら 4 人日分が要る。
+pub const ZERO_QUERY_MIN_PERSON_DAYS: f64 = 2.0;
+/// 0 件だった語を一覧に出す、人数の下限。1 人が毎日探しているだけの語は、チームの穴ではなくその人の用事かもしれない。
+pub const ZERO_QUERY_MIN_USERS: usize = 2;
+/// 一覧の長さの上限。目安で、測ってはいない。上限を決めずに全部出すと status が長くなりすぎるが、
+/// 何件まで出せば足りるかを決める材料は無い（人日の多い順なので、切れるのは少ない語のほう）。
+pub const ZERO_QUERY_MAX: usize = 20;
+
+/// ある語が 0 件だった記録の集計。
+#[derive(Debug, Clone, Copy, Default)]
+struct ZeroTally {
+    /// 探した人の数（利用者ごとに 1）
+    users: usize,
+    person_days: f64,
+}
+
+/// 直近 30 日で 0 件だった語（知識の穴の候補）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ZeroQuery {
+    pub query: String,
+    /// この語で 0 件だった人日（人間 1・AI 0.5）
+    pub person_days: f64,
+}
+
 /// 順位に使う表。記録が無ければ空（倍率は 1.0）。
 #[derive(Debug, Clone, Default)]
 pub struct Signals {
     reads: HashMap<String, f64>,
     opens: Vec<QueryOpen>,
+    /// 検索語（正規形）→ 0 件だった人数と人日
+    zero: HashMap<String, ZeroTally>,
 }
 
 /// その主体がこの日に何か開いているか。
@@ -65,6 +93,8 @@ impl Signals {
         let mut s = Signals::default();
         let mut next_person_day = 0usize;
         for log in logs {
+            // この人が 0 件だった語（正規形）→ 人日
+            let mut zero_of_user: HashMap<&str, f64> = HashMap::new();
             for (key, day) in &log.days {
                 let Some(d) = parse_day_key(key) else {
                     continue;
@@ -105,6 +135,21 @@ impl Signals {
                 for (p, w) in read {
                     *s.reads.entry(p.to_string()).or_insert(0.0) += w;
                 }
+                let mut zero: HashMap<&str, f64> = HashMap::new();
+                for (a, w) in [(&day.human, 1.0), (&day.ai, AI_WEIGHT)] {
+                    for q in &a.zero {
+                        let e = zero.entry(q).or_insert(0.0);
+                        *e = e.max(w);
+                    }
+                }
+                for (q, w) in zero {
+                    *zero_of_user.entry(q).or_insert(0.0) += w;
+                }
+            }
+            for (q, days) in zero_of_user {
+                let t = s.zero.entry(q.to_string()).or_default();
+                t.users += 1;
+                t.person_days += days;
             }
         }
         s
@@ -134,6 +179,31 @@ impl Signals {
     /// 直近 30 日にこの文書を開いた人日（無ければ 0）。
     pub fn reads_30d(&self, path: &str) -> f64 {
         self.reads.get(path).copied().unwrap_or(0.0)
+    }
+
+    /// 0 件だった人数と人日がどちらも下限以上の語を、人日の多い順（同じなら語の順）に上限まで返す。
+    pub fn zero_queries(&self) -> Vec<ZeroQuery> {
+        let mut out: Vec<ZeroQuery> = self
+            .zero
+            .iter()
+            .filter(|&(q, t)| {
+                // main の記録は手で書き換えられうる。保存してよい語の形のものだけを出す
+                t.users >= ZERO_QUERY_MIN_USERS
+                    && t.person_days >= ZERO_QUERY_MIN_PERSON_DAYS
+                    && query_key(q).as_deref() == Some(q.as_str())
+            })
+            .map(|(q, t)| ZeroQuery {
+                query: q.clone(),
+                person_days: t.person_days,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.person_days
+                .total_cmp(&a.person_days)
+                .then_with(|| a.query.cmp(&b.query))
+        });
+        out.truncate(ZERO_QUERY_MAX);
+        out
     }
 }
 
@@ -417,6 +487,150 @@ mod tests {
         assert_eq!(s.reads_30d("future.md"), 0.0);
         let q = s.query_opens_for("決済");
         assert!(q.contains_key("in.md") && !q.contains_key("out.md"));
+    }
+
+    fn zero(q: &str) -> Event {
+        Event::Zero { query: q.into() }
+    }
+
+    fn zq(query: &str, person_days: f64) -> ZeroQuery {
+        ZeroQuery {
+            query: query.into(),
+            person_days,
+        }
+    }
+
+    #[test]
+    fn zero_query_needs_two_people_and_two_person_days() {
+        let s = Signals::build(
+            &[
+                log(&[
+                    (TODAY, Actor::Human, zero("カナリア")),
+                    (TODAY, Actor::Human, zero("ひとり")),
+                    // 同じ人が別の日に探しても人日は増える（が、1 人のまま）
+                    (TODAY - 1, Actor::Human, zero("ひとり")),
+                ]),
+                log(&[(TODAY - 5, Actor::Human, zero("カナリア"))]),
+            ],
+            TODAY,
+        );
+        assert_eq!(s.zero_queries(), vec![zq("カナリア", 2.0)]);
+    }
+
+    #[test]
+    fn zero_query_by_one_ai_user_over_many_days_is_not_listed() {
+        let days = (0..4)
+            .map(|i| (TODAY - i, Actor::Ai, zero("機械")))
+            .collect::<Vec<_>>();
+        assert!(
+            Signals::build(&[log(&days)], TODAY)
+                .zero_queries()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn zero_query_weights_follow_person_days() {
+        // 同じ人日に人間と AI の両方なら 1（足して 1.5 にはしない）
+        let both_in_one_day = (0..2)
+            .map(|_| {
+                log(&[
+                    (TODAY, Actor::Human, zero("両方")),
+                    (TODAY, Actor::Ai, zero("両方")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Signals::build(&both_in_one_day, TODAY).zero_queries(),
+            vec![zq("両方", 2.0)]
+        );
+        // 別の日に人間と AI が 1 回ずつなら 1.5 で足りない
+        let mixed = [
+            log(&[(TODAY, Actor::Human, zero("混ぜる"))]),
+            log(&[(TODAY - 1, Actor::Ai, zero("混ぜる"))]),
+        ];
+        assert!(Signals::build(&mixed, TODAY).zero_queries().is_empty());
+        // AI だけの日は 0.5。2 人が 1 日ずつ（1.0）や 3 人日分（1.5）では足りず、4 人日分で 2
+        let ai_days = |per_user: &[i64]| {
+            let logs = per_user
+                .iter()
+                .map(|&n| {
+                    log(&(0..n)
+                        .map(|i| (TODAY - i, Actor::Ai, zero("機械")))
+                        .collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>();
+            Signals::build(&logs, TODAY).zero_queries()
+        };
+        assert!(ai_days(&[1, 1]).is_empty());
+        assert!(ai_days(&[2, 1]).is_empty());
+        assert_eq!(ai_days(&[2, 2]), vec![zq("機械", 2.0)]);
+    }
+
+    #[test]
+    fn zero_query_by_two_people_on_one_day_each_is_listed() {
+        let logs = [
+            log(&[(TODAY, Actor::Human, zero("カナリア"))]),
+            log(&[(TODAY, Actor::Human, zero("カナリア"))]),
+        ];
+        assert_eq!(
+            Signals::build(&logs, TODAY).zero_queries(),
+            vec![zq("カナリア", 2.0)]
+        );
+    }
+
+    #[test]
+    fn zero_query_window_includes_29_days_ago_not_30_or_future() {
+        let day = |d| log(&[(d, Actor::Human, zero("カナリア"))]);
+        let at = |a, b| Signals::build(&[day(a), day(b)], TODAY).zero_queries();
+        assert_eq!(at(TODAY, TODAY - 29), vec![zq("カナリア", 2.0)]);
+        assert!(at(TODAY, TODAY - 30).is_empty());
+        assert!(at(TODAY, TODAY + 1).is_empty());
+    }
+
+    #[test]
+    fn zero_queries_are_sorted_by_person_days_then_query_and_capped() {
+        let mut items = vec![];
+        // 22 語。2 人日が 20 語と、4 人日が 1 語、1 人日が 1 語
+        for i in 0..20 {
+            for d in 0..2 {
+                items.push((TODAY - d, Actor::Human, zero(&format!("語{i:02}"))));
+            }
+        }
+        for d in 0..4 {
+            items.push((TODAY - d, Actor::Human, zero("多い")));
+        }
+        items.push((TODAY, Actor::Human, zero("少ない")));
+        // 2 人が同じものを探している（人日はその 2 倍）
+        let list = Signals::build(&[log(&items), log(&items)], TODAY).zero_queries();
+        assert_eq!(list.len(), 20);
+        assert_eq!(list[0], zq("多い", 8.0));
+        assert_eq!(list[1], zq("語00", 4.0));
+        assert_eq!(list[19], zq("語18", 4.0));
+    }
+
+    #[test]
+    fn hand_edited_zero_queries_that_could_not_have_been_saved_are_not_listed() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let mut items = vec![];
+        for q in [
+            token.as_str(),
+            "決済 エラー",
+            "[api] カナリア",
+            "あ".repeat(65).as_str(),
+        ] {
+            for d in 0..2 {
+                items.push((TODAY - d, Actor::Human, zero(q)));
+            }
+        }
+        // 正規形（語を並べ替えたもの）の「エラー 決済」だけが出る
+        for d in 0..2 {
+            items.push((TODAY - d, Actor::Human, zero("エラー 決済")));
+        }
+        assert_eq!(
+            Signals::build(&[log(&items), log(&items)], TODAY).zero_queries(),
+            vec![zq("エラー 決済", 4.0)]
+        );
     }
 
     #[test]
