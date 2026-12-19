@@ -7,6 +7,101 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# WebView2 is registered in the 32-bit machine registry or the user registry.
+# https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution
+function Test-WebView2Runtime {
+    param([Microsoft.Win32.RegistryKey[]]$RegistryRoots)
+
+    $clientKey = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    foreach ($root in $RegistryRoots) {
+        $key = $root.OpenSubKey($clientKey)
+        if ($null -eq $key) {
+            continue
+        }
+        try {
+            $version = [version]'0.0.0.0'
+            $value = $key.GetValue('pv')
+            if ([version]::TryParse([string]$value, [ref]$version) -and $version -gt [version]'0.0.0.0') {
+                return $true
+            }
+        } finally {
+            $key.Dispose()
+        }
+    }
+    return $false
+}
+
+# Preserve the unexpanded registry value and its existing registry type.
+# An existing entry is expanded only when comparing it to the install directory.
+function Add-DirectoryToPath {
+    param(
+        [Microsoft.Win32.RegistryKey]$RegistryKey,
+        [string]$Directory
+    )
+
+    $userPath = $RegistryKey.GetValue(
+        'Path',
+        $null,
+        [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+    )
+    $valueKind = if ($null -eq $userPath) {
+        [Microsoft.Win32.RegistryValueKind]::ExpandString
+    } else {
+        $RegistryKey.GetValueKind('Path')
+    }
+    if ($valueKind -notin @(
+        [Microsoft.Win32.RegistryValueKind]::String,
+        [Microsoft.Win32.RegistryValueKind]::ExpandString
+    )) {
+        throw "Unsupported registry type for PATH: $valueKind"
+    }
+
+    foreach ($entry in ($userPath -split ';')) {
+        $candidate = $entry.Trim().Trim('"')
+        if ($valueKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $candidate = [Environment]::ExpandEnvironmentVariables($candidate)
+        }
+        if ($candidate.TrimEnd('\') -ieq $Directory.TrimEnd('\')) {
+            return $false
+        }
+    }
+
+    $newPath = if ($userPath) { "$Directory;$userPath" } else { $Directory }
+    $RegistryKey.SetValue('Path', $newPath, $valueKind)
+    return $true
+}
+
+# A direct registry write does not notify Explorer and other running processes.
+# https://learn.microsoft.com/windows/win32/winmsg/wm-settingchange
+function Send-EnvironmentChangeNotification {
+    if (-not ('DocsPlus.NativeEnvironment' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace DocsPlus {
+    public static class NativeEnvironment {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageTimeout(
+            IntPtr window, uint message, UIntPtr wParam, string lParam,
+            uint flags, uint timeout, out UIntPtr result);
+    }
+}
+"@
+    }
+    $broadcastWindow = [IntPtr]0xffff
+    $settingChangeMessage = 0x001A
+    $abortIfHung = 2
+    $result = [UIntPtr]::Zero
+    $status = [DocsPlus.NativeEnvironment]::SendMessageTimeout(
+        $broadcastWindow, $settingChangeMessage, [UIntPtr]::Zero, 'Environment', $abortIfHung, 1000, [ref]$result
+    )
+    if ($status -eq [IntPtr]::Zero) {
+        throw 'Windows did not acknowledge the environment change.'
+    }
+}
+
 $platform = 'windows-x64'
 $cliArchive = "docs-plus-$platform.zip"
 $appArchive = "docs-plus-app-$platform.zip"
@@ -22,6 +117,19 @@ if ($env:PROCESSOR_ARCHITEW6432) {
 }
 if ($architecture -ne 'AMD64') {
     throw 'This installer requires Windows x64.'
+}
+
+$machineRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+    [Microsoft.Win32.RegistryHive]::LocalMachine,
+    [Microsoft.Win32.RegistryView]::Registry32
+)
+try {
+    $hasWebView2 = Test-WebView2Runtime -RegistryRoots @($machineRegistry, [Microsoft.Win32.Registry]::CurrentUser)
+} finally {
+    $machineRegistry.Dispose()
+}
+if (-not $hasWebView2) {
+    throw 'Microsoft Edge WebView2 Runtime is required. Install it from https://developer.microsoft.com/microsoft-edge/webview2/#download-section and run this installer again.'
 }
 
 # Use a staging directory next to the final installation so it can be moved
@@ -78,12 +186,12 @@ try {
     Copy-Item -LiteralPath (Join-Path $cliDir 'LICENSE') -Destination $payload
     $launcher = @"
 @echo off
-setlocal
-if "%~1"=="" (
-    start "" "%~dp0docs-plus-desktop.exe" --repo "%CD%"
-) else (
-    start "" "%~dp0docs-plus-desktop.exe" --repo "%~1"
-)
+setlocal DisableDelayedExpansion
+set "repo=%CD%"
+if not "%~1"=="" set "repo=%~f1"
+rem A final backslash before a quote is interpreted as an escaped quote.
+if "%repo:~-1%"=="\" set "repo=%repo%."
+start "" "%~dp0docs-plus-desktop.exe" --repo "%repo%"
 "@
     [System.IO.File]::WriteAllText((Join-Path $payload 'docs-plus-app.cmd'), $launcher, [System.Text.Encoding]::ASCII)
     $null = New-Item -ItemType File -Path (Join-Path $payload '.docs-plus-installed')
@@ -102,14 +210,19 @@ if "%~1"=="" (
     }
 
     if (-not $SkipPathUpdate) {
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        $alreadyOnPath = @($userPath -split ';' | Where-Object {
-            [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\') -ieq $InstallDir.TrimEnd('\')
-        }).Count -gt 0
         try {
-            if (-not $alreadyOnPath) {
-                $newPath = if ($userPath) { "$InstallDir;$userPath" } else { $InstallDir }
-                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+            $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+            try {
+                $changed = Add-DirectoryToPath -RegistryKey $environmentKey -Directory $InstallDir
+            } finally {
+                $environmentKey.Dispose()
+            }
+            if ($changed) {
+                try {
+                    Send-EnvironmentChangeNotification
+                } catch {
+                    Write-Warning 'PATH was updated. Sign out and sign in again if the new commands are unavailable.'
+                }
             }
             Write-Host 'Open a new PowerShell window to use docs-plus and docs-plus-app.'
         } catch {

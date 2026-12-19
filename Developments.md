@@ -1,27 +1,13 @@
-# docs-plus
-CIRCLE BATTLE STAGE
+# docs+ 開発者向け資料
 
 docs+ は、リポジトリの中の文書（`documents/` の Markdown）を、AI と人間が同じ索引で探し、AI が書き、AI が重複・食い違いに気づくための道具です。
 正本は GitHub の公開ブランチで、書いたものは PR でレビューされてから正本になります。
 
 - 仕様: [documents/SPEC.md](documents/SPEC.md)／MCP: [documents/MCP_DESIGN.md](documents/MCP_DESIGN.md)／決めること: [documents/OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md)
 
-## インストール（Apple Silicon の Mac）
+## インストール
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
-```
-
-コマンド（`docs-plus`）とデスクトップアプリが入ります。もう一度実行すると最新の版に入れ替わります。アプリは、文書のあるリポジトリの中で開きます。
-
-```sh
-docs-plus-app         # 今いるリポジトリをアプリで開く（docs-plus-app <パス> で別のリポジトリ）
-```
-
-- Finder や Launchpad から開くと、どのリポジトリか分からないので読み込めません。
-- Apple の公証は受けていません。上のコマンドではなく、ブラウザで [Releases](https://github.com/liftengineercommunity/docs-plus/releases) から取ると、開くときに macOS が警告を出します。
-- 消すときは、インストールの最後に表示されるコマンドを使います。
-- ほかの OS と Intel の Mac では、下の手順でビルドしてください。
+利用者向けのインストールは [README のインストール手順](README.md#インストール) を参照してください。
 
 ## ビルド
 
@@ -31,6 +17,15 @@ make release          # target/release/docs-plus
 ```
 
 Windowsでは、Rust/Cargoが使える開発環境でルートの `build.bat` を実行すると、上の `make release` と同じCLI版のリリースビルドが行われます。通常の利用者はREADMEのインストール手順を使ってください。
+
+### デスクトップアプリ
+
+Rust、Node.js、pnpm と [Tauri の開発環境](https://v2.tauri.app/start/prerequisites/) を用意し、次を実行します。
+
+```sh
+make ui-install
+make ui-build
+```
 
 ## 使い方（人間）
 
@@ -112,9 +107,7 @@ sources: [https://github.com/org/repo/issues/1]
 
 ## リリース（メンテナー向け）
 
-1. `crates/docs-plus/Cargo.toml`・`apps/desktop/src-tauri/Cargo.toml`・`apps/desktop/src-tauri/tauri.conf.json` の版をそろえて上げ、main に入れる
-2. Apple Silicon の Mac で、最新の main を取り込んで `make mac-release` を実行する。下書きの Release ができる（もう一度実行すると中身を入れ替える）
-3. GitHub の Releases で中身を確かめて公開する。公開すると `mac-install.sh` がその版を入れるようになる
+Apple Silicon の Mac 版は [Mac 版をリリースする手順](documents/RELEASE-MACOS.md) を参照してください。
 
 ほかの OS の分は、その OS の上でビルドして同じ Release に足します。Apple Silicon の Mac と Windows x64 を対象としています。足すときは次の形にそろえます。
 

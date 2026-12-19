@@ -12,7 +12,9 @@ Git が使える環境で、OS に合ったコマンドを実行してくださ�
 
 ### Windows（x64）
 
-PowerShell を開き、次の1行を実行します。
+Windows版が [GitHub Releases](https://github.com/liftengineercommunity/docs-plus/releases) に公開された後、PowerShell を開き、次の1行を実行します。
+
+Windows 10 などで WebView2 が未導入の場合は、[Microsoft の WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) が必要です。
 
 ```powershell
 $installer = Join-Path $env:TEMP 'docs-plus-install.ps1'; curl.exe -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/windows-install.ps1 -o $installer; if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer }
@@ -33,6 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/mai
 ビルド済みのファイルは [GitHub Releases](https://github.com/liftengineercommunity/docs-plus/releases) から取得できます。各OSの配布ファイルが公開されてから利用できます。
 
 ## 文書を読む
+
+初めて自分のリポジトリで使うときは [導入から使い始めるまでの手順](documents/GETTING-STARTED.md) を参照してください。
 
 文書のあるGitリポジトリのフォルダで、次のコマンドを実行します。
 
