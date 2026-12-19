@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::app::DocsPlus;
 use crate::config::REMOTE;
@@ -246,9 +247,25 @@ pub(crate) fn user_slug(user: &str) -> String {
     }
 }
 
+/// 利用者の名前空間の区切り（`docs+/` より後ろ）。ASCII 以外を含む名前は、まず NFC にそろえ、その名前から
+/// slug とハッシュの両方を作る（`é` の合成形と `e` + 結合文字の分解形が、別の名前空間にならないようにする）。
+/// ハッシュは `user_slug` で落ちた文字を補うための、短いものを付ける（`田中` → `user-xxxxxx`）。
+/// 落ちた文字が違うだけの別の人（`田中` と `佐藤`）が、同じ名前空間を共有しないようにするため。
+///
+/// 記録のファイル名（`user_slug`）にはハッシュを付けない。ASCII 以外を含む名前の記録は main に push せず
+/// （SEARCH_ANALYTICS 4.3）、ファイルはその人の手元にしか無いので混ざらない。付けると手元の記録が読めなくなる。
+fn user_namespace_part(user: &str) -> String {
+    if user.is_ascii() {
+        user_slug(user)
+    } else {
+        let nfc: String = user.nfc().collect();
+        format!("{}-{}", user_slug(&nfc), short_hash(&nfc))
+    }
+}
+
 /// 利用者の名前空間（`docs+/<利用者>`）。
 pub fn user_namespace(user: &str) -> String {
-    format!("docs+/{}", user_slug(user))
+    format!("docs+/{}", user_namespace_part(user))
 }
 
 /// 書き込むブランチ名（SPEC 5.3）。group が無ければパス由来のスラッグ＋6桁のハッシュ。
@@ -873,19 +890,19 @@ impl DocsPlus {
     /// 一覧で確かめる。一覧の名前は先にできたフォルダの綴りに引きずられ、自分の ref が相手の綴りで
     /// 見えることもあるので、覚えた名前があればそちらを優先する。
     fn check_namespace_case(&self) -> Result<()> {
-        let slug = user_slug(&self.cfg.user);
+        let part = user_namespace_part(&self.cfg.user);
         let names = match self.saved_origin_namespaces()? {
             Some(saved) => saved,
             None => self.origin_listed_branches()?,
         };
-        let found = case_variant_namespaces(&slug, names.iter().map(String::as_str));
+        let found = case_variant_namespaces(&part, names.iter().map(String::as_str));
         if found.is_empty() {
             return Ok(());
         }
         Err(Error::new(
             Code::Git,
             format!(
-                "origin に、自分の名前空間 docs+/{slug}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。\
+                "origin に、自分の名前空間 docs+/{part}/ と大文字小文字だけが違う名前空間 {} があるので、書き込みを止めました。\
                  Windows・macOS では git の ref のフォルダが同じになり、相手のブランチを自分のものと取り違えたり、fetch が失敗したりします。\
                  別の人の名前空間なら、.docs-plus/config.local.toml の [user] name を大文字小文字以外も違う名前にしてください。\
                  以前に自分が別の綴りで書いたものなら、[user] name をその綴りに戻してください",
@@ -1678,11 +1695,7 @@ impl DocsPlus {
             .remove(&current_blob)
             .ok_or_else(|| Error::internal(format!("文書を読めません: {path}")))?;
         let current = String::from_utf8_lossy(&current).into_owned();
-        let stem = Path::new(&path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&path)
-            .to_string();
+        let stem = paths::doc_stem(&path).to_string();
         let parsed = frontmatter::parse(&current, &stem);
         let m = parsed.meta;
         let meta = Meta {
@@ -1817,13 +1830,13 @@ fn namespaces_of(branches: &[String]) -> Vec<String> {
     names
 }
 
-/// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`slug` と
-/// 大文字小文字だけが違うものを返す。利用者名の slug は `escape_ref_part` で ASCII だけに
-/// なるので、ASCII の大文字小文字で比べる。
-fn case_variant_namespaces<'a>(slug: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// 書き込みブランチの名前（`docs+/` より後ろ。`Moto/x` など）の名前空間のうち、`part`
+/// （`user_namespace_part`）と大文字小文字だけが違うものを返す。`part` は `escape_ref_part` の結果と
+/// 16 進のハッシュだけでできていて ASCII だけなので、ASCII の大文字小文字で比べる。
+fn case_variant_namespaces<'a>(part: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut found: Vec<String> = names
         .filter_map(|rest| rest.split('/').next())
-        .filter(|ns| *ns != slug && ns.eq_ignore_ascii_case(slug))
+        .filter(|ns| *ns != part && ns.eq_ignore_ascii_case(part))
         .map(str::to_string)
         .collect();
     found.sort();
@@ -1946,8 +1959,10 @@ mod tests {
 
     #[test]
     fn names_are_safe_and_stable() {
-        assert_eq!(user_namespace("Moto Chi/寺"), "docs+/Moto-Chi");
-        assert_eq!(user_namespace("寺"), "docs+/user");
+        assert_eq!(user_namespace("Moto Chi/寺"), "docs+/Moto-Chi-6d9832");
+        assert_eq!(user_namespace("寺"), "docs+/user-28fa7a");
+        assert_eq!(user_namespace("Taro Yamada"), "docs+/Taro-Yamada");
+        // 記録のファイル名に使う slug は変えない
         assert_eq!(user_slug("Moto Chi/寺"), "Moto-Chi");
         assert_eq!(user_slug("寺"), "user");
         let a = branch_name("moto", "ops/oncall.md", None);
@@ -2021,9 +2036,13 @@ mod tests {
     fn names_avoid_windows_reserved_parts() {
         assert_eq!(user_slug("con"), "con_");
         assert_eq!(user_slug("NUL"), "NUL_");
+        assert_eq!(user_namespace("con"), "docs+/con_");
         assert_eq!(user_namespace("Aux.Team"), "docs+/Aux_.Team");
         // 上付き数字は ASCII ではないので落ち、予約名にならない
         assert_eq!(user_slug("COM\u{b9}"), "COM");
+        assert_eq!(user_namespace("COM\u{b9}"), "docs+/COM-844eb8");
+        // 残りが予約名になる名前は、予約名を避けてからハッシュを付ける
+        assert_eq!(user_namespace("con寺"), "docs+/con_-cf4b34");
         assert_eq!(user_slug("conx"), "conx");
         let b = branch_name("moto", "aux.v2.md", None);
         assert!(b.starts_with("docs+/moto/aux_.v2-"), "{b}");
@@ -2031,6 +2050,55 @@ mod tests {
         let b = branch_name("con", "con.md", None);
         assert!(b.starts_with("docs+/con_/con-"), "{b}");
         assert!(branch_name("nul", "x.md", Some("aux")).starts_with("docs+/nul_/g-aux-"));
+    }
+
+    #[test]
+    fn non_ascii_user_names_get_distinct_namespaces() {
+        assert_eq!(user_namespace("田中"), "docs+/user-180649");
+        assert_eq!(user_namespace("佐藤"), "docs+/user-37585d");
+        assert_eq!(user_namespace("山田 taro"), "docs+/taro-538406");
+        assert_eq!(user_namespace("佐藤 taro"), "docs+/taro-389df9");
+        assert_ne!(user_namespace("田中"), user_namespace("佐藤"));
+        assert_ne!(user_namespace("山田 taro"), user_namespace("佐藤 taro"));
+        assert_eq!(user_namespace("田中"), user_namespace("田中"));
+        // 記号だけの名前は slug が空になるので `user`。ASCII だけなら今までと同じ
+        assert_eq!(user_namespace("！？"), "docs+/user-06e416");
+        assert_eq!(user_namespace("..."), "docs+/user");
+        // 濁点が分かれた形（NFD）でも、同じ人は同じ名前空間
+        assert_eq!(user_namespace("が"), "docs+/user-e3b219");
+        assert_eq!(user_namespace("か\u{3099}"), "docs+/user-e3b219");
+    }
+
+    /// 合成形と分解形で slug が変わらない（`é` は slug で落ちるが `e` + 結合文字は `e` が残る、を避ける）
+    #[test]
+    fn nfd_and_nfc_user_names_share_namespace() {
+        assert_eq!(user_namespace("Jose\u{301}"), user_namespace("José"));
+        assert!(user_namespace("José").starts_with("docs+/Jos-"));
+        assert_eq!(user_namespace("か\u{3099}"), user_namespace("が"));
+        // 記録のファイル名の slug は NFC にそろえない
+        assert_eq!(user_slug("Moto Chi/寺"), "Moto-Chi");
+    }
+
+    #[test]
+    fn non_ascii_namespaces_are_valid_ref_names() {
+        let repo = base_repo();
+        for user in [
+            "田中",
+            "山田 taro",
+            "！？",
+            "COM\u{b9}",
+            "con寺",
+            "か\u{3099}",
+        ] {
+            let b = branch_name(user, "spec/new.md", None);
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(["check-ref-format", &format!("refs/heads/{b}")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{b}");
+        }
     }
 
     /// 利用者名が Windows の予約名でも、自分のブランチに書ける（#66。Windows ではブランチを作れずに失敗していた）
@@ -2109,14 +2177,73 @@ mod tests {
         );
     }
 
+    /// ASCII 以外だけの名前の別の利用者（佐藤）が push した未マージのブランチに、田中は積まず、
+    /// 書く前の確認の候補に出る
+    #[test]
+    fn non_ascii_users_do_not_share_branches() {
+        let repo = base_repo();
+        git(&repo.clone, &["config", "user.name", "佐藤"]);
+        let sato = open(&repo).add_doc(new_spec()).unwrap();
+        assert_eq!(sato.status, "written", "{sato:#?}");
+        let sato_branch = sato.branch.unwrap();
+        let sato_tip = origin_file(&repo, &sato_branch, "documents/spec/new.md").unwrap();
+
+        git(&repo.clone, &["config", "user.name", "田中"]);
+        let dp = open(&repo);
+        let r = dp.add_doc(new_spec()).unwrap();
+        assert_eq!(r.status, "needs_review", "{r:#?}");
+        let c = r
+            .candidates
+            .iter()
+            .find(|c| c.why == "unmerged_branch")
+            .unwrap();
+        assert_eq!(
+            c.git_ref.as_deref(),
+            Some(format!("origin/{sato_branch}").as_str())
+        );
+        // 佐藤のブランチは変わらない
+        assert_eq!(
+            origin_file(&repo, &sato_branch, "documents/spec/new.md").unwrap(),
+            sato_tip
+        );
+        let mine = branch_name("田中", "spec/new.md", None);
+        assert_ne!(mine, sato_branch);
+        assert!(origin_file(&repo, &mine, "documents/spec/new.md").is_none());
+    }
+
+    /// ASCII 以外を含む利用者の名前空間はハッシュが付くので、origin に `docs+/taro/` があっても止めない
+    #[test]
+    fn namespace_case_check_uses_hashed_namespace() {
+        let repo = base_repo();
+        git(&repo.clone, &["config", "user.name", "山田 Taro"]);
+        let main = git(&repo.clone, &["rev-parse", "main"]);
+        git(
+            &repo.clone,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{main}:refs/heads/docs+/taro/x"),
+            ],
+        );
+        let dp = open(&repo);
+        assert_eq!(dp.add_doc(new_spec()).unwrap().status, "written");
+        // ハッシュまで同じで大文字小文字だけが違う名前空間なら止め、ハッシュ付きの名前空間を出す
+        put_packed_ref(&repo.origin, "refs/heads/docs+/taro-b55d9d/x", &main);
+        let e = dp.add_doc(new_spec()).unwrap_err();
+        assert_eq!(e.code, Code::Git, "{e:?}");
+        assert!(e.message.contains("docs+/Taro-b55d9d/"), "{}", e.message);
+        assert!(e.message.contains("docs+/taro-b55d9d/"), "{}", e.message);
+    }
+
     #[test]
     fn case_variant_namespaces_compares_after_reserved_underscore() {
-        // 自分の名前空間は user_slug（予約名には `_` を足した形）、origin の名前は実際の綴り。
-        let slug = user_slug("Con");
-        assert_eq!(slug, "Con_");
+        // 自分の名前空間の区切りは user_namespace_part（予約名には `_` を足した形）、origin の名前は実際の綴り。
+        let part = user_namespace_part("Con");
+        assert_eq!(part, "Con_");
         let names = ["con_/x", "con/y", "Con_/z"];
         assert_eq!(
-            case_variant_namespaces(&slug, names.iter().copied()),
+            case_variant_namespaces(&part, names.iter().copied()),
             ["con_"]
         );
     }
@@ -2674,6 +2801,47 @@ mod tests {
         }
         // 当たらない近い名前は書ける
         dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
+    }
+
+    /// git が index に入れないパスは、git の生の `Invalid path` にせず、書く前に理由を返して断る
+    #[test]
+    fn add_and_update_reject_paths_git_cannot_index() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        for (path, why) in [
+            ("ops/git~1/a.md", "`.git` の別名"),
+            ("GIT~1/a.md", "`.git` の別名"),
+            ("\u{200c}.git/a.md", "`.git` の別名"),
+            ("\u{200c}git~1/a.md", "`.git` の別名"),
+            ("ops/git\u{200c}~1/a.md", "`.git` の別名"),
+            ("GIT~1\u{feff}/a.md", "`.git` の別名"),
+            ("ops//a.md", "空のフォルダ名"),
+        ] {
+            let e = dp.add_doc(add(path, "git が扱えない名前")).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path:?}: {e}");
+            assert!(e.message.contains(why), "{path:?}: {e}");
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path:?}: {e}");
+            assert!(e.message.contains(why), "{path:?}: {e}");
+        }
+        for dir in [&repo.clone, &repo.origin] {
+            assert_eq!(
+                git(
+                    dir,
+                    &["for-each-ref", "--format=%(refname)", "refs/heads/docs+"]
+                ),
+                ""
+            );
+        }
+        // 当たらない近い名前は書ける
+        dp.add_doc(add("ops/git~2/a.md", "似た名前")).unwrap();
     }
 
     /// 予約名の文書がすでにあっても、消せなくはしない（delete はこの検証を通さない）
@@ -3263,6 +3431,51 @@ mod tests {
         }
     }
 
+    /// `.` で始まるフォルダ（`.github/docs`）が文書フォルダでも、設定を読めて、その中の文書を読め、delete できる
+    #[test]
+    fn dot_prefixed_docs_dir_can_read_and_delete() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[(
+                ".github/docs/ops/oncall.md",
+                &doc("当番の手順", "ops", "夜間の当番", "夜間は電話する"),
+            )],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some(".github/docs".into()),
+        })
+        .unwrap();
+        let blob = dp
+            .index()
+            .unwrap()
+            .get("ops/oncall.md")
+            .unwrap()
+            .blob
+            .clone();
+        let (got, _) = dp
+            .get(&crate::docs::GetParams {
+                paths: vec!["ops/oncall.md".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(got.docs.len(), 1, "{got:#?}");
+
+        let args = |check_token, review| DeleteArgs {
+            path: "ops/oncall.md".into(),
+            base: blob.clone(),
+            reason: Some("消す".into()),
+            check_token,
+            review,
+            ..Default::default()
+        };
+        let first = dp.delete_doc(args(None, Vec::new())).unwrap();
+        let r = written(first, |t, v| dp.delete_doc(args(t, v)).unwrap());
+        let branch = r.branch.unwrap();
+        assert!(origin_file(&repo, &branch, ".github/docs/ops/oncall.md").is_none());
+    }
+
     /// 文書フォルダがリポジトリのルートのとき、git が `.git` とみなす名前（`git~1`）のフォルダの文書が
     /// ほかの手段で main に入っていても、関係の無い文書の add・delete と、その文書の delete ができる。
     /// 一時 index を使っていたときは、どの OS でも `read-tree` が拒んで何も書けなかった（Windows で使えない名前と同じ仕組み）。
@@ -3329,7 +3542,12 @@ mod tests {
             other => other.unwrap_err(),
         };
         assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
-        assert!(e.message.contains("ツリーに入れられないパス"), "{e:?}");
+        // edit_tree に届く前の文書パスの検証が、理由と次の手順（delete して別のパスで add）を出して断る
+        assert!(
+            e.message.contains("git が `.git` とみなす名前")
+                && e.message.contains("delete してから"),
+            "{e:?}"
+        );
 
         // その文書の delete
         let branch = delete("git~1/x.md").branch.unwrap();
