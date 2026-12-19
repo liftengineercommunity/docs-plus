@@ -875,6 +875,53 @@ mod tests {
     }
 
     #[test]
+    fn status_after_an_hour_without_new_records_shows_success_and_starts_no_push() {
+        for minutes in [65, 70] {
+            let (_repo, dp) = analytics_repo();
+            let dir = dp.cfg.state_dir().unwrap();
+            let lock = crate::write::WriteLock::acquire(&dir).unwrap();
+            let out = dp.push_analytics(&lock, crate::state::now_ms() - minutes * 60_000);
+            assert!(
+                matches!(out, crate::analytics::push::PushOutcome::Pushed { .. }),
+                "{out:?}"
+            );
+            drop(lock);
+            let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+            let a = &v["result"]["analytics"];
+            assert_eq!(a["pushing"], false, "{minutes}: {a}");
+            assert_eq!(a["last_push_status"], "ok", "{minutes}: {a}");
+            assert_eq!(a["unpushed"], 0, "{minutes}: {a}");
+            // push のスレッドを始めていない（始めていれば、書き込みのロックを持つ）
+            assert_eq!(dp.wait_background_push(), None, "{minutes}");
+            assert!(
+                crate::write::WriteLock::try_acquire(&dir)
+                    .unwrap()
+                    .is_some(),
+                "{minutes}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_for_a_user_without_records_starts_no_push() {
+        let repo = TestRepo::new();
+        repo.commit_files(
+            &[("documents/a.md", "---\ntitle: 当番\n---\n夜間\n")],
+            "docs",
+        );
+        let dp = DocsPlus::open(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: None,
+        })
+        .unwrap();
+        let v = call(&dp, "status", &serde_json::Map::new()).unwrap();
+        let a = &v["result"]["analytics"];
+        assert_eq!(a["pushing"], false, "{a}");
+        assert_eq!(a["last_push_status"], "not_yet", "{a}");
+        assert_eq!(dp.wait_background_push(), None);
+    }
+
+    #[test]
     fn status_after_a_background_push_that_fails_shows_the_failure() {
         let (repo, dp) = analytics_repo();
         failed_two_hours_ago(&repo, &dp);

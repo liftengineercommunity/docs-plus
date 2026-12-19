@@ -113,7 +113,7 @@ impl DocsPlus {
     /// （git の失敗を「全部未 push」と見せない）。ファイルが本当に無いときだけ空と比べる。
     /// push と同じ規則で、90 日より古い日は数えない。
     /// まだ書かれていない保留分は数えない（ロックを取らず、書き込みもしない）。
-    fn count_unpushed(&self, now_ms: i64) -> crate::error::Result<usize> {
+    pub(super) fn count_unpushed(&self, now_ms: i64) -> crate::error::Result<usize> {
         // push しない名前（unknown・ASCII 以外など）は、main に自分のファイルが書かれない。`山田 taro` は
         // `taro.json` に、`山田太郎` は `user.json` に落ちて、ほかの人のファイルと比べてしまうので、数えない
         if let Some(reason) = user_push_refusal(&self.cfg.user) {
