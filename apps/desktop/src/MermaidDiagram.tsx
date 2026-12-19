@@ -106,6 +106,7 @@ function themeConfig(dark: boolean): MermaidConfig {
       innerEndBackground: line,
       labelBackgroundColor: surface,
     },
+    // padding は箱の中の文字と枠の間（既定は 15）。横に長い図を少しでも幅に収めるために詰める
     flowchart: { useMaxWidth: true, padding: 12 },
     sequence: { useMaxWidth: true },
     er: { useMaxWidth: true },
@@ -181,6 +182,7 @@ export default function MermaidDiagram({ source }: { source: string }) {
 
   // 既定は幅に合わせて縮めるが、MIN_SCALE より小さくはしない。はみ出す分は面の中で横にスクロールする
   const readableWidth = Math.min(naturalWidth, Math.max(canvasWidth, naturalWidth * MIN_SCALE));
+  // + 1: 幅は小数で測れるので、1px 未満のずれではスクロールにしない
   const scrolls = naturalWidth > 0 && canvasWidth > 0 && readableWidth > canvasWidth + 1;
   useLayoutEffect(() => {
     const svg = canvas.current?.querySelector("svg");
