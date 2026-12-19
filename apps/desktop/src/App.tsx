@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStars, loadStartupStatus, refreshStatus,
   searchDocuments, setDocumentStar,
 } from "./api";
 import type { Facets, Filters, Repository, ReviewDocument, Sort, StarredDoc } from "./api";
+import AttentionMenu from "./AttentionMenu";
 import AuditView from "./AuditView";
 import BranchView from "./BranchView";
 import ConflictView from "./ConflictView";
@@ -12,12 +14,37 @@ import ReviewView from "./ReviewView";
 import StarView from "./StarView";
 import SyncView from "./SyncView";
 import SearchView from "./SearchView";
+import Splitter from "./Splitter";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
 import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
+
+/** 一覧と文書に最低限残す幅。App.css の .panes の clamp と同じ値 */
+const MIN_RESULTS = 288;
+const MIN_DOC = 360;
+const RESULTS_WIDTH_KEY = "results-width";
+
+/** 前に変えた一覧の幅。変えていなければ null（CSS の既定の幅） */
+function savedResultsWidth(): number | null {
+  try {
+    const value = Number(localStorage.getItem(RESULTS_WIDTH_KEY));
+    return value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveResultsWidth(width: number | null) {
+  try {
+    if (width === null) localStorage.removeItem(RESULTS_WIDTH_KEY);
+    else localStorage.setItem(RESULTS_WIDTH_KEY, String(width));
+  } catch {
+    // 保存できなくても、いま開いている間は変えた幅で表示を続ける
+  }
+}
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
 type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
@@ -49,6 +76,9 @@ export default function App() {
   const currentDoc = docHistory[docHistory.length - 1] as { path: string; fromQuery?: string } | undefined;
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
+  const panes = useRef<HTMLDivElement>(null);
+  /** 確定した一覧の幅。ドラッグ中の幅は入れない（動くたびに、開いている文書まで描き直すことになる） */
+  const [resultsWidth, setResultsWidth] = useState(savedResultsWidth);
 
   // 古い応答で新しい結果を上書きしないための連番
   const statusSeq = useRef(0);
@@ -165,10 +195,6 @@ export default function App() {
     ));
   }
 
-  function toggleList(view: Exclude<ListView, "results">) {
-    setListView(listView === view ? "results" : view);
-  }
-
   const conflicts = repository?.status.open_conflicts ?? [];
   /** origin が先にあるコミット数（直近の fetch の時点。分からなければ undefined） */
   const incomingCommits = repository?.status.origin_ahead?.commits;
@@ -193,60 +219,29 @@ export default function App() {
         {repository && (
           <>
             <StatusLine status={repository.status} asOf={repository.asOf} />
-            <nav className="attention-nav" aria-label="気にかけること">
-              <button
-                type="button"
-                className={"attention-button" + (conflicts.length > 0 ? " is-urgent" : "")}
-                aria-pressed={listView === "conflicts"}
-                onClick={() => toggleList("conflicts")}
-              >
-                要判断 <span className="attention-count">{conflicts.length}</span>
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (reviewCount ? " is-some" : "")}
-                aria-pressed={listView === "review"}
-                onClick={() => toggleList("review")}
-              >
-                確認が要る文書{" "}
-                <span className="attention-count">
-                  {reviewCount ?? (review.status === "error" ? "!" : "…")}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "stars"}
-                onClick={() => toggleList("stars")}
-              >
-                ☆ スター{" "}
-                <span className="attention-count">{starCount ?? (stars.status === "error" ? "!" : "…")}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "branches"}
-                onClick={() => toggleList("branches")}
-              >
-                自分のブランチ <span className="attention-count">{repository.status.my_branches.branches.length}</span>
-              </button>
-              <button
-                type="button"
-                className="attention-button"
-                aria-pressed={listView === "audit"}
-                onClick={() => toggleList("audit")}
-              >
-                監査
-              </button>
-              <button
-                type="button"
-                className={"attention-button" + (incomingCommits ? " is-some" : "")}
-                aria-pressed={listView === "sync"}
-                onClick={() => toggleList("sync")}
-              >
-                取り込み <span className="attention-count">{incomingCommits ?? "?"}</span>
-              </button>
-            </nav>
+            <AttentionMenu
+              current={listView}
+              onSelect={setListView}
+              items={[
+                { view: "results", label: query ? "検索結果" : "文書の一覧" },
+                {
+                  view: "conflicts", label: "要判断", count: conflicts.length,
+                  ...(conflicts.length > 0 && { tone: "urgent", badge: "要判断" }),
+                },
+                {
+                  view: "review", label: "確認が要る文書",
+                  count: reviewCount ?? (review.status === "error" ? "!" : "…"),
+                  ...(reviewCount && { tone: "some", badge: "要確認" }),
+                },
+                { view: "stars", label: "☆ スター", count: starCount ?? (stars.status === "error" ? "!" : "…") },
+                { view: "branches", label: "自分のブランチ", count: repository.status.my_branches.branches.length },
+                { view: "audit", label: "監査" },
+                {
+                  view: "sync", label: "取り込み", count: incomingCommits ?? "?",
+                  ...(incomingCommits && { tone: "some", badge: "取り込み" }),
+                },
+              ]}
+            />
             {zoom.maximized && (
               <p className="zoom-status" role="status">
                 {PANE_LABEL[zoom.maximized]}を最大化
@@ -341,7 +336,8 @@ export default function App() {
         </div>
       )}
       {repository && (
-        <div className="panes" data-max={zoom.maximized ?? undefined}>
+        <div ref={panes} className="panes" data-max={zoom.maximized ?? undefined}
+          style={resultsWidth === null ? undefined : { "--results-w": resultsWidth + "px" } as CSSProperties}>
           <section
             className="pane pane-results"
             aria-label="一覧"
@@ -384,6 +380,19 @@ export default function App() {
               <ReviewView review={review} openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
           </section>
+          <Splitter
+            container={panes}
+            width={resultsWidth}
+            bounds={() => ({
+              min: MIN_RESULTS,
+              max: Math.max(MIN_RESULTS, (panes.current?.getBoundingClientRect().width ?? 0) - MIN_DOC),
+            })}
+            onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
+            onCommit={(width) => {
+              setResultsWidth(width);
+              saveResultsWidth(width);
+            }}
+          />
           <section
             className="pane pane-doc"
             aria-label="文書"

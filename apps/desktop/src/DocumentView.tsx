@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Markdown from "react-markdown";
@@ -169,6 +169,8 @@ function DocumentBody({ doc, openDocument, back, star }: {
           },
           img: ({ alt }) => <>{alt}</>,
           pre: MarkdownPre,
+          table: MarkdownTable,
+          td: MarkdownCell,
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
@@ -209,6 +211,71 @@ function DocumentBody({ doc, openDocument, back, star }: {
 function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   const source = node && mermaidSource(node);
   return source === undefined ? <pre>{children}</pre> : <MermaidDiagram source={source} />;
+}
+
+/**
+ * 本文の表。本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする。
+ * はみ出すときだけ、キーボードでもスクロールできるようフォーカスを置ける（どの表にも止まると煩わしい）
+ */
+function MarkdownTable({ node, ...props }: ComponentProps<"table"> & ExtraProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element) return;
+    // + 1: 幅は小数で測れるので、1px 未満のずれではスクロールにしない
+    const update = () => setScrolls(element.scrollWidth > element.clientWidth + 1);
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div ref={box} className="table-scroll" tabIndex={scrolls ? 0 : undefined}
+      role={scrolls ? "region" : undefined} aria-label={scrolls ? tableLabel(node) : undefined}>
+      <table {...props} />
+    </div>
+  );
+}
+
+/**
+ * スクロールする表の箱の名前。スクリーンリーダーのランドマークの一覧で表どうしを見分けられるよう、
+ * 1 行目の見出しを添える（どの表も同じ名前だと、一覧に同じ名前が並ぶ）
+ */
+function tableLabel(table: ExtraProps["node"]): string {
+  const headers = (table ? findAll(table, "th") : []).map((th) => hastText(th).trim()).filter(Boolean);
+  if (headers.length === 0) return "表（横にスクロールできます）";
+  const names = headers.slice(0, 3).join("・") + (headers.length > 3 ? "…" : "");
+  return `表: ${names}（横にスクロールできます）`;
+}
+
+/**
+ * セルの最小の幅（em）。日本語は文字の間で折り返せるので、セルの最小の幅はもともと 1 文字しかなく、
+ * 余りの幅が少ない列では 1 行 2〜3 文字で折り返す。短い文で 1 行が読める 6 文字分は残す
+ */
+const MIN_CELL_EM = 6;
+
+/**
+ * 本文の表のセル。最小の幅は MIN_CELL_EM か、セルの文字の幅の短いほう。どのセルにも同じ最小の幅を
+ * 付けると、「#」や「決定」のような短い列まで広がり、表がすぐ横スクロールになる
+ */
+function MarkdownCell({ node, style, ...props }: ComponentProps<"td"> & ExtraProps) {
+  // 全角は 1em、半角はおよそ 0.55em として、文字の幅を見積もる
+  const width = [...(node ? hastText(node).trim() : "")].reduce((sum, char) => sum + (char.charCodeAt(0) > 0xff ? 1 : 0.55), 0);
+  return <td {...props} style={{ ...style, minWidth: `${Math.min(MIN_CELL_EM, width)}em` }} />;
+}
+
+type HastNode = NonNullable<ExtraProps["node"]>["children"][number];
+
+/** 要素の中の文字。入れ子の要素の端の空白も残すので、前後の空白は呼び出し側で落とす */
+function hastText(node: HastNode | NonNullable<ExtraProps["node"]>): string {
+  if (node.type === "text") return node.value;
+  return "children" in node ? node.children.map(hastText).join("") : "";
+}
+
+function findAll(node: HastNode | NonNullable<ExtraProps["node"]>, tagName: string): HastNode[] {
+  if (node.type === "element" && node.tagName === tagName) return [node];
+  return "children" in node ? node.children.flatMap((child) => findAll(child, tagName)) : [];
 }
 
 function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
