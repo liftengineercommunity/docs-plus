@@ -15,7 +15,7 @@ use crate::config::{
     Overrides, PublicBranchFrom, REMOTE,
 };
 use crate::error::{Code, Error, Result};
-use crate::git::Git;
+use crate::git::{Git, background_command};
 
 /// `.gitignore` の場所（リポジトリのルートから）。
 pub const GITIGNORE_FILE: &str = ".gitignore";
@@ -510,7 +510,7 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
 
 /// `git -C <root> <args>` の終了コードを、0 = Some(true)、1 = Some(false)、それ以外 = None にする。
 fn git_yes_no(root: &Path, args: &[&str]) -> Option<bool> {
-    let out = std::process::Command::new("git")
+    let out = background_command("git")
         .arg("-C")
         .arg(root)
         .args(args)

@@ -13,6 +13,22 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Code, Error, Result};
 
+/// 対話せずに実行する子プロセス。Windows の GUI から起動したときもコンソールを作らない。
+/// 標準入出力の捕捉や、プロセスの終了方法は呼び出し側で設定する。
+pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        // WinBase.h の CREATE_NO_WINDOW。コンソールアプリをコンソールなしで起動する。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 /// `push` の上限時間。push はロックを持ったまま行うので、そのあいだ書き込みを待たせてよい上限として決めた。
 /// ふつうの push は数秒で終わり、重めの pre-push フックや遅いネットワークにも足りる一方、ログイン画面の
 /// 入力待ちなどで止まったときにロックを持ち続けない長さ。（ssh の鍵のパスフレーズは `BatchMode` で待たずに失敗させるので、ここまで待つのは、それ以外の理由で止まったとき）
@@ -44,7 +60,7 @@ fn spawn_in_own_group(c: &mut Command) {
 fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = background_command("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -387,7 +403,7 @@ impl Git {
             }
             _ => {}
         }
-        let out = Command::new("git")
+        let out = background_command("git")
             .arg("-C")
             .arg(start)
             .args(["rev-parse", "--show-toplevel"])
@@ -409,7 +425,7 @@ impl Git {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new("git");
+        let mut c = background_command("git");
         c.arg("-C").arg(&self.root);
         // 認証の入力待ちで固まらないようにする（MCP は stdio を使うので、プロンプトに答えられない）
         c.env("GIT_TERMINAL_PROMPT", "0");
@@ -1272,6 +1288,36 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::{TestRepo, git as git_cmd};
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn background_command_without_console() {
+        const PROBE: &str = "DOCS_PLUS_TEST_BACKGROUND_CONSOLE";
+        if std::env::var_os(PROBE).is_some() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            // SAFETY: 引数のない Win32 API。ハンドルは比較だけに使い、参照しない。
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            println!("no console window");
+            return;
+        }
+        // 同じテストを子プロセスとして起動し、子自身がコンソールを持たないことを確かめる。
+        let output = background_command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git::tests::background_command_without_console",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("no console window"), "{stdout}");
+    }
 
     #[test]
     fn reads_tree_blobs_and_times() {
