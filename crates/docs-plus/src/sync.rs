@@ -25,7 +25,7 @@ use crate::index::is_document_path;
 pub struct OriginAhead {
     /// origin の公開ブランチにあって、ローカルに無いコミットの数
     pub commits: usize,
-    /// そのうち文書フォルダを変えたコミットの数
+    /// そのうち文書フォルダを変えたコミットの数（文書フォルダがリポジトリ直下のときは、`.docs-plus/` だけを変えたものを除く）
     pub doc_commits: usize,
     /// ローカルの公開ブランチにあって、origin に無いコミットの数（1以上なら sync は止まる）
     pub local_only_commits: usize,
@@ -171,18 +171,17 @@ impl DocsPlus {
             return Ok(Some(OriginAhead::default()));
         }
         let ahead = format!("{local}..{origin}");
+        // 文書フォルダがリポジトリ直下のときは、記録の push が `.docs-plus/` に作るコミットを文書の変更に数えない
+        // （索引が隠しフォルダを文書から外すのと同じ）。そのままだと全コミットが文書の変更になり、
+        // 記録の push のたびに sync を勧めてしまう
         let docs: Vec<&str> = if self.cfg.docs_dir.is_empty() {
-            Vec::new()
+            vec![".", ":(exclude).docs-plus"]
         } else {
             vec![self.cfg.docs_dir.as_str()]
         };
         Ok(Some(OriginAhead {
             commits: self.count(&ahead, &[])?,
-            doc_commits: if docs.is_empty() {
-                self.count(&ahead, &[])?
-            } else {
-                self.count(&ahead, &docs)?
-            },
+            doc_commits: self.count(&ahead, &docs)?,
             local_only_commits: self.count(&format!("{origin}..{local}"), &[])?,
         }))
     }
@@ -470,6 +469,34 @@ mod tests {
             "wip\n"
         );
         assert_eq!(dp.sync(false).unwrap().status, "up_to_date");
+    }
+
+    #[test]
+    fn origin_ahead_with_root_docs_dir_does_not_count_analytics_commits_as_document_changes() {
+        let repo = TestRepo::new();
+        let cfg = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some(String::new()),
+        })
+        .unwrap();
+        assert_eq!(cfg.docs_dir, "");
+        let dp = DocsPlus::with_db(cfg, state::open_in_memory().unwrap()).unwrap();
+        push_from_elsewhere(
+            &repo,
+            &[(".docs-plus/analytics/alice.json", "{\"schema\":1}\n")],
+        );
+        push_from_elsewhere(
+            &repo,
+            &[(".docs-plus/analytics/bob.json", "{\"schema\":1}\n")],
+        );
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        let ahead = dp.origin_ahead().unwrap().unwrap();
+        assert_eq!((ahead.commits, ahead.doc_commits), (2, 0));
+
+        push_from_elsewhere(&repo, &[("b.md", "---\ntitle: B\n---\n")]);
+        git(&repo.clone, &["fetch", "-q", "origin"]);
+        let ahead = dp.origin_ahead().unwrap().unwrap();
+        assert_eq!((ahead.commits, ahead.doc_commits), (3, 1));
     }
 
     #[test]
