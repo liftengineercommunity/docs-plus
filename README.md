@@ -8,6 +8,8 @@ docs+ は、リポジトリの中の文書（`documents/` の Markdown）を、A
 
 ## インストール（Apple Silicon の Mac）
 
+初めて使うときは、導入から順に書いた [documents/GETTING-STARTED.md](documents/GETTING-STARTED.md) を見てください。
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
 ```

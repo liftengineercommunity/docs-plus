@@ -24,6 +24,7 @@ docs+ の設計書と、決めたことの記録です。どれが今の正で�
 
 | 文書 | 中身 |
 |---|---|
+| [GETTING-STARTED.md](GETTING-STARTED.md) | docs+ を自分のリポジトリで使い始める手順（導入から、アプリ・コマンド・Claude Code での使い方まで） |
 | [RELEASE-MACOS.md](RELEASE-MACOS.md) | Mac 版をビルドして GitHub Release で公開する手順（メンテナー向け） |
 
 ## 決めたことの記録
