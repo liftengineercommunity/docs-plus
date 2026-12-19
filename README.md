@@ -16,124 +16,64 @@ docs+ は、GitHub のリポジトリに置いた Markdown 文書を、人と AI
 - **確かめる** — 文書のリンク切れ、内容の食い違い、更新の必要な箇所を見つける。
 - **更新する** — AI に文書の変更を頼み、GitHub の Pull Request（PR）でチームの確認を受ける。
 
-## 導入方法（初回だけ）
+## 導入方法（Windows）
 
-**PCに docs+ を用意する → 読みたいリポジトリを指定する → 起動する**
+**実行ファイルを受け取る → 読みたいリポジトリを用意する → 起動する**
 
-チームから実行ファイルを受け取っている場合は、Git を用意して手順4へ進んでください。実行ファイルがない場合は、手順1から始めます。
+### 1. docs+ の実行ファイルを用意する
 
-### 1. 必要なソフトをインストールする
+LIFT またはチームの配布担当者から、次の実行ファイルを受け取り、同じフォルダに置きます。
 
-| ソフト | 用途 |
+| ファイル | 用途 |
 | --- | --- |
-| [Git](https://git-scm.com/downloads/) | リポジトリの取得と GitHub との通信 |
-| [Rust](https://rustup.rs/) | docs+ の実行ファイルを作る |
-| [Node.js](https://nodejs.org/en/download) | デスクトップアプリを作る |
-| [pnpm](https://pnpm.io/installation) | デスクトップアプリの依存関係を管理する |
+| `docs-plus-desktop.exe` | 画面で文書を探す・読む |
+| `docs-plus.exe` | 初期設定、取り込み、CLI・MCP連携 |
 
-デスクトップアプリを作るために、OSごとに必要なライブラリも準備します。詳しくは [Tauri 公式のセットアップ手順](https://v2.tauri.app/start/prerequisites/) を参照してください。
+読みたいリポジトリにアクセスできる Git の環境を用意してください。配布ファイルが手元にない場合は、配布担当者に取得方法を確認してください。
 
-Node.js のインストール後に pnpm を用意する例です。
+### 2. 読みたいリポジトリを用意する
 
-```sh
-npm install -g pnpm@12.15.0
-```
+チームのGitHubリポジトリをPCに取得します。すでに取得している場合は、そのフォルダを使用してください。
 
-### 2. docs+ を取得する
-
-PowerShell またはターミナルを開き、以下を順に実行します。
+docs+ 自体の設計書で試したい場合は、PowerShell で以下を実行します。
 
 ```sh
 git clone https://github.com/liftengineercommunity/docs-plus.git
-cd docs-plus
 ```
-
-### 3. アプリとコマンドを用意する
-
-初回は依存関係の取得とコンパイルに時間がかかります。手順1で必要なソフトを準備してからビルドしてください。
-
-#### 共通のビルド手順
-
-共通のビルド処理は、依存関係のインストール、デスクトップ版のビルド、CLI版のビルドの3つです。実行する場所は `docs-plus` リポジトリのルートです。
-
-```sh
-pnpm --dir apps/desktop install --frozen-lockfile
-pnpm --dir apps/desktop tauri build --no-bundle
-cargo build --locked --release -p docs-plus
-```
-
-#### Windows
-
-**`build.bat` をダブルクリックすると、上の3つのコマンドが順番に実行されます。** 画面に `Build completed successfully.` と表示されれば完了です。
-
-PowerShell から実行する場合はこちらです。
-
-```powershell
-.\build.bat
-```
-
-終了時のキー入力を省略したい場合は `.\build.bat --no-pause` を使ってください。
-
-#### ビルド後のファイル（Windows）
-
-実行ファイルは `target/release/` に作られます。
-
-| 用途 | ファイル名 |
-| --- | --- |
-| デスクトップ版（文書を探す・読む） | `docs-plus-desktop.exe` |
-| CLI版（初期設定、取り込み、MCP 連携） | `docs-plus.exe` |
-
-アプリの配布済みファイルを受け取っている場合は、このビルド作業は不要です。
-
-### 4. 読みたいリポジトリを用意する
-
-GitHub のチームリポジトリをPCに取得します。すでに取得している場合は、そのフォルダを使用してください。手順2で取得した docs+ 自体のリポジトリでも試せます。
-
-`docs-plus` はアプリ本体のフォルダ、`team-project` は読みたい文書を持つフォルダの例です。
 
 docs+ は通常、対象リポジトリの `documents/`（または `Documents/`）内の文書を読みます。
 
-**チームのリポジトリに初めて docs+ を導入する場合だけ**、コマンド版で `init` を実行します。
+### 3. チームで初めて使う場合の設定
 
-#### Windows の例
+チームのリポジトリに初めて docs+ を導入する場合は、コマンド版で `init` を実行します。すでに導入済みのリポジトリを読む場合は、手順4へ進んでください。
 
-手順2で取得した `docs-plus` フォルダから実行します。
-
-```powershell
-.\target\release\docs-plus.exe --repo "C:\work\team-project" init
-.\target\release\docs-plus.exe --repo "C:\work\team-project" status
-```
-
-実行ファイルや対象リポジトリのパスは、自分のPC上の場所に置き換えてください。`init` の案内に沿って共有設定を用意し、文書フォルダに Markdown 文書を置いて公開ブランチに反映します。
-
-すでに docs+ が導入されているリポジトリを読むだけなら、この初期設定は省略できます。
-
-### 5. デスクトップアプリを起動する
-
-#### Windows の起動
-
-手順2で取得した `docs-plus` フォルダから以下を実行します。
+PowerShell で受け取った実行ファイルがあるフォルダを開き、以下を実行します。
 
 ```powershell
-.\target\release\docs-plus-desktop.exe --repo "C:\work\team-project"
+.\docs-plus.exe --repo "C:\work\team-project" init
+.\docs-plus.exe --repo "C:\work\team-project" status
 ```
 
-配布された実行ファイルを使う場合は、`target/release/` の部分をそのファイルの実際の場所に置き換えてください。
+`C:\work\team-project` は、読みたいリポジトリがPCにある実際のフォルダに置き換えてください。`init` の案内に沿って共有設定を用意し、Markdown 文書を公開ブランチに反映します。
+
+### 4. デスクトップアプリを起動する
+
+実行ファイルがあるフォルダで、次のコマンドを実行します。
+
+```powershell
+.\docs-plus-desktop.exe --repo "C:\work\team-project"
+```
 
 画面に文書一覧が表示されれば導入完了です。
 
-#### コマンド版をどのフォルダからでも使う（Windows）
+### コマンド版をどのフォルダからでも使う
 
-以降の `docs-plus` コマンドは、手順3で作成したコマンド版を指します。実行ファイルのパスを毎回入力する手間を省くには、`docs-plus` フォルダで以下を実行します。
-
-Windows（PowerShell）
+以降の `docs-plus` コマンドは、受け取った `docs-plus.exe` を指します。PowerShell で実行ファイルがあるフォルダを開き、次を実行すると、そのPowerShellを閉じるまでどのフォルダからでもコマンドを利用できます。
 
 ```powershell
-$env:Path = "$(Resolve-Path .\target\release);$env:Path"
+$env:Path = "$((Get-Location).Path);$env:Path"
 docs-plus --version
 ```
-
-この PowerShell を開いている間は、別のフォルダへ移動しても `docs-plus` コマンドを使えます。配布版の場合は `target/release` を実行ファイルのあるフォルダに置き換えてください。
 
 ## 使い方
 
@@ -229,6 +169,25 @@ analytics = false
 | 手元の内容が古い | 「取り込み」の件数を確認し、必要な変更を取り込む。 |
 
 問題が続く場合は、[GitHub Issues](https://github.com/liftengineercommunity/docs-plus/issues) で相談してください。エラー表示と、何をしようとしたかが分かると対応しやすくなります。
+
+## ソースからビルドする方へ（開発者向け）
+
+CLI版の開発用コマンドは [Developments.md](Developments.md) の「ビルド」に記載されています。
+
+| 目的 | Makefileのコマンド | 同等のCargoコマンド |
+| --- | --- | --- |
+| デバッグビルド | `make build` | `cargo build` |
+| リリースビルド | `make release` | `cargo build --release` |
+
+Windowsでは、Rust/Cargo が使える開発環境で `docs-plus` リポジトリのルートから `build.bat` を実行することで、`make release` と同じCLI版のビルドが行われます。
+
+```powershell
+.\build.bat
+```
+
+実行ファイルは `target/release/docs-plus.exe` に生成されます。終了時のキー入力を省略する場合は `.\build.bat --no-pause` を実行します。
+
+デスクトップ版の配布用ビルドは、既存の [Makefile](Makefile) の `ui-build` などの開発用手順に従って配布担当者が行います。
 
 ## 詳細資料
 
