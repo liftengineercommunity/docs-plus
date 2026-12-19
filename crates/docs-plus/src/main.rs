@@ -204,6 +204,40 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     lines
 }
 
+/// `docs+ status` の「探されているのに 0 件だった語」の行。無ければ空。
+fn knowledge_gap_lines(gaps: &[docs_plus::analytics::signals::ZeroQuery]) -> Vec<String> {
+    use docs_plus::analytics::WINDOW_DAYS;
+    use docs_plus::analytics::signals::{ZERO_QUERY_MIN_PERSON_DAYS, ZERO_QUERY_MIN_USERS};
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "探されているのに 0 件だった語（直近 {WINDOW_DAYS} 日・{ZERO_QUERY_MIN_USERS} 人以上・{ZERO_QUERY_MIN_PERSON_DAYS} 人日以上）:"
+    )];
+    lines.extend(gaps.iter().map(|z| {
+        format!(
+            "  {}（{} 人日）",
+            docs_plus::analytics::status::one_line(&z.query),
+            z.person_days
+        )
+    }));
+    lines
+}
+
+/// 記録の結果を片づける。保留になったときは、CLI は終わると保留が消えるので書き切るまで待つ（`settle_record`）。
+/// 書けなくても検索・閲覧の結果と終了コードは変えない。CLI には tracing の購読が無いので、書けなかったことは
+/// stderr に 1 行出す（黙って消すと、記録されたと思い込む）。
+fn settle_record(dp: &DocsPlus, outcome: docs_plus::analytics::recorder::RecordOutcome, now: i64) {
+    use docs_plus::analytics::recorder::RecordOutcome;
+    match dp.settle_record(outcome, docs_plus::analytics::RECORD_SETTLE_WAIT, now) {
+        RecordOutcome::Failed(msg) => eprintln!("docs+: 検索の記録に失敗しました: {msg}"),
+        RecordOutcome::Deferred => {
+            eprintln!("docs+: 検索の記録を書けませんでした（別の docs+ がロックを持っています）");
+        }
+        _ => {}
+    }
+}
+
 /// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
 fn warning_lines(warnings: &[String]) -> Vec<String> {
     warnings
@@ -311,6 +345,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("（続きは --offset {next}）");
                 }
             }
+            // 0 件だった語の記録。結果を出したあとに書く。0 件でない検索は何も書かないので、
+            // push の終わりは先に待たない（保留になったときだけ settle_record が待つ）。
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let now = docs_plus::state::now_ms();
+            settle_record(
+                &dp,
+                dp.record_zero(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::List {
             filters,
@@ -379,21 +422,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            // 開いた文書の記録。失敗しても get の結果・終了コードは変えない。
-            // 結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
-            // CLI には tracing の購読が無いので、失敗は stderr に 1 行出す。
-            // ロックが取れず保留になったときは、CLI は終わると保留が消えるので 10 秒まで待って書く。
-            // lazy fetch が別スレッドで始めた記録の push がロックを持っていると、記録が保留になったまま
-            // 終わってしまうので、先に push が終わるのを待つ（結果はもう出してある）。
-            dp.wait_background_push();
+            // 開いた文書の記録。結果を先に出してから記録する（ロック待ちで表示が遅れないように）。
             let now = docs_plus::state::now_ms();
-            let mut outcome = dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now);
-            if outcome == docs_plus::analytics::recorder::RecordOutcome::Deferred {
-                outcome = dp.flush_pending(std::time::Duration::from_secs(10), now);
-            }
-            if let docs_plus::analytics::recorder::RecordOutcome::Failed(msg) = outcome {
-                eprintln!("docs+: 検索の記録に失敗しました: {msg}");
-            }
+            settle_record(
+                &dp,
+                dp.record_get(docs_plus::analytics::Actor::Human, &p, &r, now),
+                now,
+            );
         }
         Command::Status { json: as_json } => {
             let (s, as_of) = dp.status()?;
@@ -459,7 +494,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
-                for line in analytics_lines(&s.analytics) {
+                for line in analytics_lines(&s.analytics)
+                    .into_iter()
+                    .chain(knowledge_gap_lines(&s.knowledge_gaps))
+                {
                     println!("{line}");
                 }
             }
@@ -743,5 +781,30 @@ mod tests {
                 "検索の記録: push 成功（最後に push: 2026-12-11T12:00:00Z / 未 push 件数は数えられません）"
             ]
         );
+    }
+
+    #[test]
+    fn knowledge_gap_lines_list_queries_with_person_days() {
+        use docs_plus::analytics::signals::ZeroQuery;
+        let gaps = vec![
+            ZeroQuery {
+                query: "カナリア".into(),
+                person_days: 2.0,
+            },
+            ZeroQuery {
+                query: "夜間\u{1b}[31m".into(),
+                person_days: 2.5,
+            },
+        ];
+        assert_eq!(
+            knowledge_gap_lines(&gaps),
+            vec![
+                "探されているのに 0 件だった語（直近 30 日・2 人以上・2 人日以上）:",
+                "  カナリア（2 人日）",
+                "  夜間 [31m（2.5 人日）",
+            ]
+        );
+        // 無ければ見出しも出さない
+        assert!(knowledge_gap_lines(&[]).is_empty());
     }
 }

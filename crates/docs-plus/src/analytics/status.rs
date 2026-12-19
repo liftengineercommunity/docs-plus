@@ -102,6 +102,13 @@ impl DocsPlus {
 
     /// `analytics_status` の、現在時刻を渡せる版（90 日の切り捨てが時刻で変わるため）。
     pub(crate) fn analytics_status_at(&self, now_ms: i64) -> AnalyticsStatus {
+        self.ranking_signals(now_ms);
+        self.analytics_status_after_ranking(now_ms)
+    }
+
+    /// `analytics_status_at` の、順位の表を直前に作ってある版。警告はその表を作ったときのものを使う。
+    /// 表を使う側（status）が同じ表から作るので、警告と表が別の時点のものにならず、表の作り直しも 1 回で済む。
+    pub(crate) fn analytics_status_after_ranking(&self, now_ms: i64) -> AnalyticsStatus {
         let mut warnings = Vec::new();
         // push の結果を読む前に調べる。終わっていれば、結果は保存されたあとなので、読む状態は新しい
         let pushing = self.cfg.analytics && self.background_push_running();
@@ -128,15 +135,11 @@ impl DocsPlus {
                 Err(e) => warnings.push(format!("未 push の件数を数えられません（{e}）")),
             }
         }
+        if self.cfg.analytics {
+            warnings.extend(self.analytics_warnings().iter().map(|w| one_line(w)));
+        }
         // 理由には git の出力などが入るので、push の失敗の理由と同じ整え方で 1 行にする
         st.warnings = warnings.iter().map(|w| sanitize_push_error(w)).collect();
-        if self.cfg.analytics {
-            // 順位の表を作って、読めなかった人の警告を得る（全員分は origin のツリーが変わったときだけ
-            // 読み直す。キャッシュが当たれば git は 3 回まで。ツリー ID に 2 回・ローカルの先頭に 1 回）。
-            let _ = self.ranking_signals(now_ms);
-            st.warnings
-                .extend(self.analytics_warnings().iter().map(|w| one_line(w)));
-        }
         st
     }
 
@@ -683,6 +686,40 @@ mod tests {
         // 警告は status の JSON にも出る
         let v = serde_json::to_value(&s).unwrap();
         assert!(v["warnings"][0].as_str().unwrap().contains("bob.json"));
+    }
+
+    #[test]
+    fn knowledge_gaps_count_team_and_own_local_records() {
+        let repo = repo();
+        let yesterday = crate::analytics::day::day_key(day_index(NOW) - 1);
+        repo.commit_files(
+            &[(
+                ".docs-plus/analytics/alice.json",
+                &UserLog::with_zero_queries("alice", &yesterday, &["カナリア", "ひとり"]).to_json(),
+            )],
+            "alice",
+        );
+        let mut dp = open(&repo);
+        // 自分のまだ push していない記録も数える。alice と別の人・別の日に探した「カナリア」で 2 人日になる
+        let out = dp.record_events(
+            Actor::Human,
+            vec![Event::Zero {
+                query: "カナリア".into(),
+            }],
+            NOW,
+        );
+        assert!(
+            matches!(out, super::super::recorder::RecordOutcome::Written(_)),
+            "{out:?}"
+        );
+        let v = serde_json::to_value(dp.ranking_signals(NOW).zero_queries()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!([{ "query": "カナリア", "person_days": 2.0 }])
+        );
+        // opt-out では出さない
+        dp.cfg.analytics = false;
+        assert!(dp.ranking_signals(NOW).zero_queries().is_empty());
     }
 
     #[test]

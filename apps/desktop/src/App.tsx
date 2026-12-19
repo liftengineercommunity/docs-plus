@@ -27,22 +27,24 @@ import "./App.css";
 /** 一覧と文書に最低限残す幅。App.css の .panes の clamp と同じ値 */
 const MIN_RESULTS = 288;
 const MIN_DOC = 360;
+/** 変えた幅を覚えておく localStorage の名前 */
 const RESULTS_WIDTH_KEY = "results-width";
+const APP_WIDTH_KEY = "app-width";
 
-/** 前に変えた一覧の幅。変えていなければ null（CSS の既定の幅） */
-function savedResultsWidth(): number | null {
+/** 前に変えた幅。変えていなければ null（CSS の既定の幅） */
+function savedWidth(key: string): number | null {
   try {
-    const value = Number(localStorage.getItem(RESULTS_WIDTH_KEY));
+    const value = Number(localStorage.getItem(key));
     return value > 0 ? value : null;
   } catch {
     return null;
   }
 }
 
-function saveResultsWidth(width: number | null) {
+function saveWidth(key: string, width: number | null) {
   try {
-    if (width === null) localStorage.removeItem(RESULTS_WIDTH_KEY);
-    else localStorage.setItem(RESULTS_WIDTH_KEY, String(width));
+    if (width === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(width));
   } catch {
     // 保存できなくても、いま開いている間は変えた幅で表示を続ける
   }
@@ -78,9 +80,13 @@ export default function App() {
   const currentDoc = docHistory[docHistory.length - 1] as { path: string; fromQuery?: string } | undefined;
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
+  const app = useRef<HTMLDivElement>(null);
   const panes = useRef<HTMLDivElement>(null);
+  const resultsPane = useRef<HTMLElement>(null);
   /** 確定した一覧の幅。ドラッグ中の幅は入れない（動くたびに、開いている文書まで描き直すことになる） */
-  const [resultsWidth, setResultsWidth] = useState(savedResultsWidth);
+  const [resultsWidth, setResultsWidth] = useState(() => savedWidth(RESULTS_WIDTH_KEY));
+  /** 確定した、画面の中身の最大幅（中央に置き、残りが左右の余白になる）。ドラッグ中の幅は同じく入れない */
+  const [appWidth, setAppWidth] = useState(() => savedWidth(APP_WIDTH_KEY));
 
   // 古い応答で新しい結果を上書きしないための連番
   const statusSeq = useRef(0);
@@ -211,8 +217,31 @@ export default function App() {
     ? { starred: (path: string) => starredPaths.has(path), setStar }
     : undefined;
 
+  /** 画面の中身の左右の端。どちらを動かしても、中央に置いたまま両側の余白が同じだけ変わる */
+  const appEdge = (side: "left" | "right") => (
+    <Splitter
+      className={"app-edge is-" + side}
+      label={side === "left" ? "画面の中身の幅（左端）" : "画面の中身の幅（右端）"}
+      container={app}
+      target={panes}
+      side={side}
+      scale={2}
+      width={appWidth}
+      bounds={() => ({
+        min: MIN_RESULTS + MIN_DOC,
+        max: Math.max(MIN_RESULTS + MIN_DOC, app.current?.clientWidth ?? 0),
+      })}
+      onDrag={(width) => app.current?.style.setProperty("--app-max", width + "px")}
+      onCommit={(width) => {
+        setAppWidth(width);
+        saveWidth(APP_WIDTH_KEY, width);
+      }}
+    />
+  );
+
   return (
-    <div className="app">
+    <div ref={app} className="app"
+      style={appWidth === null ? undefined : { "--app-max": appWidth + "px" } as CSSProperties}>
       <header className="app-header">
         <h1>
           docs+
@@ -343,7 +372,9 @@ export default function App() {
       {repository && (
         <div ref={panes} className="panes" data-max={zoom.maximized ?? undefined}
           style={resultsWidth === null ? undefined : { "--results-w": resultsWidth + "px" } as CSSProperties}>
+          {appEdge("left")}
           <section
+            ref={resultsPane}
             className="pane pane-results"
             aria-label="一覧"
             onPointerDown={() => zoom.activate("results")}
@@ -386,17 +417,19 @@ export default function App() {
             )}
           </section>
           <Splitter
+            className="splitter"
+            label="一覧の幅"
             container={panes}
+            target={resultsPane}
             width={resultsWidth}
             bounds={() => ({
               min: MIN_RESULTS,
-              // 広いウィンドウで左右に付く線は含めない（CSS の clamp の 100% とそろえる）
               max: Math.max(MIN_RESULTS, (panes.current?.clientWidth ?? 0) - MIN_DOC),
             })}
             onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
             onCommit={(width) => {
               setResultsWidth(width);
-              saveResultsWidth(width);
+              saveWidth(RESULTS_WIDTH_KEY, width);
             }}
           />
           <section
@@ -415,6 +448,7 @@ export default function App() {
               star={starControl}
             />
           </section>
+          {appEdge("right")}
         </div>
       )}
     </div>

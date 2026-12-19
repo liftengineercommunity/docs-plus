@@ -16,22 +16,50 @@ docs+ は、GitHub のリポジトリに置いた Markdown 文書を、人と AI
 - **確かめる** — 文書のリンク切れ、内容の食い違い、更新の必要な箇所を見つける。
 - **更新する** — AI に文書の変更を頼み、GitHub の Pull Request（PR）でチームの確認を受ける。
 
-## 導入方法（Windows）
+## 導入方法
 
-**実行ファイルを受け取る → 読みたいリポジトリを用意する → 起動する**
+### Windows（x64）
 
-### 1. docs+ の実行ファイルを用意する
+Gitが使えるPCで、PowerShellを開き、次のコマンドを実行します。
 
-LIFT またはチームの配布担当者から、次の実行ファイルを受け取り、同じフォルダに置きます。
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/windows-install.ps1 -o "$env:TEMP\docs-plus-install.ps1"
+if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\docs-plus-install.ps1" }
+```
 
-| ファイル | 用途 |
-| --- | --- |
-| `docs-plus-desktop.exe` | 画面で文書を探す・読む |
-| `docs-plus.exe` | 初期設定、取り込み、CLI・MCP連携 |
+GitHub Releases の最新版から、CLI版とデスクトップアプリを取得し、SHA-256で確認したうえでインストールします。Rustやpnpmによるビルドは不要です。
 
-読みたいリポジトリにアクセスできる Git の環境を用意してください。配布ファイルが手元にない場合は、配布担当者に取得方法を確認してください。
+- インストール先は `%LOCALAPPDATA%\Programs\docs-plus` です。
+- Windows版の配布状況は [GitHub Releases](https://github.com/liftengineercommunity/docs-plus/releases) で確認できます。Windows版の実行ファイルが公開されてから利用できます。
+- 更新するときは、docs+を閉じて同じ手順を実行します。
+- 削除するときは、上記のインストール先のフォルダを削除します。
 
-### 2. 読みたいリポジトリを用意する
+続けて、同じPowerShellで次を実行します。PowerShellを開き直したときも実行してください。
+
+```powershell
+$env:Path = "$env:LOCALAPPDATA\Programs\docs-plus;$env:Path"
+docs-plus --version
+```
+
+### Mac（Apple Silicon）
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
+```
+
+アプリとCLI版が入ります。もう一度実行すると最新の版に入れ替わります。
+
+```sh
+docs-plus-app         # 今いるリポジトリをアプリで開く（パスを指定することもできます）
+```
+
+- FinderやLaunchpadから開く場合は、どのリポジトリか分からないため読み込めません。
+- Mac版はAppleの公証を受けていません。ブラウザから配布ファイルを取得すると、起動時にmacOSが警告を出します。
+- 削除するときは、インストールの最後に表示されるコマンドを使います。
+
+## 最初の使い方（Windows）
+
+### 1. 読みたいリポジトリを用意する
 
 チームのGitHubリポジトリをPCに取得します。すでに取得している場合は、そのフォルダを使用してください。
 
@@ -43,37 +71,28 @@ git clone https://github.com/liftengineercommunity/docs-plus.git
 
 docs+ は通常、対象リポジトリの `documents/`（または `Documents/`）内の文書を読みます。
 
-### 3. チームで初めて使う場合の設定
+### 2. チームで初めて使う場合の設定
 
-チームのリポジトリに初めて docs+ を導入する場合は、コマンド版で `init` を実行します。すでに導入済みのリポジトリを読む場合は、手順4へ進んでください。
+チームのリポジトリに初めて docs+ を導入する場合は、コマンド版で `init` を実行します。すでに導入済みのリポジトリを読む場合は、手順3へ進んでください。
 
-PowerShell で受け取った実行ファイルがあるフォルダを開き、以下を実行します。
+PowerShell で以下を実行します。
 
 ```powershell
-.\docs-plus.exe --repo "C:\work\team-project" init
-.\docs-plus.exe --repo "C:\work\team-project" status
+docs-plus --repo "C:\work\team-project" init
+docs-plus --repo "C:\work\team-project" status
 ```
 
 `C:\work\team-project` は、読みたいリポジトリがPCにある実際のフォルダに置き換えてください。`init` の案内に沿って共有設定を用意し、Markdown 文書を公開ブランチに反映します。
 
-### 4. デスクトップアプリを起動する
+### 3. デスクトップアプリを起動する
 
-実行ファイルがあるフォルダで、次のコマンドを実行します。
+PowerShellで次のコマンドを実行します。
 
 ```powershell
-.\docs-plus-desktop.exe --repo "C:\work\team-project"
+docs-plus-desktop --repo "C:\work\team-project"
 ```
 
 画面に文書一覧が表示されれば導入完了です。
-
-### コマンド版をどのフォルダからでも使う
-
-以降の `docs-plus` コマンドは、受け取った `docs-plus.exe` を指します。PowerShell で実行ファイルがあるフォルダを開き、次を実行すると、そのPowerShellを閉じるまでどのフォルダからでもコマンドを利用できます。
-
-```powershell
-$env:Path = "$((Get-Location).Path);$env:Path"
-docs-plus --version
-```
 
 ## 使い方
 
@@ -187,10 +206,11 @@ Windowsでは、Rust/Cargo が使える開発環境で `docs-plus` リポジト�
 
 実行ファイルは `target/release/docs-plus.exe` に生成されます。終了時のキー入力を省略する場合は `.\build.bat --no-pause` を実行します。
 
-デスクトップ版の配布用ビルドは、既存の [Makefile](Makefile) の `ui-build` などの開発用手順に従って配布担当者が行います。
+CLI版とデスクトップ版の配布ファイルを作成する方法は [Developments.mdのリリース手順](Developments.md#リリースメンテナー向け) にあります。
 
 ## 詳細資料
 
 - [開発者向けの設定・CLI・MCP・文書の作法](Developments.md)
 - [仕様書](documents/SPEC.md)
+- [ライセンス（MIT）](LICENSE)
 - [設計書と関連資料の一覧](documents/README.md)
