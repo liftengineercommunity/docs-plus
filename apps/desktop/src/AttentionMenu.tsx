@@ -59,6 +59,12 @@ export default function AttentionMenu<V extends string>({ items, current, onSele
   };
 
   const onTriggerKeyDown = (event: KeyboardEvent) => {
+    // マウスで開いたあとは、フォーカスがボタンにある
+    if (event.key === "Escape" && open) {
+      event.preventDefault();
+      close();
+      return;
+    }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
     const focus = event.key === "ArrowDown" ? "first" : "last";
@@ -83,8 +89,11 @@ export default function AttentionMenu<V extends string>({ items, current, onSele
       event.preventDefault();
       close();
     } else if (event.key === "Tab") {
-      // Tab はメニューを抜ける。項目を 1 つずつ辿らせない
-      setOpen(false);
+      // Tab はメニューを抜ける。項目を 1 つずつ辿らせない。フォーカスしている項目が消えると、次にどこへ
+      // 進むかがブラウザしだいになるので、先にボタンへ戻し、そこから既定の動きで進ませる。
+      // Shift + Tab の戻り先はボタンなので、既定の動きは止める（ボタンの前まで戻ってしまう）
+      if (event.shiftKey) event.preventDefault();
+      close();
     }
   };
 
@@ -103,7 +112,12 @@ export default function AttentionMenu<V extends string>({ items, current, onSele
         aria-expanded={open}
         aria-controls={open ? id + "-menu" : undefined}
         // キーボードの Enter・Space から来た click は detail が 0。そのときだけ先頭の項目へ入る
-        onClick={(event) => (open ? setOpen(false) : openWith(event.detail === 0 ? "first" : null))}
+        onClick={(event) => {
+          // macOS の WebKit は、ボタンを押してもフォーカスを当てない。当てておかないと Esc・↑↓ が届かない
+          event.currentTarget.focus();
+          if (open) setOpen(false);
+          else openWith(event.detail === 0 ? "first" : null);
+        }}
         onKeyDown={onTriggerKeyDown}
       >
         <span aria-hidden="true">☰</span>
