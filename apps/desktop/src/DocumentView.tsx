@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Markdown from "react-markdown";
@@ -169,6 +169,7 @@ function DocumentBody({ doc, openDocument, back, star }: {
           },
           img: ({ alt }) => <>{alt}</>,
           pre: MarkdownPre,
+          table: MarkdownTable,
         }}>{doc.body}</Markdown>
       </div>
       <details className="doc-footer" open>
@@ -209,6 +210,31 @@ function DocumentBody({ doc, openDocument, back, star }: {
 function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   const source = node && mermaidSource(node);
   return source === undefined ? <pre>{children}</pre> : <MermaidDiagram source={source} />;
+}
+
+/**
+ * 本文の表。本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする。
+ * はみ出すときだけ、キーボードでもスクロールできるようフォーカスを置ける（どの表にも止まると煩わしい）
+ */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & ExtraProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element) return;
+    // + 1: 幅は小数で測れるので、1px 未満のずれではスクロールにしない
+    const update = () => setScrolls(element.scrollWidth > element.clientWidth + 1);
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div ref={box} className="table-scroll" tabIndex={scrolls ? 0 : undefined}
+      role={scrolls ? "region" : undefined} aria-label={scrolls ? "表（横にスクロールできます）" : undefined}>
+      <table {...props} />
+    </div>
+  );
 }
 
 function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {

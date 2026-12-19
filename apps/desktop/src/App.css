@@ -791,7 +791,7 @@ mark {
 .doc-body ul,
 .doc-body ol,
 .doc-body pre,
-.doc-body table,
+.doc-body .table-scroll,
 .doc-body blockquote {
   margin: 0 0 1.1em;
 }
@@ -853,6 +853,12 @@ mark {
 .doc-body code {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.9em;
+}
+
+/* 本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする */
+.doc-body .table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .doc-body table {
