@@ -204,6 +204,14 @@ fn analytics_lines(a: &docs_plus::analytics::status::AnalyticsStatus) -> Vec<Str
     lines
 }
 
+/// `docs+ search` が stderr に出す警告の行（1 件 1 行）。
+fn warning_lines(warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| format!("docs+: 警告: {}", docs_plus::analytics::status::one_line(w)))
+        .collect()
+}
+
 fn render_excerpt(segs: &[Segment]) -> String {
     use std::io::IsTerminal;
     let bold = std::io::stdout().is_terminal();
@@ -272,6 +280,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
             };
             let (r, as_of) = dp.search(&p)?;
+            // 全員分の記録で読めなかった人の警告。stdout・終了コードは変えず、stderr に 1 行ずつ出す。
+            for line in warning_lines(&dp.analytics_warnings()) {
+                eprintln!("{line}");
+            }
             if as_json {
                 json(&r, &as_of)?;
             } else {
@@ -680,6 +692,38 @@ mod tests {
                 "  警告: 未 push の件数を数えられません（origin に公開ブランチ main がありません）",
             ]
         );
+    }
+
+    #[test]
+    fn analytics_lines_show_warnings_one_line_each() {
+        let mut a = status("ok");
+        a.warnings = vec![
+            "bob.json を読めないため、bob の記録は使いません".into(),
+            "carol.json を読めません".into(),
+        ];
+        let lines = analytics_lines(&a);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].contains("bob.json"), "{lines:?}");
+        assert!(lines[2].contains("carol.json"), "{lines:?}");
+        // 警告が無ければ増えない
+        assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        // opt-out では analytics_status が全員分の警告を作らない（warnings が空）ので、行も増えない
+        let mut off = status("ok");
+        off.enabled = false;
+        assert_eq!(analytics_lines(&off).len(), 1);
+    }
+
+    #[test]
+    fn warning_lines_are_single_lines_for_stderr() {
+        let lines = warning_lines(&["bob.json を読めません\n（{ broken\r\n）".to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("docs+: 警告: bob.json"), "{lines:?}");
+        assert!(!lines[0].contains('\n') && !lines[0].contains('\r'));
+        assert!(warning_lines(&[]).is_empty());
+        // 双方向制御・書式文字・行/段落区切りも空白になる
+        let w = "a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{2028}f\u{2029}g\u{FEFF}h".to_string();
+        let lines = warning_lines(&[w]);
+        assert_eq!(lines[0], "docs+: 警告: a b c d e f g h");
     }
 
     #[test]

@@ -17,7 +17,8 @@ use crate::app::DocsPlus;
 use super::day::{day_index, parse_day_key};
 use super::log::{ActorDay, UserLog};
 use super::store::read_local;
-use super::{AI_WEIGHT, BOOST_CAP, BOOST_Q, BOOST_R, LOCAL_REF, WINDOW_DAYS};
+use super::team::{TeamLogs, read_team};
+use super::{AI_WEIGHT, ANALYTICS_DIR, BOOST_CAP, BOOST_Q, BOOST_R, LOCAL_REF, WINDOW_DAYS};
 
 /// 各ヒットに添える、順位に使った行動の値（MCP の `search` の `signals`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -55,10 +56,15 @@ impl Signals {
     /// 記録（（利用者名, 記録）の並び）から表を作る。`today` は UTC の日番号。
     /// 今日を含む直近 `WINDOW_DAYS` 日だけを数える（今日−29 日は数え、今日−30 日は数えない）。
     pub fn build(logs: &[(String, UserLog)], today: i64) -> Self {
+        Self::build_from(logs.iter().map(|(_, l)| l), today)
+    }
+
+    /// `build` と同じ。記録を 1 人 1 つずつ渡す（同じ人を 2 回渡すと別の人として数える）。
+    fn build_from<'a>(logs: impl IntoIterator<Item = &'a UserLog>, today: i64) -> Self {
         let oldest = today - (WINDOW_DAYS - 1);
         let mut s = Signals::default();
         let mut next_person_day = 0usize;
-        for (_user, log) in logs {
+        for log in logs {
             for (key, day) in &log.days {
                 let Some(d) = parse_day_key(key) else {
                     continue;
@@ -141,47 +147,144 @@ pub fn combined_boost(recency: f64, behavior: f64) -> f64 {
     (recency * behavior).min(BOOST_CAP)
 }
 
-/// 表のキャッシュ。鍵（ローカル記録の先頭, 今日の日番号）が変わったときだけ作り直す。
+/// 表のキャッシュの鍵（origin の公開ブランチの analytics のツリー ID, ローカル記録の先頭, 今日の日番号）。
+type CacheKey = (Option<String>, Option<String>, i64);
+
+/// 表のキャッシュ。鍵が変わったときだけ作り直す。警告（読めなかった人）も一緒に持つ。
 #[derive(Default)]
 pub struct Cache {
-    pub key: Option<(Option<String>, i64)>,
+    pub key: Option<CacheKey>,
     pub signals: Arc<Signals>,
+    pub warnings: Vec<String>,
+    /// 全員分の記録と、それを読んだ origin の analytics のツリー ID。ツリーが同じなら読み直さない
+    /// （自分のローカルの記録や日付だけが変わったときは、これと自分の分から表を作り直す）。
+    pub team: Option<(Option<String>, Arc<TeamLogs>)>,
 }
 
 impl DocsPlus {
-    /// 順位に使う表を返す。自分のローカルの記録（#28・#29）から作る。
+    /// 順位に使う表を返す。origin の公開ブランチにある全員分の記録と、自分のローカルの記録
+    /// （まだ push していない分を含む）から作る。
     ///
-    /// 鍵（ローカル記録の先頭, 今日）が変わったときだけ読み直す。記録が読めない（壊れている・
-    /// git の失敗）ときは warn を出して空の表を返す（検索は止めない。失敗は覚えず、次も試す）。
-    /// `[user] analytics = false` なら空の表。
+    /// 鍵（origin の analytics のツリー ID, ローカル記録の先頭, 今日）が変わったときだけ作り直す。
+    /// 全員分はツリー ID が変わったときだけ読み直す（ローカルの記録や日付だけが変われば、覚えている
+    /// 全員分を使う）。自分のファイル名の分は main の分とローカルの和集合にする（同じ記録を二重に数えない）。
+    /// 壊れた人・未知の schema の人はその人だけ使わず、警告に残す（`analytics_warnings`）。
+    /// 読めない（git の失敗・ローカルの記録が壊れている）ときは warn を出し、読めた分だけで表を作る。
+    /// その結果は覚えず、次も試す。`[user] analytics = false` なら空の表。
     pub fn ranking_signals(&self, now_ms: i64) -> Arc<Signals> {
         if !self.cfg.analytics {
             return Arc::new(Signals::default());
         }
         let today = day_index(now_ms);
-        let tip = self.cfg.git.resolve_commit(LOCAL_REF);
+        let git = &self.cfg.git;
+        let origin_ref = self.cfg.origin_public_ref();
+        // 読めなかった理由（キャッシュせず、警告に残す）
+        let mut failures: Vec<String> = Vec::new();
+        // ツリーを探す git の失敗は「フォルダが無い」と取り違えない。
+        let tree = git.tree_at(&origin_ref, ANALYTICS_DIR).unwrap_or_else(|e| {
+            tracing::warn!("全員分の検索の記録を探せません: {}", e.message);
+            failures.push(format!("全員分の記録を読めません（{}）", e.message));
+            None
+        });
+        let tree_failed = !failures.is_empty();
+        let tip = git.resolve_commit(LOCAL_REF);
         let Ok(mut cache) = self.analytics().ranking.lock() else {
             tracing::warn!("順位の表のロックが壊れています");
             return Arc::new(Signals::default());
         };
-        if cache.key.as_ref() == Some(&(tip, today)) {
+        if !tree_failed
+            && cache
+                .key
+                .as_ref()
+                .is_some_and(|(t, l, d)| *t == tree && *l == tip && *d == today)
+        {
             return Arc::clone(&cache.signals);
         }
-        match read_local(&self.cfg.git, &self.cfg.user) {
-            Ok(local) => {
-                // 鍵には読んだ中身の先頭を使う（上で取った先頭との間に記録が書かれても食い違わない）。
-                let key = (local.tip, today);
-                let user = crate::write::user_slug(&self.cfg.user);
-                let signals = Arc::new(Signals::build(&[(user, local.log)], today));
-                cache.key = Some(key);
-                cache.signals = Arc::clone(&signals);
-                signals
+        // 全員分（origin の公開ブランチが無い・analytics が無ければ空）。ツリーが覚えているものと
+        // 同じなら読み直さない。
+        let cached_team = cache
+            .team
+            .as_ref()
+            .filter(|(t, _)| !tree_failed && *t == tree)
+            .map(|(_, logs)| Arc::clone(logs));
+        let team = match cached_team {
+            Some(team) => team,
+            None => {
+                let mut team_failed = tree_failed;
+                let team = if tree.is_some() {
+                    read_team(git, &origin_ref).unwrap_or_else(|e| {
+                        tracing::warn!("全員分の検索の記録を読めません: {}", e.message);
+                        failures.push(format!("全員分の記録を読めません（{}）", e.message));
+                        team_failed = true;
+                        TeamLogs::default()
+                    })
+                } else {
+                    TeamLogs::default()
+                };
+                let team = Arc::new(team);
+                // 鍵に取ったツリーと読んだツリーが違えば（その間に fetch された等）覚えない。
+                cache.team =
+                    (!team_failed && team.tree == tree).then(|| (tree.clone(), Arc::clone(&team)));
+                team
+            }
+        };
+        // 自分の分: main の分とローカルの和集合
+        let slug = crate::write::user_slug(&self.cfg.user);
+        let mut local_tip = None;
+        let local = match read_local(git, &self.cfg.user) {
+            Ok(l) => {
+                local_tip = l.tip;
+                Some(l.log)
             }
             Err(e) => {
                 tracing::warn!("検索の順位に使う記録を読めません: {}", e.message);
-                Arc::new(Signals::default())
+                failures.push(format!("ローカルの記録を読めません（{}）", e.message));
+                None
             }
+        };
+        // 鍵は読んだ中身に合わせる。ローカルは read_local が返した先頭を使い、全員分は上で取ったツリーと
+        // 読んだツリーが違えば（その間に fetch された等）覚えない。鍵と中身が食い違ったまま当たらないように。
+        let ok = failures.is_empty() && team.tree == tree;
+        let key = (tree, local_tip, today);
+        // ファイル名の完全一致（`<slug>.json`）。大文字小文字だけ違う別人とは混ぜない。
+        let mine = local.map(|local| match team.logs.iter().find(|(u, _)| *u == slug) {
+            Some((_, on_main)) => {
+                let mut merged = on_main.clone();
+                merged.union_with(&local);
+                merged
+            }
+            None => local,
+        });
+        let others = team
+            .logs
+            .iter()
+            .filter(|(u, _)| mine.is_none() || *u != slug)
+            .map(|(_, l)| l);
+        let signals = Arc::new(Signals::build_from(others.chain(mine.as_ref()), today));
+        let mut warnings = team.warnings.clone();
+        warnings.extend(failures);
+        if ok {
+            cache.key = Some(key);
+            cache.signals = Arc::clone(&signals);
+        } else {
+            cache.key = None;
         }
+        cache.warnings = warnings;
+        signals
+    }
+
+    /// 順位の表を作るときに読めなかったものについての警告（1 件 1 行）。全員分の記録で読めなかった人
+    /// （1 人 1 行）と、読めなかった理由（git の失敗・ローカルの記録が壊れている）。
+    /// 直近の `ranking_signals` で読んだ結果。まだ読んでいない・opt-out のときは空。
+    pub fn analytics_warnings(&self) -> Vec<String> {
+        if !self.cfg.analytics {
+            return Vec::new();
+        }
+        self.analytics()
+            .ranking
+            .lock()
+            .map(|c| c.warnings.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -400,6 +503,370 @@ mod tests {
             // 30 日たてば消える。
             let far = dp.ranking_signals(NOW + 40 * 86_400_000);
             assert_eq!(far.reads_30d("ops/a.md"), 0.0);
+        }
+
+        fn today_key() -> String {
+            day_key(day_index(crate::state::now_ms()))
+        }
+
+        fn alice_json(user: &str, query: &str, path: &str) -> String {
+            let mut l = UserLog::new(user);
+            l.add(
+                &today_key(),
+                Actor::Human,
+                &Event::SearchOpen {
+                    query: query.into(),
+                    path: path.into(),
+                },
+            );
+            l.add(
+                &today_key(),
+                Actor::Human,
+                &Event::Open { path: path.into() },
+            );
+            l.to_json()
+        }
+
+        fn team_repo() -> TestRepo {
+            let repo = TestRepo::new();
+            let doc = |t: &str| {
+                format!("---\ntitle: {t}\ntags: [ops]\nsummary: s\n---\nデプロイの手順\n")
+            };
+            repo.commit_files(
+                &[
+                    ("documents/ops/a-other.md", &doc("手順 A")),
+                    ("documents/ops/release.md", &doc("手順 R")),
+                ],
+                "docs",
+            );
+            repo
+        }
+
+        fn search_deploy(dp: &DocsPlus) -> crate::search::SearchResult {
+            dp.search(&crate::search::SearchParams {
+                query: "デプロイ".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0
+        }
+
+        fn score_of(dp: &DocsPlus, path: &str) -> f64 {
+            let r = search_deploy(dp);
+            r.hits.iter().find(|h| h.doc.path == path).unwrap().score
+        }
+
+        #[test]
+        fn other_users_choice_raises_my_search() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let before = score_of(&dp, "ops/release.md");
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let after = score_of(&dp, "ops/release.md");
+            assert!(after > before, "{after} > {before}");
+            assert!(score_of(&dp, "ops/a-other.md") < after);
+            let r = search_deploy(&dp);
+            let top = &r.hits[0];
+            assert_eq!(top.doc.path, "ops/release.md");
+            assert_eq!(top.signals.unwrap().query_opens, 1.0);
+            assert!(dp.analytics_warnings().is_empty());
+        }
+
+        #[test]
+        fn broken_member_is_skipped_with_warning_others_still_work() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[
+                    (
+                        ".docs-plus/analytics/alice.json",
+                        &alice_json("alice", "デプロイ", "ops/release.md"),
+                    ),
+                    (".docs-plus/analytics/bob.json", "{ broken"),
+                ],
+                "team",
+            );
+            let dp = open_dp(&repo);
+            let s = dp.ranking_signals(crate::state::now_ms());
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("bob"));
+            let r = search_deploy(&dp);
+            assert_eq!(r.hits[0].doc.path, "ops/release.md");
+        }
+
+        #[test]
+        fn rereads_only_when_origin_tree_changes() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            let s1 = dp.ranking_signals(now);
+            // 文書だけが変わる main の更新では、analytics のツリーは変わらず読み直さない
+            repo.push_from_other(&[("documents/ops/c.md", "---\ntitle: C\n---\nx\n")], "doc");
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+            let s2 = dp.ranking_signals(now);
+            assert!(Arc::ptr_eq(&s1, &s2));
+            // 別の人の記録が増えれば読み直す
+            repo.push_from_other(
+                &[(
+                    ".docs-plus/analytics/carol.json",
+                    &alice_json("carol", "デプロイ", "ops/a-other.md"),
+                )],
+                "carol",
+            );
+            git(&repo.clone, &["fetch", "-q", "origin"]);
+            let s3 = dp.ranking_signals(now);
+            assert!(!Arc::ptr_eq(&s2, &s3));
+            assert_eq!(s3.reads_30d("ops/a-other.md"), 1.0);
+        }
+
+        #[test]
+        fn local_record_does_not_reread_team_when_origin_tree_is_same() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            assert_eq!(dp.ranking_signals(now).reads_30d("ops/release.md"), 1.0);
+            // alice の記録の中身（blob）を消す。全員分を読み直すと読めなくなる。
+            let blob = git(
+                &repo.clone,
+                &["rev-parse", "origin/main:.docs-plus/analytics/alice.json"],
+            );
+            crate::git::testutil::delete_loose_object(&repo.clone, &blob);
+            // 自分の記録だけが増える（origin の analytics のツリーは同じ）→ 全員分は読み直さない
+            let ev = vec![Event::Open {
+                path: "ops/a-other.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 1.0);
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            assert!(
+                dp.analytics_warnings().is_empty(),
+                "{:?}",
+                dp.analytics_warnings()
+            );
+        }
+
+        #[test]
+        fn broken_own_file_on_main_still_uses_local_and_warns_about_main_only() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let me = crate::write::user_slug(&dp.cfg.user);
+            repo.commit_files(
+                &[(&format!(".docs-plus/analytics/{me}.json"), "{ broken")],
+                "me",
+            );
+            let now = crate::state::now_ms();
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            // ローカルの分は使う
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            // 警告は「main にある分は使わない」（ローカルの分まで使わないとは言わない）
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(
+                w[0].contains(&format!("main にある {me} の記録は使いません")),
+                "{w:?}"
+            );
+        }
+
+        #[test]
+        fn my_unpushed_log_counts_at_once_and_is_not_double_counted() {
+            let repo = team_repo();
+            let dp = open_dp(&repo);
+            let me = crate::write::user_slug(&dp.cfg.user);
+            // main に自分の記録（AI が a-other を開いた）がある
+            let mut l = UserLog::new(&me);
+            l.add(
+                &today_key(),
+                Actor::Ai,
+                &Event::Open {
+                    path: "ops/a-other.md".into(),
+                },
+            );
+            repo.commit_files(
+                &[(&format!(".docs-plus/analytics/{me}.json"), &l.to_json())],
+                "me",
+            );
+            let now = crate::state::now_ms();
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+            // 同じ記録がローカルにもある（push 済みの分がローカルに残っている）→ 二重にならない
+            let ev = vec![Event::Open {
+                path: "ops/a-other.md".into(),
+            }];
+            dp.record_events(Actor::Ai, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+            // まだ push していない分はすぐ効く
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            assert_eq!(s.reads_30d("ops/release.md"), 1.0);
+            assert_eq!(s.reads_30d("ops/a-other.md"), 0.5);
+        }
+
+        #[test]
+        fn opt_out_gives_empty_table_and_no_warnings() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[
+                    (
+                        ".docs-plus/analytics/alice.json",
+                        &alice_json("alice", "デプロイ", "ops/release.md"),
+                    ),
+                    (".docs-plus/analytics/bob.json", "{ broken"),
+                ],
+                "team",
+            );
+            let mut dp = open_dp(&repo);
+            dp.cfg.analytics = false;
+            let s = dp.ranking_signals(crate::state::now_ms());
+            assert_eq!(s.reads_30d("ops/release.md"), 0.0);
+            assert!(dp.analytics_warnings().is_empty());
+        }
+
+        #[test]
+        fn own_file_match_is_exact_not_case_insensitive() {
+            let repo = team_repo();
+            let mut dp = open_dp(&repo);
+            dp.cfg.user = "alice".into();
+            assert_eq!(crate::write::user_slug(&dp.cfg.user), "alice");
+            // main に `Alice.json`（別人）と `alice.json`（自分）。大文字小文字を変えるので
+            // 作業ツリーを通さず、一時 index でツリーを作る。
+            let git = dp.cfg.git.clone();
+            let base = git.resolve_commit("origin/main").unwrap();
+            let mut tree = base.clone();
+            let tmp = repo._tmp.path().join("idx");
+            for (name, user) in [("Alice.json", "Alice"), ("alice.json", "alice")] {
+                let mut l = UserLog::new(user);
+                if user == "Alice" {
+                    l.add(
+                        &today_key(),
+                        Actor::Human,
+                        &Event::Open {
+                            path: "ops/release.md".into(),
+                        },
+                    );
+                }
+                let blob = git.hash_object(l.to_json().as_bytes(), true).unwrap();
+                tree = git
+                    .tree_with_file(&tree, &format!(".docs-plus/analytics/{name}"), &blob, &tmp)
+                    .unwrap();
+            }
+            let commit = git
+                .commit_tree(&tree, &[base.as_str()], "alice", true)
+                .unwrap();
+            git.update_ref("refs/remotes/origin/main", &commit, Some(&base), "test")
+                .unwrap();
+            // 自分のローカルの記録（別人と同じ文書を同じ日に開いた）
+            let now = crate::state::now_ms();
+            let ev = vec![Event::Open {
+                path: "ops/release.md".into(),
+            }];
+            dp.record_events(Actor::Human, ev, now);
+            let s = dp.ranking_signals(now);
+            // 別人 1 人日 + 自分 1 人日。`Alice.json` に混ざると 1 人日に潰れる。
+            assert_eq!(s.reads_30d("ops/release.md"), 2.0);
+            assert!(dp.analytics_warnings().is_empty());
+        }
+
+        /// origin の公開ブランチのコミットのツリーのオブジェクトを消し、git が失敗するようにする。
+        fn corrupt_origin_ref(repo: &TestRepo) {
+            crate::git::testutil::delete_root_tree_object(&repo.clone, "refs/remotes/origin/main");
+        }
+
+        #[test]
+        fn git_failure_on_tree_is_warned_not_cached_as_empty() {
+            let repo = team_repo();
+            repo.commit_files(
+                &[(
+                    ".docs-plus/analytics/alice.json",
+                    &alice_json("alice", "デプロイ", "ops/release.md"),
+                )],
+                "alice",
+            );
+            let dp = open_dp(&repo);
+            let now = crate::state::now_ms();
+            let good = dp.ranking_signals(now);
+            assert_eq!(good.reads_30d("ops/release.md"), 1.0);
+            assert!(dp.analytics_warnings().is_empty());
+            corrupt_origin_ref(&repo);
+            let bad = dp.ranking_signals(now);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("全員分の記録を読めません"), "{w:?}");
+            // 失敗はキャッシュしない（次も試す）
+            let again = dp.ranking_signals(now);
+            assert!(!Arc::ptr_eq(&bad, &again));
+            assert_eq!(dp.analytics_warnings().len(), 1);
+        }
+
+        #[test]
+        fn unreadable_local_log_is_warned() {
+            let repo = repo();
+            let dp = open_dp(&repo);
+            broken_local(&repo);
+            let _ = dp.ranking_signals(NOW);
+            let w = dp.analytics_warnings();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("ローカルの記録を読めません"), "{w:?}");
+        }
+
+        /// ローカルの記録のブランチを、壊れた JSON にする。
+        fn broken_local(repo: &TestRepo) {
+            let oid = git_stdin(repo, &["hash-object", "-w", "--stdin"], b"{ broken");
+            let tree = git_stdin(
+                repo,
+                &["mktree"],
+                format!("100644 blob {oid}\tTest-User.json\n").as_bytes(),
+            );
+            let commit = git(&repo.clone, &["commit-tree", &tree, "-m", "broken"]);
+            git(
+                &repo.clone,
+                &["update-ref", "refs/heads/docs-plus-analytics", &commit],
+            );
+        }
+
+        fn git_stdin(repo: &TestRepo, args: &[&str], input: &[u8]) -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo.clone)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    c.stdin.take().unwrap().write_all(input)?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
 
         #[test]
