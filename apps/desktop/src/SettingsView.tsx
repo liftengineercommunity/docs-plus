@@ -19,13 +19,6 @@ export default function SettingsView({
         <button type="button" className="workspace-button" onClick={onClose}>← 戻る</button>
       </div>
       <div className="setting-row">
-        <h3>UIレイアウト</h3>
-        <div className="setting-choices" role="group" aria-label="UIレイアウト">
-          <button type="button" className="workspace-button" aria-pressed="true">A案</button>
-          <button type="button" className="workspace-button" disabled>B案（準備中）</button>
-        </div>
-      </div>
-      <div className="setting-row">
         <h3>テーマ</h3>
         <div className="setting-choices" role="group" aria-label="テーマ">
           {([["system", "システム"], ["light", "ライト"], ["dark", "ダーク"]] as const).map(([value, label]) => (
