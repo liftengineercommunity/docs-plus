@@ -156,16 +156,16 @@ const HFS_IGNORABLE_CHARS: [char; 16] = [
     '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
 ];
 
-/// パスの区切り 1 つが、Windows の予約名か。文書パスの検証と文書フォルダの検証（`config.rs` の
-/// `clean_dir`）が使う。最初の `.` より前から後ろの空白を落としたものが
+/// パスの区切り 1 つが、Windows の予約名か。文書パスの検証、文書フォルダの検証（`config.rs` の
+/// `clean_dir`）、ref 名と記録のファイル名の区切り（`write.rs` の `avoid_windows_reserved`）が使う
+/// （予約名の判定はここ 1 か所。#99）。最初の `.` より前から後ろの空白を落としたものが
 /// `CON`・`PRN`・`AUX`・`NUL`・`COM0`〜`COM9`・`COM¹`〜`COM³`・`LPT0`〜`LPT9`・`LPT¹`〜`LPT³`・
 /// `CONIN$`・`CONOUT$` のどれかなら真（大文字小文字は問わない）。Windows は名前の後ろの空白を無視する
 /// ので、`con .md` の `con ` も当たる。範囲は git for Windows が拒む名前に、Microsoft の文書が
 /// 予約名とする `COM0` と上付き数字の `¹²³` を足したもの（git 2.55.0.windows.5 はこれらを index に
-/// 入れるが、Windows 11 でも `com¹/a.md` のようなフォルダは checkout で作れない）。ref 名の区切りに
-/// 使う #66 の判定に、これらと `CONIN$`・`CONOUT$` を足したもの（ref 名の区切りには
-/// `escape_ref_part` が ASCII の英数字と `.` `_` `-` しか残さないので、ref 名で #66 の判定と
-/// 結果が変わるのは `COM0` だけ）。
+/// 入れるが、Windows 11 でも `com¹/a.md` のようなフォルダは checkout で作れない）。ref 名の区切りには
+/// `escape_ref_part` が ASCII の英数字と `.` `_` `-` しか残さないので、上付き数字と `CONIN$`・`CONOUT$`
+/// は現れない（ref 名で、git for Windows が拒む名前より広く避けるのは `COM0` だけ）。
 pub(crate) fn is_windows_reserved_part(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or_default();
     // ¹ ² ³ は UTF-8 で C2 B9・C2 B2・C2 B3
