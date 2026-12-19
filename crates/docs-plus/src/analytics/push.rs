@@ -9,10 +9,11 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::app::{DocsPlus, iso8601};
 use crate::config::{Config, REMOTE};
-use crate::error::{Error, Result};
+use crate::error::{Code, Error, Result};
 use crate::write::WriteLock;
 
 use super::day::{day_index, day_key};
@@ -36,7 +37,7 @@ pub struct PushState {
     /// 最後に push できた（Pushed になった）時刻（ミリ秒）。失敗や NothingToPush では進めない。
     #[serde(default)]
     pub last_success_at_ms: Option<i64>,
-    /// `ok`（最後の push が成功か、送るものが無かった）か `failed`。
+    /// `ok`（push できたことがあり、そのあと失敗していない）か `failed`。一度も push できていなければ無い。
     #[serde(default)]
     pub last_outcome: Option<String>,
     /// 失敗の理由。
@@ -58,13 +59,20 @@ pub enum PushOutcome {
     Failed(String),
 }
 
-/// 読む。無い・壊れている・読めないときは既定値（エラーにしない）。BOM は外す。
-pub fn load_push_state(state_dir: &Path) -> PushState {
-    let Ok(bytes) = std::fs::read(state_dir.join(PUSH_STATE_FILE)) else {
-        return PushState::default();
+/// 読む。ファイルが無いときは既定値。読めない・壊れているときは Err（理由の文）。BOM は外す。
+pub fn read_push_state(state_dir: &Path) -> std::result::Result<PushState, String> {
+    let bytes = match std::fs::read(state_dir.join(PUSH_STATE_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PushState::default()),
+        Err(e) => return Err(format!("{PUSH_STATE_FILE} を読めません: {e}")),
     };
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(body).unwrap_or_default()
+    serde_json::from_slice(body).map_err(|e| format!("{PUSH_STATE_FILE} が壊れています: {e}"))
+}
+
+/// 読む。無い・壊れている・読めないときは既定値（push の判断では、状態が無いのと同じに扱う）。
+pub fn load_push_state(state_dir: &Path) -> PushState {
+    read_push_state(state_dir).unwrap_or_default()
 }
 
 /// `fsutil::write_replace`（一時ファイルに書いてから、やり直し付きで rename）で置き換える。
@@ -100,7 +108,10 @@ pub fn redact_url_credentials(raw: &str) -> String {
     out
 }
 
-/// last_error に保存する最大の文字数（status・docs+ status に 1 行で出せる長さ）。変えると、`classify_push_error` が `gh013` で見分ける前提（300 文字で切ると `[remote rejected]` の行が残らない）と、`failure_reason_is_one_line_within_300_chars` がずれる。
+/// last_error に保存する最大の文字数。status・docs+ status に 1 行で出せる長さの目安で、測った値ではない。
+/// 分類は切ったあとの文から語を探すので、大きくすると、今は切れている後ろの行の語（`rejected`・`connection` など）でも
+/// 分類するようになる。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
+/// 切れて、分類できなくなる。
 const ERROR_MAX_CHARS: usize = 300;
 
 /// 失敗の理由を、保存・表示できる形に整える。
@@ -109,11 +120,13 @@ const ERROR_MAX_CHARS: usize = 300;
 pub fn sanitize_push_error(raw: &str) -> String {
     let out = redact_url_credentials(raw);
     // リモートのフックの出力は CR や端末の制御（ESC など）をそのまま含むことがあるので、
-    // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）
+    // CR も行の区切りとし、ほかの制御文字は空白にする（docs+ status で端末にそのまま出さない）。
+    // 書式文字（Cf）は取り除く。U+202E などは見えないまま表示の向きを入れ替え、実際と違う理由に見せられる
     let lines: Vec<String> = out
         .split(['\n', '\r'])
         .map(|l| {
             l.chars()
+                .filter(|&c| get_general_category(c) != GeneralCategory::Format)
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect::<String>()
                 .trim()
@@ -130,14 +143,17 @@ pub fn sanitize_push_error(raw: &str) -> String {
     }
 }
 
+/// 分類のうち、MCP の next_step で次の手順を分けるもの。
+pub const PERMISSION_CLASS: &str = "権限またはブランチ保護で拒否されています";
+pub const CREDENTIAL_CLASS: &str = "資格情報が保存されていません";
+
 /// push の失敗の理由（last_error）を、固定の分類名にする。MCP の next_step にはこれだけを書く
 /// （git の生の出力を、AI への指示の中に入れないため）。
 pub fn classify_push_error(error: &str) -> &'static str {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    // docs+ 自身が出す理由（push_analytics_inner）は、どれも「利用者名」を含むので、固有の語で分ける。
-    // 利用者名を文中に含む理由のうち、名前の後ろに分類の語が来ないもの（既定値・ファイル名を作れない）は
-    // 文頭の固定の文言で見分ける（名前に「既定値」などが入っていてもずれないように）
+    // docs+ 自身が出す理由は、文頭の固定の文言で見分ける。利用者名やファイル名のように外から来る語が
+    // 文中にあり、そこに「既定値」などが入っていても、分類がずれないようにするため
     if e.starts_with("利用者名が既定値") {
         "利用者名が既定値のままです"
     } else if e.starts_with("利用者名からファイル名を作れない") {
@@ -153,15 +169,15 @@ pub fn classify_push_error(error: &str) -> &'static str {
     } else if has(&["取り込みも失敗しました"]) {
         "push 後の取り込み（fetch）にも失敗しました"
     } else if has(&[
-        // 資格情報がキャッシュされていない（D57 で対話を止めているので、入力を求められずに失敗する）。
-        // git 2.55 の文言（資格情報の helper なし・GCM・GIT_TERMINAL_PROMPT=0 だけのとき）
+        // 資格情報が保存されていない。push は対話を止めている（入力を待たない）ので、入力を求められずに失敗する。
+        // 資格情報の helper が無いとき・GCM・GIT_TERMINAL_PROMPT=0 だけのときで、git の文言が違う
         "unable to get password",
         "could not read username",
         "could not read password",
         "terminal prompts disabled",
         "user interactivity has been disabled",
     ]) {
-        "資格情報が保存されていません。git push を一度手で実行して保存してください"
+        CREDENTIAL_CLASS
     } else if !e.contains("remote:")
         && has(&[
             // 自分の側のファイルを書けない失敗。io::Error の文言（`入出力に失敗しました: Permission denied (os error 13)`）と、
@@ -200,14 +216,16 @@ pub fn classify_push_error(error: &str) -> &'static str {
         "forbidden",
         "403",
         "gh006",
-        // GitHub のルールセットの拒否。前置きの行が長く、300 文字で切ると `[remote rejected]` が残らない
+        // GitHub のルールセットの拒否。前置きの行が長く、`[remote rejected]` の行は文末に近いので、先頭の語で見分ける
         "gh013",
         "rule violation",
         "not allowed",
         "rejected",
     ]) {
-        "権限またはブランチ保護で拒否されています"
+        PERMISSION_CLASS
     } else if has(&[
+        // docs+ が git を時間切れで止めたときの文言に入れる印。文言の言い回しが変わっても外れない
+        crate::git::TIMED_OUT_MARK,
         "timed out",
         "timeout",
         "resolve host",
@@ -225,7 +243,9 @@ pub fn classify_push_error(error: &str) -> &'static str {
 }
 
 /// 結果を反映した PushState を返す（Pushed・NothingToPush・Failed のときだけ Some。ほかは保存しないので None）。
-/// NothingToPush は「main に全部ある」ので、状態（last_outcome・last_error）だけ ok にして、前の失敗を消す。
+/// NothingToPush は「main に全部ある」ので、前の失敗を消す。状態は、push できたことがあれば ok、一度も無ければ
+/// 「まだ push していない」に戻す（送ったことが無いのに ok と出すと、記録が main にあると誤読される。
+/// 初めての利用者の最初の get は、記録を書く前に fetch が済むので、送るものが無く、必ずここを通る）。
 /// 何も送っていないので時刻は進めない（`last_attempt_at_ms` を進めると、そのあとの 1 時間は記録を足しても
 /// NotDue になり、設計の「前回の push から 1 時間」より送るのが遅れる。
 /// `last_success_at_ms` を進めると、何も送っていないのに status の「最後に push できた時刻」が 1 時間ごとに進む）。
@@ -240,7 +260,7 @@ fn apply_outcome(prev: &PushState, outcome: &PushOutcome, now_ms: i64) -> Option
             s.last_commit = Some(commit.clone());
         }
         PushOutcome::NothingToPush => {
-            s.last_outcome = Some("ok".into());
+            s.last_outcome = s.last_success_at_ms.map(|_| "ok".to_string());
             s.last_error = None;
         }
         PushOutcome::Failed(msg) => {
@@ -305,6 +325,9 @@ impl DocsPlus {
     /// 読み取りの fetch のあとに呼ぶ。条件（opt-out・fetch の成否・前回の送信から 1 時間）を満たせば、
     /// push を別スレッドで始めて待たずに戻る（始めたら true）。ロックはスレッドに渡し、push が終われば外れる。
     /// その間、ほかの lazy fetch はロックを取れずにスキップし、書き込み系はロックを待つ。
+    /// 送るものが無い（未 push が 0 件）ときは、スレッドを始めない。始めると、書き込みのロックを push の間持ち、
+    /// 記録が無い人の status にも「送信中」と出る。数えられないとき（利用者名の問題・git の失敗など）は始めて、
+    /// 失敗として残す。
     /// 保留分の記録は、呼び出し元の `fetch_origin_with` が書いてあること。
     pub(crate) fn push_analytics_in_background(
         &self,
@@ -313,6 +336,10 @@ impl DocsPlus {
         now_ms: i64,
     ) -> bool {
         if !self.cfg.analytics || self.push_not_due(fetched, now_ms).is_some() {
+            return false;
+        }
+        if self.count_unpushed(now_ms).is_ok_and(|n| n == 0) {
+            finish_push(&self.cfg, PushOutcome::NothingToPush, now_ms);
             return false;
         }
         let Ok(mut slot) = self.background_push().handle.lock() else {
@@ -339,6 +366,16 @@ impl DocsPlus {
                 tracing::warn!("検索の行動の記録を送るスレッドを起動できませんでした: {e}");
                 false
             }
+        }
+    }
+
+    /// 別スレッドの push（`push_analytics_in_background`）がまだ動いているか。待たない。
+    /// 終わるのを待っている最中（入れ物のロックを持っている）なら、動いている。
+    pub(crate) fn background_push_running(&self) -> bool {
+        match self.background_push().handle.try_lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|h| !h.is_finished()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
         }
     }
 
@@ -392,7 +429,7 @@ fn push_with_config(cfg: &Config, lock: &WriteLock, now_ms: i64) -> PushOutcome 
     finish_push(cfg, outcome, now_ms)
 }
 
-/// 失敗の理由から URL の資格情報を伏せ、ログに出し、Pushed か Failed なら PushState を保存して返す。
+/// 失敗の理由から URL の資格情報を伏せ、ログに出し、Pushed・NothingToPush・Failed なら PushState を保存して返す。
 fn finish_push(cfg: &Config, outcome: PushOutcome, now_ms: i64) -> PushOutcome {
     // push・fetch の失敗の文言には、URL の資格情報が入りうる（git やリモートのフックの出力）。
     // ログにも `.git` の下のファイルにも残さない
@@ -449,15 +486,92 @@ pub(super) fn user_push_refusal(user: &str) -> Option<String> {
     None
 }
 
+/// origin の公開ブランチの先頭と、そこにある自分の記録ファイル。
+pub(super) struct MainOwnLog {
+    /// 読んだ時点の origin の公開ブランチの先頭。
+    pub base: String,
+    /// 自分の記録ファイルのパス（リポジトリのルートから）。
+    pub file: String,
+    /// ファイルに書く利用者名。
+    pub slug: String,
+    /// 自分のファイルの blob。ファイルが無ければ None。
+    pub oid: Option<String>,
+    /// 自分のファイルの中身。ファイルが無ければ空。
+    pub log: UserLog,
+}
+
+/// origin の公開ブランチにある自分の記録ファイルを読む。push と、status の未 push の件数が同じ読み方になるよう、
+/// ここだけに置く。ファイルが本当に無いときだけ空の記録にする（git の失敗や壊れたファイルを「無い」にすると、
+/// push が main の記録を上書きし、status が全部未 push と出す）。失敗は、そのまま利用者に出せる理由の文にする。
+pub(super) fn read_main_own_log(cfg: &Config) -> Result<MainOwnLog> {
+    let git = &cfg.git;
+    let slug = crate::write::user_slug(&cfg.user);
+    let file = format!("{ANALYTICS_DIR}/{}", user_file(&cfg.user));
+    let Some(base) = git.resolve_commit(&cfg.origin_public_ref()) else {
+        return Err(Error::new(
+            Code::Git,
+            format!("origin に公開ブランチ {} がありません", cfg.public_branch),
+        ));
+    };
+    let entries = git.ls_tree(&base, ANALYTICS_DIR)?;
+    // 大文字小文字だけ違う別のファイルがあれば、Windows で並べて持てないので push しない
+    let prefix = format!("{ANALYTICS_DIR}/");
+    let file_lower = file.to_lowercase();
+    if let Some(other) = entries.iter().find(|e| {
+        e.path != file && e.path.to_lowercase() == file_lower && e.path.starts_with(&prefix)
+    }) {
+        return Err(Error::new(
+            Code::Git,
+            format!(
+                "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
+                 同じ人なら利用者名（user）の大文字小文字を main にあるファイルの名前にそろえ、\
+                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）",
+                other.path
+            ),
+        ));
+    }
+    let oid = entries
+        .iter()
+        .find(|e| e.path == file && e.is_file())
+        .map(|e| e.oid.clone());
+    let log = match &oid {
+        None => UserLog::new(&slug),
+        Some(oid) => {
+            let blobs = git.read_blobs(std::slice::from_ref(oid))?;
+            let Some(bytes) = blobs.get(oid) else {
+                return Err(Error::new(
+                    Code::Git,
+                    format!(
+                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません。\
+                         記録はローカルに残っており、次の fetch のあとで送り直します"
+                    ),
+                ));
+            };
+            UserLog::parse(bytes).map_err(|e| {
+                Error::new(
+                    Code::Git,
+                    format!(
+                        "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
+                    ),
+                )
+            })?
+        }
+    };
+    Ok(MainOwnLog {
+        base,
+        file,
+        slug,
+        oid,
+        log,
+    })
+}
+
 fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcome> {
     let git = &cfg.git;
     let user = &cfg.user;
     if let Some(reason) = user_push_refusal(user) {
         return Ok(PushOutcome::Failed(reason));
     }
-    let slug = crate::write::user_slug(user);
-    let file = format!("{ANALYTICS_DIR}/{}", user_file(user));
-    // ファイル名が Windows の予約名になることはない（`user_file` が予約名の部分の直後に `_` を足す。#66）ので、ここでは調べない。
     let today = day_index(now_ms);
     let mut local = match read_local(git, user) {
         Ok(l) => l.log,
@@ -476,51 +590,14 @@ fn push_inner(cfg: &Config, _lock: &WriteLock, now_ms: i64) -> Result<PushOutcom
         if attempt > 1 && started.elapsed() >= RETRY_WINDOW {
             break;
         }
-        let Some(base) = git.resolve_commit(&origin_ref) else {
-            return Ok(PushOutcome::Failed(format!(
-                "origin に公開ブランチ {public} がありません"
-            )));
-        };
-        // 0. main の記録のフォルダを見る。git の失敗は「無い」ではない（Err のまま Failed にする）。
-        let entries = git.ls_tree(&base, ANALYTICS_DIR)?;
-        // 大文字小文字だけ違う別のファイルがあれば、Windows で並べて持てないので push しない
-        let prefix = format!("{ANALYTICS_DIR}/");
-        let mine_lower = file.to_lowercase();
-        if let Some(other) = entries.iter().find(|e| {
-            e.path != file && e.path.to_lowercase() == mine_lower && e.path.starts_with(&prefix)
-        }) {
-            return Ok(PushOutcome::Failed(format!(
-                "main に大文字小文字だけ違う記録ファイル（{}）があるため、push しません（{file} と並べると Windows で衝突します）。\
-                 同じ人なら利用者名（user）の大文字小文字を main にあるファイルの名前にそろえ、\
-                 別の人なら利用者名を別の名前に変えてください（そろえると別の人の記録と混ざります）",
-                other.path
-            )));
-        }
         // 1. origin/main の自分のファイル（本当に無いときだけ空。壊れていれば上書きしない）
-        let main_oid = entries
-            .iter()
-            .find(|e| e.path == file && e.is_file())
-            .map(|e| e.oid.clone());
-        let mut merged = match &main_oid {
-            None => UserLog::new(&slug),
-            Some(oid) => {
-                let blobs = git.read_blobs(std::slice::from_ref(oid))?;
-                let Some(bytes) = blobs.get(oid) else {
-                    return Ok(PushOutcome::Failed(format!(
-                        "main の {file} の中身（{oid}）を読めないため push しません。上書きしません。\
-                         記録はローカルに残っており、次の fetch のあとで送り直します"
-                    )));
-                };
-                match UserLog::parse(bytes) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        return Ok(PushOutcome::Failed(format!(
-                            "main の {file} を読めないため push しません（{e}）。上書きしません。直してから再実行してください"
-                        )));
-                    }
-                }
-            }
-        };
+        let MainOwnLog {
+            base,
+            file,
+            slug,
+            oid: main_oid,
+            log: mut merged,
+        } = read_main_own_log(cfg)?;
         // 2. 古い日を落としてから和集合をとる（足されるものが無ければ送るものは無い。
         //    90 日より古い日だけがローカルに残っていても、updated_at だけのコミットは作らない）
         merged.prune(today, KEEP_DAYS);
@@ -690,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_reason_is_one_line_within_300_chars() {
+    fn failure_reason_is_one_line_and_truncated() {
         assert_eq!(
             sanitize_push_error("remote: a\r\nremote: b\n\n  c  \n"),
             "remote: a / remote: b / c"
@@ -705,7 +782,7 @@ mod tests {
 
     #[test]
     fn failure_reason_has_no_cr_or_terminal_controls() {
-        // git 2.55 で、リモートの pre-receive フックの出力の CR と ESC がそのまま stderr に来ることを確かめた形
+        // リモートの pre-receive フックの出力は、CR と ESC がそのまま stderr に来る
         let raw = "remote: a        \rremote: b\u{1b}[31mred\u{1b}[0m        \nTo ../origin.git\n\t! [remote rejected]";
         let e = sanitize_push_error(raw);
         assert!(!e.chars().any(char::is_control), "{e:?}");
@@ -713,6 +790,23 @@ mod tests {
             e,
             "remote: a / remote: b [31mred [0m / To ../origin.git / ! [remote rejected]"
         );
+        assert_eq!(sanitize_push_error(&e), e);
+    }
+
+    #[test]
+    fn failure_reason_has_no_bidi_format_chars() {
+        // 向きを変える文字（U+202A〜202E・2066〜2069・200E・200F）は取り除かれ、日本語と全角の記号は残る
+        let bidi = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}";
+        let e = sanitize_push_error(&format!("拒否{bidi}されました（権限）：ＮＧ！"));
+        assert_eq!(e, "拒否されました（権限）：ＮＧ！");
+        for c in bidi.chars() {
+            assert_eq!(
+                sanitize_push_error(&format!("a{c}b")),
+                "ab",
+                "{:x}",
+                c as u32
+            );
+        }
         assert_eq!(sanitize_push_error(&e), e);
     }
 
@@ -787,7 +881,7 @@ mod tests {
                 "{name}"
             );
         }
-        // 資格情報がキャッシュされていない（D57。対話を止めているので入力を求められない）。git 2.55 の実際の文言
+        // 資格情報が保存されていない（対話を止めているので入力を求められない）。git が実際に出す文言
         let no_helper = sanitize_push_error(
             "main への push に失敗しました: git push に失敗しました: fatal: unable to get password from user\n。記録はローカルに残っており、次回に送り直します",
         );
@@ -797,11 +891,7 @@ mod tests {
         let terminal =
             "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
         for e in [no_helper.as_str(), gcm.as_str(), terminal] {
-            assert_eq!(
-                c(e),
-                "資格情報が保存されていません。git push を一度手で実行して保存してください",
-                "{e}"
-            );
+            assert_eq!(c(e), CREDENTIAL_CLASS, "{e}");
         }
         assert!(c("main に大文字小文字だけ違う記録ファイル").contains("大文字小文字"));
         // push_inner が自分で出す理由は、どれも「不明」に落ちない
@@ -832,7 +922,10 @@ mod tests {
             assert!(got.contains(want), "{reason}: {got}");
             assert!(!got.contains("last_push_error"), "{reason}: {got}");
         }
-        assert!(c("Connection timed out").contains("ネットワーク"));
+        assert_eq!(
+            c("Connection timed out"),
+            "ネットワークまたはタイムアウトの問題です"
+        );
         assert!(c("Could not resolve host: github.com").contains("ネットワーク"));
         assert!(c("なぞのエラー").contains("last_push_error"));
         // 送り直しの回数を使い切った競合は、権限ではなく「重なった」
@@ -843,8 +936,12 @@ mod tests {
         assert!(c("! [rejected] abc -> main (non-fast-forward)").contains("重なりました"));
         // フックやブランチ保護での拒否は、これまでどおり権限
         assert!(c("! [remote rejected] abc -> main (pre-receive hook declined)").contains("権限"));
-        // GitHub のルールセット（GH013）の拒否。前置きの remote: の行が長く、300 文字で切ると
-        // `[remote rejected]` の行は残らないので、先頭の行だけで分かること
+        // GitHub のルールセット（GH013）の拒否は、前置きの行が長く `[remote rejected]` の行が後ろにあるので、
+        // 先頭の行だけで権限と分かること
+        assert!(
+            c("main への push に失敗しました: remote: error: GH013: Repository rule violations found for refs/heads/main.")
+                .contains("権限")
+        );
         let ruleset = sanitize_push_error(
             "main への push に失敗しました: remote: error: GH013: Repository rule violations found for refs/heads/main.        \n\
              remote: Review all repository rules at https://github.com/liftengineercommunity/docs-plus/rules?ref=refs%2Fheads%2Fmain        \n\
@@ -855,7 +952,6 @@ mod tests {
              ! [remote rejected] abc -> main (push declined due to repository rule violations)\n\
              error: failed to push some refs to 'https://github.com/liftengineercommunity/docs-plus.git'",
         );
-        assert!(!ruleset.contains("remote rejected"), "{ruleset}");
         assert!(c(&ruleset).contains("権限"), "{}", c(&ruleset));
         // 分類名に元の文言は入らない
         assert!(!c("secret-token-xyz").contains("secret"));
@@ -1355,9 +1451,9 @@ mod push_tests {
         let dir = dp.cfg.state_dir().unwrap();
         let l = lock(&dp);
         assert_eq!(dp.push_analytics(&l, NOW), PushOutcome::NothingToPush);
-        // NothingToPush は状態だけ ok にする。何も送っていないので、時刻（送信・成功）は進めない
+        // 一度も push できていないので、NothingToPush でも ok にはならない（まだ push していない）。時刻も進めない
         let s = load_push_state(&dir);
-        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_outcome, None);
         assert_eq!(s.last_attempt_at_ms, None);
         assert_eq!(s.last_success_at_ms, None);
         assert_eq!(s.last_commit, None);
@@ -1372,6 +1468,30 @@ mod push_tests {
         assert_eq!(s.last_success_at_ms, Some(NOW + 5));
         assert_eq!(s.last_outcome.as_deref(), Some("ok"));
         assert_eq!(s.last_commit.as_deref(), Some(commit.as_str()));
+    }
+
+    #[test]
+    fn push_timeout_reason_is_classified_as_network() {
+        // git を時間切れで止めたときの、実際のエラーの文言
+        let repo = repo();
+        repo.set_pre_push_hook("#!/bin/sh\nsleep 20\n");
+        let e = crate::git::Git::discover(&repo.clone)
+            .unwrap()
+            .push_with_timeout(
+                REMOTE,
+                "HEAD:refs/heads/slow",
+                std::time::Duration::from_millis(800),
+            )
+            .unwrap_err();
+        assert!(crate::git::is_timeout(&e), "{}", e.message);
+        let saved = sanitize_push_error(&format!(
+            "main への push に失敗しました: {}。記録はローカルに残っており、次回に送り直します",
+            e.message
+        ));
+        assert_eq!(
+            classify_push_error(&saved),
+            "ネットワークまたはタイムアウトの問題です"
+        );
     }
 
     /// push が実際に保存する失敗の理由（切り詰めた例文ではなく）を分類する。
@@ -1516,7 +1636,8 @@ mod after_fetch_tests {
             dp.analytics_after_fetch(&l, true, NOW),
             PushOutcome::Failed(_)
         ));
-        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、ok に戻る。時刻は失敗のときのまま
+        // 権限が戻り、記録が 90 日を過ぎて送るものが無くなると、失敗は消える。一度も push できていないので
+        // ok ではなく「まだ push していない」に戻り、時刻は失敗のときのまま
         std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
         let later = NOW + 100 * 86_400_000;
         assert_eq!(
@@ -1524,10 +1645,47 @@ mod after_fetch_tests {
             PushOutcome::NothingToPush
         );
         let s = load_push_state(&dir);
-        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_outcome, None);
         assert_eq!(s.last_error, None);
         assert_eq!(s.last_attempt_at_ms, Some(NOW));
         assert_eq!(s.last_success_at_ms, None);
+    }
+
+    #[test]
+    fn nothing_to_push_after_failure_keeps_ok_and_the_earlier_success_time() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        record(&dp, vec![open_event("ops/release.md")], NOW);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        record(&dp, vec![open_event("ops/oncall.md")], NOW + HOUR);
+        repo.reject_pushes("権限がありません");
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.analytics_after_fetch(&l, true, NOW + HOUR),
+            PushOutcome::Failed(_)
+        ));
+        assert_eq!(
+            load_push_state(&dir).last_outcome.as_deref(),
+            Some("failed")
+        );
+        std::fs::remove_file(repo.origin.join("hooks").join("pre-receive")).unwrap();
+        let later = NOW + 100 * 86_400_000;
+        assert_eq!(
+            dp.analytics_after_fetch(&l, true, later),
+            PushOutcome::NothingToPush
+        );
+        // 前に push できているので ok に戻り、最後に push できた時刻はそのときのまま
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, Some(NOW + HOUR));
+        assert_eq!(s.last_success_at_ms, Some(NOW));
     }
 
     #[test]
@@ -1668,8 +1826,6 @@ mod fetch_origin_tests {
             ..Default::default()
         };
         let (r, _) = dp.get(&p).unwrap();
-        // get の lazy fetch が別スレッドで始めた push（送るものは無い）が、記録のロックの待ちと重ならないように
-        dp.wait_background_push();
         let out = dp.record_get(crate::analytics::Actor::Human, &p, &r, now);
         assert!(
             matches!(out, crate::analytics::recorder::RecordOutcome::Written(_)),
@@ -1845,6 +2001,73 @@ mod fetch_origin_tests {
         make_lazy_fetch_due(&dp);
         dp.lazy_fetch().unwrap();
         assert_eq!(dp.wait_background_push(), None);
+    }
+
+    #[test]
+    fn lazy_fetch_with_nothing_to_send_starts_no_push_and_keeps_the_state() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        let now = crate::state::now_ms();
+        record(&dp, vec![open_event("ops/release.md")], now);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, now - PUSH_INTERVAL_MS - 5 * 60_000),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        let before = load_push_state(&dir);
+        make_lazy_fetch_due(&dp);
+        assert_eq!(
+            dp.lazy_fetch().unwrap(),
+            crate::lazy_fetch::LazyFetch::Fetched
+        );
+        assert_eq!(dp.wait_background_push(), None);
+        assert!(WriteLock::try_acquire(&dir).unwrap().is_some());
+        assert_eq!(load_push_state(&dir), before);
+    }
+
+    #[test]
+    fn lazy_fetch_with_nothing_to_send_clears_an_old_failure() {
+        let repo = repo();
+        let dp = open(&repo);
+        let dir = dp.cfg.state_dir().unwrap();
+        let now = crate::state::now_ms();
+        record(&dp, vec![open_event("ops/release.md")], now);
+        let l = lock(&dp);
+        assert!(matches!(
+            dp.push_analytics(&l, now - 3 * PUSH_INTERVAL_MS),
+            PushOutcome::Pushed { .. }
+        ));
+        drop(l);
+        // 送れなかった記録は、その間に別の経路で main に入った（送るものが無い）
+        let mut failed = load_push_state(&dir);
+        failed.last_attempt_at_ms = Some(now - 2 * PUSH_INTERVAL_MS);
+        failed.last_outcome = Some("failed".into());
+        failed.last_error = Some("権限がありません".into());
+        save_push_state(&dir, &failed).unwrap();
+        make_lazy_fetch_due(&dp);
+        dp.lazy_fetch().unwrap();
+        assert_eq!(dp.wait_background_push(), None);
+        let s = load_push_state(&dir);
+        assert_eq!(s.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.last_attempt_at_ms, failed.last_attempt_at_ms);
+        assert_eq!(s.last_success_at_ms, failed.last_success_at_ms);
+    }
+
+    #[test]
+    fn lazy_fetch_still_records_the_failure_of_a_user_that_cannot_push() {
+        // 記録が無くても、利用者名の問題は status で分かるように、1 時間ごとに失敗を残す
+        let repo = repo();
+        git(&repo.clone, &["config", "user.name", "unknown"]);
+        let dp = open(&repo);
+        make_lazy_fetch_due(&dp);
+        dp.lazy_fetch().unwrap();
+        let Some(PushOutcome::Failed(reason)) = dp.wait_background_push() else {
+            panic!("Failed ではない");
+        };
+        assert!(reason.starts_with("利用者名が既定値"), "{reason}");
     }
 
     #[test]
