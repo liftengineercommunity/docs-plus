@@ -9,21 +9,15 @@ related: [SPEC.md, SEARCH_ANALYTICS.md]
 
 docs+ は、今いるフォルダの git リポジトリを対象にします。使いたいリポジトリごとに、手順 2〜4 を 1 回ずつ行います。チームの誰かが済ませていれば、ほかの人は手順 1 のあと、最新の main を取り込んで手順 5 に進めます。
 
-## 1. docs+ を入れる（Mac 1 台につき 1 回）
+## 1. docs+ を入れる（1 台につき 1 回）
 
-Apple Silicon（M1 以降）の Mac では、次の 1 行で入ります。ほかの環境では、リポジトリの README の「ビルド」を見てください。
+[README のインストール手順](https://github.com/liftengineercommunity/docs-plus/blob/main/README.md#インストール) に従って、使っている OS の docs+ を入れます。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
 docs-plus --version
 ```
 
-`command not found` と出たら、PATH を通します。
-
-```sh
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
-```
+Windows でコマンドが見つからない場合は PowerShell を開き直してください。Mac ではインストールの最後に表示される PATH 設定の案内に従ってください。
 
 ## 2. 使いたいリポジトリで準備する
 
@@ -109,8 +103,17 @@ docs-plus --repo ~/path/to/リポジトリ status
 
 使いたいリポジトリの中で、1 回登録します。登録は、そのリポジトリでだけ効きます。
 
+Mac:
+
 ```sh
 claude mcp add docs-plus -- ~/.local/bin/docs-plus mcp
+claude mcp list
+```
+
+Windows（PowerShell）:
+
+```powershell
+claude mcp add docs-plus -- "$env:LOCALAPPDATA\Programs\docs-plus\docs-plus.exe" mcp
 claude mcp list
 ```
 

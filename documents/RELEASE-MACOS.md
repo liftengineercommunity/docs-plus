@@ -14,7 +14,7 @@ related: [SPEC.md]
 ## 用意するもの
 
 - Apple Silicon（M1 以降）の Mac
-- README の「ビルド」と「デスクトップアプリ」を動かせる環境（Rust・Node.js・pnpm）
+- [開発者向け資料](https://github.com/liftengineercommunity/docs-plus/blob/main/Developments.md#ビルド) の「ビルド」と「デスクトップアプリ」を動かせる環境（Rust・Node.js・pnpm）
 - このリポジトリに書き込める GitHub アカウントでログインした `gh`（`gh auth status` で確かめる）
 
 Apple の開発者登録は要りません。署名は ad-hoc（身元を示さない署名）で、公証は受けません。

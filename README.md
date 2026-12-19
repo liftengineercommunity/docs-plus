@@ -1,125 +1,73 @@
-# docs-plus
-CIRCLE BATTLE STAGE
+# docs+（ドックスプラス）
 
-docs+ は、リポジトリの中の文書（`documents/` の Markdown）を、AI と人間が同じ索引で探し、AI が書き、AI が重複・食い違いに気づくための道具です。
-正本は GitHub の公開ブランチで、書いたものは PR でレビューされてから正本になります。
+開発元 LIFT
 
-- 仕様: [documents/SPEC.md](documents/SPEC.md)／MCP: [documents/MCP_DESIGN.md](documents/MCP_DESIGN.md)／決めること: [documents/OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md)
+**チームの仕様書や手順書を、必要なときにすぐ探せる。**
 
-## インストール（Apple Silicon の Mac）
+docs+ は、GitHub のリポジトリにある Markdown 文書を、人と AI が一緒に検索・閲覧・管理するツールです。
 
-初めて使うときは、導入から順に書いた [documents/GETTING-STARTED.md](documents/GETTING-STARTED.md) を見てください。
+## インストール
+
+Git が使える環境で、OS に合ったコマンドを実行してください。CLI版とデスクトップアプリが入ります。
+
+### Windows（x64）
+
+Windows版が [GitHub Releases](https://github.com/liftengineercommunity/docs-plus/releases) に公開された後、PowerShell を開き、次の1行を実行します。
+
+Windows 10 などで WebView2 が未導入の場合は、[Microsoft の WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) が必要です。
+
+```powershell
+$installer = Join-Path $env:TEMP 'docs-plus-install.ps1'; curl.exe -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/windows-install.ps1 -o $installer; if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer }
+```
+
+インストールが完了したら、PowerShell を開き直してください。更新するときは、アプリを閉じて同じコマンドを実行します。
+
+### Mac（Apple Silicon）
+
+ターミナルを開き、次のコマンドを実行します。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/liftengineercommunity/docs-plus/main/mac-install.sh | sh
 ```
 
-コマンド（`docs-plus`）とデスクトップアプリが入ります。もう一度実行すると最新の版に入れ替わります。アプリは、文書のあるリポジトリの中で開きます。
+インストール時の案内に従ってください。更新するときも同じコマンドを実行します。Appleの公証を受けていないため、ブラウザから直接取得した場合はmacOSの警告が出ます。
+
+ビルド済みのファイルは [GitHub Releases](https://github.com/liftengineercommunity/docs-plus/releases) から取得できます。各OSの配布ファイルが公開されてから利用できます。
+
+## 文書を読む
+
+初めて自分のリポジトリで使うときは [導入から使い始めるまでの手順](documents/GETTING-STARTED.md) を参照してください。
+
+文書のあるGitリポジトリのフォルダで、次のコマンドを実行します。
 
 ```sh
-docs-plus-app         # 今いるリポジトリをアプリで開く（docs-plus-app <パス> で別のリポジトリ）
+docs-plus-app
 ```
 
-- Finder や Launchpad から開くと、どのリポジトリか分からないので読み込めません。
-- Apple の公証は受けていません。上のコマンドではなく、ブラウザで [Releases](https://github.com/liftengineercommunity/docs-plus/releases) から取ると、開くときに macOS が警告を出します。
-- 消すときは、インストールの最後に表示されるコマンドを使います。
-- ほかの OS と Intel の Mac では、下の手順でビルドしてください。
+別のリポジトリを開きたいときは `docs-plus-app "フォルダのパス"` と指定します。
 
-## ビルド
+1. 画面上部に検索語を入力して検索します。
+2. 左側の結果を選ぶと、右側に本文が表示されます。
+3. 必要に応じてタグ・フォルダで絞り込んだり、スターを付けてよく読む文書を見つけやすくできます。
 
-```sh
-make build            # target/debug/docs-plus
-make release          # target/release/docs-plus
-```
+チームで初めて docs+ を導入する場合は、対象のリポジトリで `docs-plus init` を実行して案内に従ってください。
 
-## 使い方（人間）
+## AI と一緒に使う
 
-リポジトリの中で実行します（`--repo` で別のリポジトリも指定できます）。
+MCP 対応の AI クライアントでも同じ文書を検索・閲覧できます。登録方法は `docs-plus init` の案内と [開発者向け資料](Developments.md) を参照してください。
 
-```sh
-docs-plus init                         # 導入: 設定ファイルを作り、前提を確かめて手順を案内する。MCP と監査の設定例を表示する
-docs-plus status                       # 鮮度・文書数・未解決の食い違い・自分のブランチ・origin の先行
-docs-plus search デプロイ 手順          # 空白区切りは AND
-docs-plus search 決済 [api]             # [ラベル] はタグでの絞り込み
-docs-plus list --newest                # 更新が新しい順の一覧
-docs-plus get ops/oncall.md --section 連絡
-docs-plus audit                        # 作法・リンク切れ・表記ゆれ。問題があれば終了コード 1
-docs-plus sync --dry-run               # ローカルの公開ブランチを origin に ff-only で進められるか（--dry-run を外すと進める）
-docs-plus star ops/oncall.md           # 自分用のスターを付ける（unstar で外す・stars で一覧）
-```
+## 検索・閲覧の記録
 
-どのコマンドも `--json` で MCP と同じ形（`as_of` と `result`）を出します。
+チームで検索結果を改善するため、検索語や閲覧した文書などの行動を記録し、チームのリポジトリに共有します。記録の停止方法は [検索の記録について](documents/SEARCH_ANALYTICS.md) を参照してください。
 
-## 使い方（AI / MCP）
+## 困ったとき
 
-AI クライアントに stdio の MCP サーバーとして登録します。例（Claude Code）:
+- 起動できない場合は、対象フォルダが Git リポジトリか確認してください。
+- 文書が見つからない場合は、検索条件や文書フォルダ（`documents/` または `Documents/`）を確認してください。
+- 問題が続く場合は [GitHub Issues](https://github.com/liftengineercommunity/docs-plus/issues) から相談できます。
 
-```sh
-claude mcp add docs-plus -- /path/to/docs-plus mcp
-```
+## 詳細資料
 
-リポジトリのルートで起動されれば、そのリポジトリの文書を読みます。ツールは `search` / `list` / `get` / `status` / `audit` / `add` / `update` / `delete` / `report_conflict` / `resolve_conflict` / `list_conflicts` / `sync` です（[MCP_DESIGN.md](documents/MCP_DESIGN.md) 2章）。
-
-読み書きの基準は、ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）です。
-
-- 読むツール（`search` / `list` / `get` / `status`。CLI の同じコマンドも）は、最後の fetch から 5 分たっていれば、読む前に fetch します。読む対象はローカルの公開ブランチのままで、fetch に失敗しても読む処理は止めず、`as_of` の `fetch_status` で伝えます。
-- 書き込み（`add` / `update` / `delete`）は、作業ツリーと今いるブランチには触りません。fetch してから、自分のブランチ `docs+/<利用者>/…` にコミットして push し、PR 作成の URL を返します。fetch に失敗しても書き込みは止めず、`as_of` の `fetch_status` で伝えます。
-- origin の公開ブランチが先に進んでいると、`status` の `origin_ahead` に出ます。`docs-plus sync`（MCP の `sync`）でローカルの公開ブランチを ff-only で進めます。作業ブランチへの取り込み（merge / rebase）はしません。
-
-## 設定
-
-設定は無くても動きます（文書フォルダは `documents/`、無ければ `Documents/` を探します）。変えるときは次の場所に書きます（[OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md) #5）。
-
-| 設定 | 置き場所 |
-|---|---|
-| 文書フォルダ・公開ブランチ（チームで共通） | リポジトリにコミットする `.docs-plus/config.toml` |
-| 利用者名・検索の記録を取らない（人ごと） | git の管理から外す `.docs-plus/config.local.toml` |
-| その場だけ | `--repo <パス>`／`--docs-dir <フォルダ>` |
-
-同じ値が複数あるときは、引数 → `config.local.toml` → `config.toml` → 自動で決めた値、の順に優先します。利用者名が無ければ git の `user.name` を使います。
-
-```toml
-# .docs-plus/config.toml
-[docs]
-dirs = ["documents"]
-public_branch = "main"
-```
-
-```toml
-# .docs-plus/config.local.toml（.gitignore に入れる）
-[user]
-name = "moto060314"
-analytics = false
-```
-
-- 読ませない文書は、文書フォルダ直下の `.docsplusignore` に gitignore と同じ書き方で書きます。
-- 消すほどではないが目立たせたくない文書は、frontmatter に `status: archived` を付けます（`--include-archived` のときだけ出ます）。
-- ローカルの状態は `.git/docs-plus/` に置きます（リポジトリには入りません）。fetch の状態とスターは `state.sqlite3`（スターだけは Git から作り直せないので、消すと失われます）、判断待ちの食い違いは `conflicts/<id>.yml` です。
-
-## 文書の形
-
-```markdown
----
-title: 決済 API のエラー仕様
-tags: [api, 決済]
-summary: エラーコードと返却形式の一覧（1行・80文字まで）
-related: [spec/payment-flow.md]
-sources: [https://github.com/org/repo/issues/1]
----
-
-本文
-```
-
-## リリース（メンテナー向け）
-
-Apple Silicon の Mac 版は、`make mac-release` でビルドして GitHub の下書きの Release に載せ、試してから公開します。手順は [documents/RELEASE-MACOS.md](documents/RELEASE-MACOS.md) にあります。
-
-ほかの OS の分は、その OS の上でビルドして同じ Release に足します。今あるのは Apple Silicon の Mac だけです。足すときは次の形にそろえます。
-
-- `scripts/package-<os>.*` を作り、`target/dist/<os>-<arch>/` に配布物と `SHA256SUMS-<os>-<arch>` を置く（例: `windows-x64`。手本は `scripts/package-macos.sh`）
-- 配布物の名前は `docs-plus-<os>-<arch>.*`（コマンド）と `docs-plus-app-<os>-<arch>.*`（アプリ）にし、版は入れない
-- `scripts/release-draft.sh <os>-<arch>` で載せる。同じ版には、どの OS の分も同じコミットから作ったものだけを載せられる。公開したあとでも、まだ無い OS の分は足せる
-
-## ライセンス
-
-[MIT](LICENSE)
+- [開発者向け資料・ソースからのビルド](Developments.md)
+- [仕様書・設計資料](documents/README.md)
+- [ライセンス（MIT）](LICENSE)
