@@ -243,7 +243,7 @@ function MarkdownTable({ node, ...props }: ComponentProps<"table"> & ExtraProps)
  * 1 行目の見出しを添える（どの表も同じ名前だと、一覧に同じ名前が並ぶ）
  */
 function tableLabel(table: ExtraProps["node"]): string {
-  const headers = (table ? findAll(table, "th") : []).map(hastText).filter(Boolean);
+  const headers = (table ? findAll(table, "th") : []).map((th) => hastText(th).trim()).filter(Boolean);
   if (headers.length === 0) return "表（横にスクロールできます）";
   const names = headers.slice(0, 3).join("・") + (headers.length > 3 ? "…" : "");
   return `表: ${names}（横にスクロールできます）`;
@@ -261,15 +261,16 @@ const MIN_CELL_EM = 6;
  */
 function MarkdownCell({ node, style, ...props }: ComponentProps<"td"> & ExtraProps) {
   // 全角は 1em、半角はおよそ 0.55em として、文字の幅を見積もる
-  const width = [...(node ? hastText(node) : "")].reduce((sum, char) => sum + (char.charCodeAt(0) > 0xff ? 1 : 0.55), 0);
+  const width = [...(node ? hastText(node).trim() : "")].reduce((sum, char) => sum + (char.charCodeAt(0) > 0xff ? 1 : 0.55), 0);
   return <td {...props} style={{ ...style, minWidth: `${Math.min(MIN_CELL_EM, width)}em` }} />;
 }
 
 type HastNode = NonNullable<ExtraProps["node"]>["children"][number];
 
+/** 要素の中の文字。入れ子の要素の端の空白も残すので、前後の空白は呼び出し側で落とす */
 function hastText(node: HastNode | NonNullable<ExtraProps["node"]>): string {
   if (node.type === "text") return node.value;
-  return "children" in node ? node.children.map(hastText).join("").trim() : "";
+  return "children" in node ? node.children.map(hastText).join("") : "";
 }
 
 function findAll(node: HastNode | NonNullable<ExtraProps["node"]>, tagName: string): HastNode[] {
