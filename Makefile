@@ -5,7 +5,7 @@
 
 UI_DIR := apps/desktop
 
-.PHONY: help build release run test fmt fmt-check lint lint-fix check ci clean ui-install ui-dev ui-build ui-check ui-lint ui-test
+.PHONY: help build release run test fmt fmt-check lint lint-fix check ci clean ui-install ui-dev ui-build ui-check ui-lint ui-test mac-package mac-release
 
 help: ## コマンド一覧を表示
 	@grep -E '^[a-zA-Z0-9_.-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -68,3 +68,12 @@ ui-lint: ## デスクトップアプリの Rust 側を clippy で静的解析
 
 ui-test: ## デスクトップアプリの Rust 側をテスト実行
 	cargo test --locked -p docs-plus-desktop
+
+mac-package: ## Apple Silicon の Mac 向けの配布物を target/dist に作る
+	scripts/package-macos.sh
+
+# 長いビルドの前に、載せられる状態かを確かめる
+mac-release: ## Mac の配布物を作り、GitHub の下書きの Release に載せる (公開は GitHub の画面で行う)
+	scripts/release-draft.sh check
+	scripts/package-macos.sh
+	scripts/release-draft.sh macos-arm64
