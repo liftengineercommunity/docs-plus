@@ -2,10 +2,19 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { Mermaid, MermaidConfig } from "mermaid";
 import { errorMessage } from "./useRequest";
 
-/** Mermaid は大きいので、図のある文書を開いたときに初めて読み込む。読み込みは一度だけ */
+/**
+ * Mermaid は大きいので、図のある文書を開いたときに初めて読み込む。読み込みは一度だけ。
+ * 失敗した Promise を持ち続けると以後どの図も描けないので、失敗したら捨てて次の図で読み込み直す
+ */
 let loading: Promise<Mermaid> | undefined;
 function loadMermaid(): Promise<Mermaid> {
-  loading ??= import("mermaid").then((module) => module.default);
+  loading ??= import("mermaid").then(
+    (module) => module.default,
+    (error: unknown) => {
+      loading = undefined;
+      throw error;
+    },
+  );
   return loading;
 }
 
