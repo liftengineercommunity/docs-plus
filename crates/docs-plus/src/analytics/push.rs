@@ -109,7 +109,8 @@ pub fn redact_url_credentials(raw: &str) -> String {
 }
 
 /// last_error に保存する最大の文字数。status・docs+ status に 1 行で出せる長さの目安で、測った値ではない。
-/// 大きくしても分類は変わらない。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
+/// 分類は切ったあとの文から語を探すので、大きくすると、今は切れている後ろの行の語（`rejected`・`connection` など）でも
+/// 分類するようになる。小さくしすぎると、文頭の前置きのあとに来る分類の語（`gh013`・`fetch first` など）が
 /// 切れて、分類できなくなる。
 const ERROR_MAX_CHARS: usize = 300;
 
