@@ -163,7 +163,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "add",
-            "新しい文書を作る。先に search で既存の文書を探し、足りるなら update を使うこと。確かめるべき文書があると、書き込まずに status: needs_review と candidates・check_token を返す。候補を get で読んで確かめ、check_token と review を付けてもう一度呼ぶと、自分のブランチにコミットして push する（PR でレビューされるまで正本ではない）。",
+            "新しい文書を作る。先に search で既存の文書を探し、足りるなら update を使うこと。同じパスの文書や、大文字小文字（と Unicode の正規化）だけが違うパス・フォルダの文書が既にあるとエラーになる（Windows・macOS では同じファイル・フォルダになるため。既にある綴りに合わせる）。確かめるべき文書があると、書き込まずに status: needs_review と candidates・check_token を返す。候補を get で読んで確かめ、check_token と review を付けてもう一度呼ぶと、自分のブランチにコミットして push する（PR でレビューされるまで正本ではない）。",
             json!({
                 "type": "object",
                 "properties": {

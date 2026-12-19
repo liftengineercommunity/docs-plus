@@ -1091,25 +1091,55 @@ impl Git {
         tip: &str,
         dir: &str,
     ) -> Result<Vec<String>> {
+        let out = self.diff_since_merge_base("--name-only", base, tip, dir)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// `changed_paths_since_merge_base` に、変わり方（`A` 追加・`D` 削除・`M` 変更など）を添えたもの。
+    pub(crate) fn changes_since_merge_base(
+        &self,
+        base: &str,
+        tip: &str,
+        dir: &str,
+    ) -> Result<Vec<(char, String)>> {
+        let out = self.diff_since_merge_base("--name-status", base, tip, dir)?;
+        let mut fields = out
+            .split(|b| *b == 0)
+            .filter(|f| !f.is_empty())
+            .map(|f| String::from_utf8_lossy(f).into_owned());
+        let mut changes = Vec::new();
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            changes.push((status.chars().next().unwrap_or('M'), path));
+        }
+        Ok(changes)
+    }
+
+    /// 文書フォルダの名前に `*` や `[` があっても、パターンとして読まれないよう `--literal-pathspecs` で渡す。
+    fn diff_since_merge_base(
+        &self,
+        format: &str,
+        base: &str,
+        tip: &str,
+        dir: &str,
+    ) -> Result<Vec<u8>> {
         let range = format!("{base}...{tip}");
         let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
             "--no-renames",
-            "--name-only",
+            format,
             "-z",
             &range,
         ];
         if !dir.is_empty() {
             args.extend(["--", dir]);
         }
-        let out = self.run(&args)?;
-        Ok(out
-            .split(|b| *b == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect())
+        self.run(&args)
     }
 }
 
