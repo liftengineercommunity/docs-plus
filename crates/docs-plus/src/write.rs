@@ -1835,13 +1835,33 @@ impl DocsPlus {
             ) = (&hit.source, other_source)
         {
             let kind = if hit.folder { "フォルダ" } else { "パス" };
+            let (whose, which, hints) = if a == b {
+                (
+                    "自分の未マージのブランチの中で",
+                    format!(
+                        "ブランチ {a} に {} と {other} の両方があります",
+                        hit.existing
+                    ),
+                    own_branch_hint(a, *a_refs),
+                )
+            } else {
+                (
+                    "自分の未マージのブランチどうしで、",
+                    format!(
+                        "ブランチ {a} には {}、ブランチ {b} には {other} があります",
+                        hit.existing
+                    ),
+                    format!(
+                        "{}{}",
+                        own_branch_hint(a, *a_refs),
+                        own_branch_hint(b, *b_refs)
+                    ),
+                )
+            };
             return Err(Error::new(
                 Code::AlreadyExists,
                 format!(
-                    "自分の未マージのブランチどうしで、大文字小文字だけが違う{kind}があり、食い違っています: {path}（ブランチ {a} には {}、ブランチ {b} には {other} があります。どちらかのブランチを直すか消してから、もう一度 add してください{}{}）",
-                    hit.existing,
-                    own_branch_hint(a, *a_refs),
-                    own_branch_hint(b, *b_refs)
+                    "{whose}大文字小文字だけが違う{kind}があり、食い違っています: {path}（{which}。どちらかのブランチを直すか消してから、もう一度 add してください{hints}）",
                 ),
             ));
         }
@@ -2137,8 +2157,8 @@ struct CaseCollision {
     /// フォルダの名前が重なったか（false ならファイル）
     folder: bool,
     source: NameSource,
-    /// 自分の別のブランチが、`existing` と違う綴りで追加しているとき、その綴りとブランチ
-    /// （自分のブランチどうしで綴りが食い違っている）
+    /// 自分のブランチが、`existing` と違う綴りでも追加しているとき、その綴りとブランチ
+    /// （自分のブランチの中、またはブランチどうしで綴りが食い違っている）
     disagree: Option<(String, NameSource)>,
 }
 
@@ -2213,15 +2233,11 @@ fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseC
             Some(o) => *o,
             None => *others.first()?,
         };
-        // 自分の別のブランチどうしで綴りが食い違っていると、どちらの綴りを案内しても
-        // 書こうとした綴りか案内した綴りのどちらかと重なる
-        let disagree = own_found.and_then(|(found_name, _, found_source)| {
-            let branch = |s: &NameSource| match s {
-                NameSource::OwnBranch { name, .. } => Some(name.clone()),
-                _ => None,
-            };
+        // 自分のブランチの中で綴りが食い違っていると、どちらの綴りを案内しても書こうとした綴りか
+        // 案内した綴りのどちらかと重なる。同じブランチの中でも起きる（確認が入る前に作ったブランチなど）
+        let disagree = own_found.and_then(|(found_name, _, _)| {
             same.iter()
-                .find(|(n, _, s)| own(n, s) && n != found_name && branch(s) != branch(found_source))
+                .find(|(n, _, s)| own(n, s) && n != found_name)
                 .map(|(n, _, s)| (n.to_string(), (*s).clone()))
         });
         Some(CaseCollision {
@@ -3207,6 +3223,36 @@ mod tests {
             assert!(
                 e.message.contains(&format!("git branch -D {x}"))
                     && e.message.contains(&format!("git branch -D {y}")),
+                "{}",
+                e.message
+            );
+        }
+    }
+
+    /// 自分の 1 本のブランチの中で綴りが食い違っているときも、どちらの綴りも案内せず、そのブランチを示す
+    #[test]
+    fn own_branch_with_both_spellings_is_reported() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let x = own_branch_with(
+            &repo,
+            "x",
+            &["documents/Spec2/a.md", "documents/spec2/b.md"],
+            &[],
+        );
+
+        for path in ["spec2/c.md", "Spec2/c.md"] {
+            let e = dp.add_doc(add(path, "別の仕様")).unwrap_err();
+            assert_eq!(e.code, Code::AlreadyExists, "{path}: {e:?}");
+            assert!(e.message.contains("食い違っています"), "{}", e.message);
+            assert!(e.message.contains(&x), "{}", e.message);
+            assert!(
+                e.message.contains(&format!("git branch -D {x}")),
+                "{}",
+                e.message
+            );
+            assert!(
+                !e.message.contains(&format!("{path} のように")),
                 "{}",
                 e.message
             );
