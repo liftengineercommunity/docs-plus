@@ -2807,7 +2807,7 @@ mod tests {
         dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
     }
 
-    /// git が index に入れないパスは、git の生の `Invalid path` にせず、書く前に理由を返して断る（#73）
+    /// git が index に入れないパスは、git の生の `Invalid path` にせず、書く前に理由を返して断る
     #[test]
     fn add_and_update_reject_paths_git_cannot_index() {
         let repo = base_repo();
