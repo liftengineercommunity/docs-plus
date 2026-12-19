@@ -363,7 +363,18 @@ mod tests {
             dp.record_get(Actor::Ai, &p, &r, NOW),
             RecordOutcome::Deferred
         );
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // Why: `record_get` はロックを `RECORD_LOCK_WAIT` まで待ってから保留に残すので、「すぐ返る」ことは
+        // 確かめない。下限はロックを実際に取りに行ったことの確認。上限は待ち時間の 10 倍で、CPU 負荷の
+        // 揺れでは届かず、ロックを待ち続ける実装なら超える
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= RECORD_LOCK_WAIT,
+            "ロックを取りに行かずに返った: {elapsed:?}"
+        );
+        assert!(
+            elapsed < RECORD_LOCK_WAIT * 10,
+            "ロックを待ち続けている: {elapsed:?}"
+        );
         assert_eq!(tip(&repo), None);
         drop(held);
 
