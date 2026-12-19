@@ -23,7 +23,7 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
         return bad("文書フォルダからの相対パスにしてください");
     }
     // `Path::components` ではなく区切りを文字列で見る。Windows の `Path` は `a:b.md` を
-    // ドライブ名付き（`a:` + `b.md`）と読むので、「`..` や `.`」という的外れな理由で断ることになる（#73）
+    // ドライブ名付き（`a:` + `b.md`）と読むので、「`..` や `.`」という的外れな理由で断ることになる
     if path.split('/').any(|seg| seg == ".." || seg == ".") {
         return bad("`..` や `.` は使えません");
     }
@@ -47,7 +47,7 @@ pub fn validate_doc_path(path: &str) -> Result<()> {
 ///   足したもの（[`is_windows_reserved_part`]。`\` と制御文字は [`validate_doc_path`] が既に断る）
 /// - git が index に入れない名前（どの OS でも拒む空の区切りと `git~1`、macOS の git が拒む HFS+ の
 ///   `.git` の別名（`git fsck` が OS を問わず拒むので、書く側も OS を問わず断る）。[`is_dot_git_alias`]）。
-///   add・update が git の生の `Invalid path` になる（#73）
+///   add・update が git の生の `Invalid path` になる
 ///
 /// 読み取りと delete には掛けない（既にある文書を読めない・消せない状態にしないため）。
 /// update には [`validate_updatable_doc_path`] を使う。
@@ -124,8 +124,7 @@ fn validate_writable_doc_path_with_hint(path: &str, hint: &str) -> Result<()> {
 /// `\` と制御文字は、どちらの呼び出し側も別の検査で断るので含めない。
 pub(crate) const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// パスの区切り 1 つを、git が `.git` の別名とみなすか。文書パスの検証（[`validate_writable_doc_path`]）と
-/// ツリーの書き換え（`git.rs` の `edit_tree`）が使う。範囲は git の `verify_path`
+/// パスの区切り 1 つを、git が `.git` の別名とみなすか。範囲は git の `verify_path`
 /// （`is_ntfs_dotgit`・`is_hfs_dotgit`）に合わせ、git 2.55.0.windows.5 と 2.43.0（Linux）で 1 つずつ確かめた。
 /// - NTFS の名前: `.git` と短縮名 `git~1`。大文字小文字は問わず、`:` 以降（代替データストリーム）と、
 ///   末尾の `.` と空白は無視する。`core.protectNTFS` は git 2.24.1 から全 OS で既定オン
@@ -134,8 +133,8 @@ pub(crate) const WINDOWS_INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?
 ///   `hasDotgit` とするので、受け取る側が fsck していると push が断られる。そのため OS を問わず断る
 ///
 /// 見えない文字を先に除いてから `.git`・`git~1` の両方を判定する。git が受け付ける
-/// `\u{200C}git~1` や `.git\u{200C}.` まで断るのは、`edit_tree` と同じ範囲にそろえて断りすぎる向きに
-/// 倒すため（そうした名前の文書は要らない）。
+/// `\u{200C}git~1` や `.git\u{200C}.` まで断るのは、こうした名前の文書・フォルダは要らないので、
+/// 見逃すより断りすぎる向きに倒すため。
 pub(crate) fn is_dot_git_alias(part: &str) -> bool {
     let visible: String = part
         .chars()
@@ -476,7 +475,7 @@ mod tests {
         }
     }
 
-    /// Windows でも `a:b.md` をドライブ名付きと読まず、正しい理由で断る（#73）
+    /// Windows でも `a:b.md` をドライブ名付きと読まず、正しい理由で断る
     #[test]
     fn drive_like_names_get_the_right_reason_on_every_os() {
         for name in ["a:b.md", "C:x.md", "ab:c.md", "x/C:/a.md", "ops/a:b.md"] {
