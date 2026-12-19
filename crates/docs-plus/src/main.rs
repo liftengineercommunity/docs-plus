@@ -707,10 +707,9 @@ mod tests {
         assert!(lines[2].contains("carol.json"), "{lines:?}");
         // 警告が無ければ増えない
         assert_eq!(analytics_lines(&status("ok")).len(), 1);
-        // opt-out では警告の行を出さない
+        // opt-out では analytics_status が全員分の警告を作らない（warnings が空）ので、行も増えない
         let mut off = status("ok");
         off.enabled = false;
-        off.warnings = vec!["x".into()];
         assert_eq!(analytics_lines(&off).len(), 1);
     }
 

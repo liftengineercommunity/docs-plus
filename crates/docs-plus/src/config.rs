@@ -26,8 +26,8 @@ use serde::Deserialize;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
-use crate::git::{Git, is_dotgit_name};
-use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
+use crate::git::Git;
+use crate::paths::{WINDOWS_INVALID_CHARS, is_dot_git_alias, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
@@ -166,7 +166,7 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
         )));
     }
     for seg in d.split('/') {
-        if is_dotgit_name(seg) {
+        if is_dot_git_alias(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
                  名前を変えてください）: {shown}",
