@@ -10,6 +10,15 @@
   --space-4: 16px;
   --space-6: 24px;
   --space-8: 32px;
+
+  /* 画面の中身の最大幅。広いウィンドウでは中央にまとめ、左端の一覧と右端のメニュー・文書のあいだを
+     視線が行き来しないようにする。一覧（2）と文書（3）の比で、文書の幅が本文の幅（--measure と
+     .doc の余白で 784px）に届くところで止める。
+     変えるときは、.panes に線を引く @media (min-width: 1281px) もそろえる */
+  --app-max: 1280px;
+  /* 端まで続ける帯（ヘッダー・検索条件など）の左右の余白。中身だけを --app-max の中に寄せる。
+     100% は使う要素の親の幅なので、.app の直下の帯にだけ使う。使う側で余白の基本の値を足す */
+  --app-inset: max(0px, calc((100% - var(--app-max)) / 2));
   --font-xs: 12px;
   --font-sm: 14px;
   --font-md: 16px;
@@ -38,6 +47,16 @@
   --stale-text: #8a4a07;
   --issue-bg: #fde2e2;
   --issue-text: #9b1c1c;
+  /* Mermaid の図。面（--bg-sub）の上にノードを一段浮かせ、まとまりは一段沈める（図と地）。
+     枠と線は面に対して 3:1 以上（ノートの枠はノートの地に対しても）。強調はノートの黄だけにして、色を増やさない */
+  --diagram-surface: var(--bg-sub);
+  --diagram-node: #ffffff;
+  --diagram-border: #80868f;
+  --diagram-line: #5f6670;
+  --diagram-text: #1d1f23;
+  --diagram-group: #eceef2;
+  --diagram-note: #fff6cc;
+  --diagram-note-border: #a08420;
 
   font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", sans-serif;
   font-size: var(--font-sm);
@@ -47,25 +66,38 @@
   accent-color: var(--accent);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1b1d21;
-    --bg-sub: #23262b;
-    --bg-selected: #233554;
-    --border: #3a3e45;
-    --text: #d9dce1;
-    --text-strong: #f4f5f7;
-    --text-sub: #a1a7b0;
-    --text-faint: #8a9099;
-    --accent: #7fb0ff;
-    --mark-bg: #6b5a12;
-    --mark-text: #fff6d0;
-    --chip-bg: #2f3339;
-    --stale-bg: #4a3212;
-    --stale-text: #ffd6a3;
-    --issue-bg: #4d1f1f;
-    --issue-text: #ffc4c4;
-  }
+/* 配色は src/theme.ts がルートの data-theme に当てる（システム・ライト・ダークを画面で選べる）。
+   OS の配色を見る @media (prefers-color-scheme) では画面の選択に従えないので、ダークの色はここにだけ書く */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1b1d21;
+  --bg-sub: #23262b;
+  --bg-selected: #233554;
+  --border: #3a3e45;
+  --text: #d9dce1;
+  --text-strong: #f4f5f7;
+  --text-sub: #a1a7b0;
+  --text-faint: #8a9099;
+  --accent: #7fb0ff;
+  --mark-bg: #6b5a12;
+  --mark-text: #fff6d0;
+  --chip-bg: #2f3339;
+  --stale-bg: #4a3212;
+  --stale-text: #ffd6a3;
+  --issue-bg: #4d1f1f;
+  --issue-text: #ffc4c4;
+  /* 黒い地に既定の配色の図を置くと、線と文字が沈む。面より明るいノードと、明るい線で描く */
+  --diagram-node: #30343b;
+  --diagram-border: #7d848f;
+  --diagram-line: #a1a7b0;
+  --diagram-text: #e6e8eb;
+  --diagram-group: #1e2125;
+  --diagram-note: #4a4015;
+  --diagram-note-border: #a89140;
 }
 
 *,
@@ -119,7 +151,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-3) calc(var(--app-inset) + var(--space-4));
   border-bottom: 1px solid var(--border);
 }
 
@@ -181,6 +213,11 @@ button {
   padding: var(--space-2) var(--space-4) 0;
 }
 
+/* 帯と同じ幅に寄せるのは、ペインの外に出すときだけ（.app > .placeholder と同じ理由） */
+.app > .banner {
+  padding-inline: calc(var(--app-inset) + var(--space-4));
+}
+
 .attention-item .chip {
   margin-left: var(--space-2);
 }
@@ -192,7 +229,7 @@ button {
 /* origin に届かなかったことは隠さない（原則 7）。ヘッダーの直下に帯で出す */
 .fetch-failure {
   margin: 0;
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-2) calc(var(--app-inset) + var(--space-4));
   border-bottom: 1px solid var(--border);
   background: var(--issue-bg);
   font-size: var(--font-xs);
@@ -210,14 +247,24 @@ button {
 /* ---- 気にかけること（要判断・点検待ち・整理候補） ----
    色は件数があるときだけ付ける。要判断は人間の判断待ちなので一番強く（強調） */
 
-.attention-nav {
-  /* 狭いウィンドウではボタンごと次の行に送る。ボタンを縮めてラベルを途中で切らない */
+/* 配色の選択とメニュー。狭いウィンドウで次の行に送られても、まとめて右端に置く。メニューは右端をそろえて
+   左へ開くので、左端に来るとはみ出す */
+.header-controls {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
+  margin-left: auto;
 }
 
-.attention-button {
+/* ヘッダーのメニュー（AttentionMenu.tsx）。一覧への入口を 1 つのボタンにまとめ、機能が増えてもヘッダーを
+   広げない。対応が要るものだけ、閉じたままのボタンに同じ色の印で出す（類同） */
+.menu {
+  position: relative;
+}
+
+.menu-trigger {
   display: inline-flex;
   align-items: baseline;
   gap: var(--space-1);
@@ -230,29 +277,113 @@ button {
   white-space: nowrap;
 }
 
-.attention-count {
+.menu-trigger:hover,
+.menu-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+}
+
+.menu-current {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.menu-badge {
+  margin-left: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 1px solid currentColor;
+  border-radius: 999px;
   font-weight: 700;
 }
 
-.attention-button.is-urgent {
-  border-color: currentColor;
+.menu-badge.is-urgent,
+.menu-item.is-urgent {
   background: var(--issue-bg);
   color: var(--issue-text);
 }
 
-.attention-button.is-some {
-  border-color: currentColor;
+.menu-badge.is-some,
+.menu-item.is-some {
   background: var(--stale-bg);
   color: var(--stale-text);
 }
 
-.attention-button:hover {
+/* 配色の選択。メニューのボタンと同じ大きさで左隣に並べ、ボタンより目立たせない */
+.theme-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+}
+
+.theme-select select {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+}
+
+.theme-select select:hover {
   border-color: var(--accent);
 }
 
-.attention-button[aria-pressed="true"] {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+/* 一覧の上に重ねる。ヘッダーの右端のボタンから開くので、右端をそろえて左へ伸ばす */
+.menu-list {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  min-width: 14rem;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.16);
+}
+
+.menu-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  border-radius: calc(var(--radius) - 2px);
+  background: none;
+  font-size: var(--font-sm);
+  color: var(--text);
+  text-align: left;
+}
+
+/* 選んでいる一覧に印を付ける。印の幅は常にとって、名前の位置をそろえる */
+.menu-item::before {
+  content: "";
+  flex: none;
+  width: 1em;
+}
+
+.menu-item[aria-checked="true"]::before {
+  /* 代替テキストの書き方（/ ""）を知らない WebKit 向けに、先に印だけ書いておく */
+  content: "✓";
+  content: "✓" / "";
+}
+
+.menu-item-label {
+  flex: 1;
+}
+
+.menu-item-count {
+  font-weight: 700;
+}
+
+/* 指した項目にはフォーカスが移る（AttentionMenu.tsx）ので、:hover には付けない。付けると、指したまま
+   ↑↓ で動かしたときに 2 つの項目に枠が出る */
+.menu-item:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .attention-head {
@@ -351,7 +482,7 @@ button {
 /* ---- 検索条件 ---- */
 
 .search-form {
-  padding: var(--space-4) var(--space-4) var(--space-3);
+  padding: var(--space-4) calc(var(--app-inset) + var(--space-4)) var(--space-3);
   border-bottom: 1px solid var(--border);
   background: var(--bg-sub);
 }
@@ -424,9 +555,58 @@ button {
 /* ---- 左右の欄 ---- */
 
 .panes {
+  /* 一覧の幅。境界をドラッグすると、App.tsx が変えた幅（px）で上書きする */
+  --results-w: 40%;
   display: grid;
-  grid-template-columns: minmax(18rem, 2fr) 3fr;
+  /* 変えた幅がウィンドウより広くても、一覧に 288px・文書に 360px は残す（App.tsx の MIN_RESULTS・MIN_DOC） */
+  grid-template-columns: clamp(288px, var(--results-w), calc(100% - 360px)) minmax(0, 1fr);
+  grid-template-areas: "results doc";
+  /* 縦に積む .app の中で auto の余白を付けると、中身の幅まで縮むので幅を決めておく */
+  width: 100%;
+  max-width: var(--app-max);
   min-height: 0;
+  margin: 0 auto;
+}
+
+/* 中央にまとめたときだけ、ペインの左右の端に線を引いて、ウィンドウの地との境を見せる。
+   1281px は --app-max + 1px（メディアクエリでは変数を使えない）。変えるときは --app-max とそろえる */
+@media (min-width: 1281px) {
+  .panes {
+    border-inline: 1px solid var(--border);
+  }
+}
+
+.pane-results {
+  grid-area: results;
+}
+
+.pane-doc {
+  grid-area: doc;
+}
+
+/* 一覧と文書の境界。一覧の右端に重ねて置き、つかみやすいよう境界の線より少し広くとる */
+.splitter {
+  grid-area: results;
+  justify-self: end;
+  z-index: 2;
+  width: 7px;
+  margin-right: -4px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+/* ドラッグ中（Splitter.tsx）は文字を選択させず、境界から外れても列を動かすカーソルのままにする */
+:root[data-resizing],
+:root[data-resizing] * {
+  cursor: col-resize !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.splitter:hover,
+.splitter:focus-visible {
+  background: color-mix(in oklab, var(--accent) 40%, transparent);
+  outline: none;
 }
 
 .pane {
@@ -443,6 +623,12 @@ button {
   color: var(--text-sub);
 }
 
+/* ペインの外（起動中・起動の失敗）に出すときだけ、帯と同じ幅に寄せる。ペインの中でも寄せると、
+   最大化でペインが --app-max より広くなったときに、案内文だけ右にずれる */
+.app > .placeholder {
+  padding-inline: calc(var(--app-inset) + var(--space-6));
+}
+
 .placeholder p {
   margin: 0 0 var(--space-2);
 }
@@ -454,15 +640,6 @@ button {
 
 .panes {
   flex: 1;
-}
-
-.open-by-path {
-  margin-top: var(--space-6);
-}
-
-.open-by-path label {
-  display: block;
-  margin-bottom: var(--space-1);
 }
 
 /* ---- 検索結果 ---- */
@@ -773,7 +950,7 @@ mark {
 .doc-body ul,
 .doc-body ol,
 .doc-body pre,
-.doc-body table,
+.doc-body .table-scroll,
 .doc-body blockquote {
   margin: 0 0 1.1em;
 }
@@ -837,14 +1014,134 @@ mark {
   font-size: 0.9em;
 }
 
+/* 本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする */
+.doc-body .table-scroll {
+  overflow-x: auto;
+}
+
 .doc-body table {
   border-collapse: collapse;
 }
 
+/* 本文の overflow-wrap: anywhere はセルの最小の幅を 1 文字まで下げ、列の多い表で文字が縦 1 列に
+   並ぶ。セルでは単語の途中で折らない。見出しは短いので折り返さず、列の最小の幅を見出しで決める */
 .doc-body th,
 .doc-body td {
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--border);
+  overflow-wrap: break-word;
+}
+
+.doc-body th {
+  white-space: nowrap;
+}
+
+/* セルの最小の幅（DocumentView.tsx の MarkdownCell）を中身の幅として測る。WebKit は min-width に余白を
+   含めて測り、Chrome は含めないので、そろえないと WebKit では 1.5 文字分ほど狭くなる */
+.doc-body td {
+  box-sizing: content-box;
+}
+
+/* Mermaid の図。コードブロックと同じ面に載せ、本文の流れの中の図版として見せる（類似）。
+   図が主役で、種類と操作は下に小さく薄く置く（階層） */
+.doc-body .diagram {
+  margin: 1.6em 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--diagram-surface);
+}
+
+.diagram-canvas {
+  padding: var(--space-4);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.diagram-canvas svg {
+  display: block;
+  height: auto;
+  margin-inline: auto;
+}
+
+/* はみ出すときは左から並べる。中央寄せだと、はみ出した左側へスクロールできない */
+.diagram-canvas[data-scrolls] svg {
+  margin-inline: 0;
+}
+
+.diagram-placeholder {
+  display: block;
+  padding: var(--space-6) 0;
+  color: var(--text-faint);
+  font-size: var(--font-sm);
+  text-align: center;
+}
+
+.diagram-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.diagram-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.diagram-action {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-sub);
+  font-size: var(--font-xs);
+}
+
+.diagram-action:hover {
+  background: var(--chip-bg);
+  color: var(--text-strong);
+}
+
+.diagram-action[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+.doc-body .diagram-source {
+  margin: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius) var(--radius);
+  background: var(--bg);
+}
+
+.diagram-error {
+  padding: var(--space-3) var(--space-4);
+}
+
+.diagram-error-message {
+  margin: 0 0 var(--space-2);
+  color: var(--issue-text);
+  font-size: var(--font-sm);
+  font-weight: 700;
+}
+
+.doc-body .diagram-error .diagram-error-detail {
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  background: none;
+  color: var(--text-sub);
+  font-size: var(--font-xs);
+  white-space: pre-wrap;
+}
+
+.doc-body .diagram-error pre {
+  margin: 0;
+  background: var(--bg);
 }
 
 .doc-body blockquote {
@@ -1003,11 +1300,23 @@ mark {
 
 /* ---- ⌘/Ctrl + + で、選んでいるペインだけにする（もう一方は畳むだけで、中身と位置は残す） ---- */
 
+/* 最大化はペインに場所を譲る操作なので、中央にまとめる幅の上限も外す */
 .panes[data-max] {
+  max-width: none;
+  border-inline: none;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
 
+.panes[data-max="results"] {
+  grid-template-areas: "results";
+}
+
+.panes[data-max="doc"] {
+  grid-template-areas: "doc";
+}
+
+.panes[data-max] > .splitter,
 .panes[data-max="results"] > .pane-doc,
 .panes[data-max="doc"] > .pane-results {
   display: none;
@@ -1055,6 +1364,11 @@ mark {
   .panes {
     grid-template-columns: 1fr;
     grid-template-rows: 1fr 1fr;
+    grid-template-areas: "results" "doc";
+  }
+
+  .splitter {
+    display: none;
   }
 
   .pane-results {

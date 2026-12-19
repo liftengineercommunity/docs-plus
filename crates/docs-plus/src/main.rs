@@ -58,7 +58,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 導入する: 設定ファイルを用意し、MCP と監査の設定例を表示する
+    /// 導入する: 設定ファイルを作り、前提（コミット・公開ブランチ・origin）を確かめて手順を案内し、MCP と監査の設定例を表示する
     Init,
     /// 文書を検索する（空白区切りは AND。`[api]` はタグでの絞り込み）
     Search {
@@ -745,6 +745,10 @@ mod tests {
         assert!(lines[2].contains("carol.json"), "{lines:?}");
         // 警告が無ければ増えない
         assert_eq!(analytics_lines(&status("ok")).len(), 1);
+        // opt-out では analytics_status が全員分の警告を作らない（warnings が空）ので、行も増えない
+        let mut off = status("ok");
+        off.enabled = false;
+        assert_eq!(analytics_lines(&off).len(), 1);
     }
 
     #[test]
