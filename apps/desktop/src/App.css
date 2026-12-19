@@ -277,6 +277,28 @@ button {
   color: var(--stale-text);
 }
 
+/* 配色の選択。一覧のボタンと同じ大きさで並べ、ボタンより目立たせない */
+.theme-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+}
+
+.theme-select select {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: var(--font-xs);
+  color: var(--text-sub);
+}
+
+.theme-select select:hover {
+  border-color: var(--accent);
+}
+
 .attention-button:hover {
   border-color: var(--accent);
 }

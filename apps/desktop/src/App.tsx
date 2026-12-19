@@ -15,6 +15,8 @@ import SearchView from "./SearchView";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
 import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
+import { THEMES, useTheme } from "./theme";
+import type { Theme } from "./theme";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
@@ -247,6 +249,7 @@ export default function App() {
                 取り込み <span className="attention-count">{incomingCommits ?? "?"}</span>
               </button>
             </nav>
+            <ThemeSelect />
             {zoom.maximized && (
               <p className="zoom-status" role="status">
                 {PANE_LABEL[zoom.maximized]}を最大化
@@ -403,5 +406,18 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+/** 配色の選択（システム・ライト・ダーク） */
+function ThemeSelect() {
+  const [theme, setTheme] = useTheme();
+  return (
+    <label className="theme-select">
+      <span aria-hidden="true">◐</span>
+      <select aria-label="配色" value={theme} onChange={(event) => setTheme(event.currentTarget.value as Theme)}>
+        {THEMES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>
   );
 }
