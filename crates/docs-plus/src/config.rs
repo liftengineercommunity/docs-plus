@@ -242,9 +242,14 @@ pub(crate) fn resolve_public_branch(
 
 /// git のブランチ名として使える値か。`--branch` は `@{-1}` を前のブランチ名に展開するので、
 /// 出力が元の値と同じことも見る。
+/// 制御文字（一般カテゴリ Cc）は git の規則とは別に断る。git が断るのは 0x20 未満と 0x7f のバイトだけで、
+/// C1 制御文字（U+0080〜U+009F。U+009B は C1 を解釈する端末で `ESC [` と同じ働きをする）は UTF-8 で
+/// 0x80 以上のバイトになるので通り、status にそのまま出てしまう
 pub(crate) fn is_valid_branch_name(git: &Git, name: &str) -> bool {
-    git.text(&["check-ref-format", "--branch", name])
-        .is_ok_and(|expanded| expanded == name)
+    !name.chars().any(char::is_control)
+        && git
+            .text(&["check-ref-format", "--branch", name])
+            .is_ok_and(|expanded| expanded == name)
 }
 
 /// ローカルの公開ブランチの直下（無ければ作業ツリー）から `documents/` か `Documents/` を探す。
@@ -841,6 +846,8 @@ mod tests {
             ("x.lock", "x.lock"),
             ("a^b", "a^b"),
             ("x\\u001by", "x\\u{1b}y"),
+            // C1 制御文字は git が通すが、docs+ が断る
+            ("x\\u009B2Jy", "x\\u{9b}2Jy"),
         ] {
             for file in [CONFIG_FILE, LOCAL_CONFIG_FILE] {
                 let repo = TestRepo::new();
@@ -858,6 +865,7 @@ mod tests {
                     e.message
                 );
                 assert!(!e.message.contains('\u{1b}'), "{value}");
+                assert!(!e.message.contains('\u{9b}'), "{value}");
             }
         }
     }
@@ -876,6 +884,16 @@ mod tests {
             let cfg = load_with_public_branch(&repo, CONFIG_FILE, value).unwrap();
             assert_eq!(cfg.public_branch, value);
             assert_eq!(cfg.public_branch_from, PublicBranchFrom::SharedConfig);
+        }
+    }
+
+    /// 書式文字（U+202E など。一般カテゴリ Cf）は git が有効とみなすので、制御文字と違って断らない
+    #[test]
+    fn format_characters_in_public_branch_still_load() {
+        for file in [CONFIG_FILE, LOCAL_CONFIG_FILE] {
+            let repo = TestRepo::new();
+            let cfg = load_with_public_branch(&repo, file, "a\\u202eb").unwrap();
+            assert_eq!(cfg.public_branch, "a\u{202e}b", "{file}");
         }
     }
 
