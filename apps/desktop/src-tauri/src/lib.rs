@@ -95,6 +95,17 @@ impl ScreenFilters {
     }
 }
 
+/// 画面の検索の条件。検索と、0 件だった語の記録（`record_screen_zero`）が同じ条件を使う
+fn screen_search_params(query: String, filters: &ScreenFilters, offset: usize) -> SearchParams {
+    let offset = offset.min(SCREEN_SEARCH_MAX);
+    let limit = PAGE_SIZE.min(SCREEN_SEARCH_MAX - offset).max(1);
+    SearchParams {
+        query,
+        filters: filters.to_core(limit, offset),
+        ..SearchParams::default()
+    }
+}
+
 /// 検索結果の 1 ページ。30 件に達したら、続きがあっても `next_offset` を空にして止める
 fn search_docs(
     core: &DocsPlus,
@@ -102,13 +113,7 @@ fn search_docs(
     filters: &ScreenFilters,
     offset: usize,
 ) -> CoreResult<(SearchResult, AsOf)> {
-    let offset = offset.min(SCREEN_SEARCH_MAX);
-    let limit = PAGE_SIZE.min(SCREEN_SEARCH_MAX - offset).max(1);
-    let params = SearchParams {
-        query,
-        filters: filters.to_core(limit, offset),
-        ..SearchParams::default()
-    };
+    let params = screen_search_params(query, filters, offset);
     let (mut result, as_of) = core.search(&params)?;
     if result
         .next_offset
@@ -232,8 +237,25 @@ fn record_screen_open(
     core.record_events(Actor::Human, events, docs_plus::state::now_ms())
 }
 
+/// 画面の検索が 0 件だったとき、その検索語を人間の記録として `zero` に入れる（CLI の search と同じ。#143）。
+/// 記録しない検索（当たった・タグやフォルダや `[ラベル]` で絞った・2 ページ目以降・記録を止めている）は
+/// `record_zero` が判定する。保留になったら `Deferred` を返すので、呼び出し側が `flush_deferred_records` で書く。
+fn record_screen_zero(
+    core: &DocsPlus,
+    query: String,
+    filters: &ScreenFilters,
+    result: &SearchResult,
+) -> RecordOutcome {
+    let params = screen_search_params(query, filters, result.offset);
+    let outcome = core.record_zero(Actor::Human, &params, result, docs_plus::state::now_ms());
+    if let RecordOutcome::Failed(message) = &outcome {
+        eprintln!("docs+: 検索の記録に失敗しました: {message}");
+    }
+    outcome
+}
+
 /// ロックが取れず保留になった記録を、ロックを `wait` まで待って書く。
-/// 文書を開いたあとと、アプリを閉じるときに呼ぶ（CLI・MCP の終わりの flush_pending と同じ）
+/// 文書を開いたあと・検索が 0 件だったあとと、アプリを閉じるときに呼ぶ（CLI・MCP の終わりの flush_pending と同じ）
 fn flush_deferred_records(core: &DocsPlus, wait: Duration) {
     match core.flush_pending(wait, docs_plus::state::now_ms()) {
         RecordOutcome::Failed(message) => eprintln!("docs+: 検索の記録に失敗しました: {message}"),
@@ -276,8 +298,25 @@ async fn search(
     filters: ScreenFilters,
     offset: usize,
 ) -> Result<(SearchResult, AsOf), String> {
-    core.query(move |core| search_docs(core, query, &filters, offset))
-        .await
+    let (record_query, record_filters) = (query.clone(), filters.clone());
+    let (result, as_of) = core
+        .query(move |core| search_docs(core, query, &filters, offset))
+        .await?;
+    // 当たった検索は何も記録しないので、裏の処理を始めない
+    if result.hits.is_empty()
+        && let Ok(core) = core.0.clone()
+    {
+        let result = result.clone();
+        // 検索結果の表示は記録を待たせない。保留になったら、ロックが空くのを待って書く
+        tauri::async_runtime::spawn_blocking(move || {
+            if record_screen_zero(&core, record_query, &record_filters, &result)
+                == RecordOutcome::Deferred
+            {
+                flush_deferred_records(&core, DEFERRED_RECORD_WAIT);
+            }
+        });
+    }
+    Ok((result, as_of))
 }
 
 #[tauri::command]
