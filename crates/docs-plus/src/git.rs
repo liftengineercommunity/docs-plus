@@ -149,31 +149,6 @@ struct RawTreeEntry {
     name: Vec<u8>,
 }
 
-/// `.git` の別名として断る名前（`.git`・`git~1`。大文字小文字を区別せず、`:` 以降と末尾の `.`・空白は無視する。
-/// HFS の別名として、見えない文字（U+200C〜U+200F・U+202A〜U+202E・U+206A〜U+206F・U+FEFF）も無視する）か。
-/// 一時 index を使っていたときに git が拒んでいたもの（`core.protectNTFS` はどの OS でも、`core.protectHFS` は
-/// macOS で既定で有効）で、`git fsck` も `hasDotgit` として扱う。HFS の別名も OS を問わず断る（`git fsck` は
-/// OS を問わず `hasDotgit` とし、受け取る側が fsck していると push が断られ、macOS では取り出せないため）。
-/// 見えない文字を消した後で NTFS の判定もするので、git が `.git` とみなす名前より少し広く断る
-/// （`git\u{200c}~1`・`.git\u{200c}.` なども断る。断りすぎる向きで壊れるものは無い）。
-pub(crate) fn is_dotgit_name(part: &str) -> bool {
-    let visible: String = part
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-            )
-        })
-        .collect();
-    let core = visible
-        .split(':')
-        .next()
-        .unwrap_or(&visible)
-        .trim_end_matches(['.', ' ']);
-    core.eq_ignore_ascii_case(".git") || core.eq_ignore_ascii_case("git~1")
-}
-
 /// 1つのリポジトリに対する git の操作。
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -714,7 +689,7 @@ impl Git {
             // git は `\` も区切りとみなすので、`\` で分けたそれぞれを確かめる
             let dotgit = path
                 .split('/')
-                .find(|part| part.split('\\').any(is_dotgit_name));
+                .find(|part| part.split('\\').any(crate::paths::is_dot_git_alias));
             if let (Some(part), Some(_)) = (dotgit, blob) {
                 return Err(Error::invalid(format!(
                     "ツリーに入れられないパスです（{part:?} は git が `.git` とみなす名前なので、フォルダ名・ファイル名に\
@@ -1656,6 +1631,9 @@ mod tests {
             "documents/\u{200c}.git/a.md",
             "a/.g\u{200d}IT/b.md",
             "\u{feff}.git\u{206a}/x.md",
+            "documents/\u{200c}git~1/a.md",
+            "documents/git\u{200c}~1/a.md",
+            "documents/GIT~1\u{feff}/a.md",
             // `\` の後ろ（git は `\` も区切りとみなす）
             "documents/a\\.git/b.md",
             "x\\GIT~1/a.md",

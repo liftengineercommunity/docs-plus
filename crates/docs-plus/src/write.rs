@@ -2807,6 +2807,47 @@ mod tests {
         dp.add_doc(add("ops/console.md", "似た名前")).unwrap();
     }
 
+    /// git が index に入れないパスは、git の生の `Invalid path` にせず、書く前に理由を返して断る
+    #[test]
+    fn add_and_update_reject_paths_git_cannot_index() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        for (path, why) in [
+            ("ops/git~1/a.md", "`.git` の別名"),
+            ("GIT~1/a.md", "`.git` の別名"),
+            ("\u{200c}.git/a.md", "`.git` の別名"),
+            ("\u{200c}git~1/a.md", "`.git` の別名"),
+            ("ops/git\u{200c}~1/a.md", "`.git` の別名"),
+            ("GIT~1\u{feff}/a.md", "`.git` の別名"),
+            ("ops//a.md", "空のフォルダ名"),
+        ] {
+            let e = dp.add_doc(add(path, "git が扱えない名前")).unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path:?}: {e}");
+            assert!(e.message.contains(why), "{path:?}: {e}");
+            let e = dp
+                .update_doc(UpdateArgs {
+                    path: path.into(),
+                    base: "0".repeat(40),
+                    body: Some("本文".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(e.code, Code::InvalidArgument, "{path:?}: {e}");
+            assert!(e.message.contains(why), "{path:?}: {e}");
+        }
+        for dir in [&repo.clone, &repo.origin] {
+            assert_eq!(
+                git(
+                    dir,
+                    &["for-each-ref", "--format=%(refname)", "refs/heads/docs+"]
+                ),
+                ""
+            );
+        }
+        // 当たらない近い名前は書ける
+        dp.add_doc(add("ops/git~2/a.md", "似た名前")).unwrap();
+    }
+
     /// 予約名の文書がすでにあっても、消せなくはしない（delete はこの検証を通さない）
     #[test]
     fn delete_does_not_reject_windows_reserved_paths() {
@@ -3505,7 +3546,12 @@ mod tests {
             other => other.unwrap_err(),
         };
         assert_eq!(e.code, Code::InvalidArgument, "{e:?}");
-        assert!(e.message.contains("ツリーに入れられないパス"), "{e:?}");
+        // edit_tree に届く前の文書パスの検証が、理由と次の手順（delete して別のパスで add）を出して断る
+        assert!(
+            e.message.contains("git が `.git` とみなす名前")
+                && e.message.contains("delete してから"),
+            "{e:?}"
+        );
 
         // その文書の delete
         let branch = delete("git~1/x.md").branch.unwrap();
