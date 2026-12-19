@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   NO_FILTERS, listDocuments, loadFacets, loadReviewDocuments, loadStars, loadStartupStatus, refreshStatus,
   searchDocuments, setDocumentStar,
@@ -13,12 +14,37 @@ import ReviewView from "./ReviewView";
 import StarView from "./StarView";
 import SyncView from "./SyncView";
 import SearchView from "./SearchView";
+import Splitter from "./Splitter";
 import { FetchFailure, Notice, StatusLine } from "./presentation";
 import { usePaged } from "./usePaged";
 import { PANE_LABEL, usePaneZoom } from "./usePaneZoom";
 import { errorMessage } from "./useRequest";
 import type { RequestState } from "./useRequest";
 import "./App.css";
+
+/** 一覧と文書に最低限残す幅。App.css の .panes の clamp と同じ値 */
+const MIN_RESULTS = 288;
+const MIN_DOC = 360;
+const RESULTS_WIDTH_KEY = "results-width";
+
+/** 前に変えた一覧の幅。変えていなければ null（CSS の既定の幅） */
+function savedResultsWidth(): number | null {
+  try {
+    const value = Number(localStorage.getItem(RESULTS_WIDTH_KEY));
+    return value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveResultsWidth(width: number | null) {
+  try {
+    if (width === null) localStorage.removeItem(RESULTS_WIDTH_KEY);
+    else localStorage.setItem(RESULTS_WIDTH_KEY, String(width));
+  } catch {
+    // 保存できなくても、いま開いている間は変えた幅で表示を続ける
+  }
+}
 
 /** 左のペインに出すもの: 検索結果か、気にかけることの一覧 */
 type ListView = "results" | "conflicts" | "review" | "stars" | "branches" | "audit" | "sync";
@@ -50,6 +76,9 @@ export default function App() {
   const currentDoc = docHistory[docHistory.length - 1] as { path: string; fromQuery?: string } | undefined;
   const docPath = currentDoc?.path;
   const docPane = useRef<HTMLElement>(null);
+  const panes = useRef<HTMLDivElement>(null);
+  /** 確定した一覧の幅。ドラッグ中の幅は入れない（動くたびに、開いている文書まで描き直すことになる） */
+  const [resultsWidth, setResultsWidth] = useState(savedResultsWidth);
 
   // 古い応答で新しい結果を上書きしないための連番
   const statusSeq = useRef(0);
@@ -307,7 +336,8 @@ export default function App() {
         </div>
       )}
       {repository && (
-        <div className="panes" data-max={zoom.maximized ?? undefined}>
+        <div ref={panes} className="panes" data-max={zoom.maximized ?? undefined}
+          style={resultsWidth === null ? undefined : { "--results-w": resultsWidth + "px" } as CSSProperties}>
           <section
             className="pane pane-results"
             aria-label="一覧"
@@ -350,6 +380,19 @@ export default function App() {
               <ReviewView review={review} openDocument={openDocument} selectedPath={docPath} back={showResults} />
             )}
           </section>
+          <Splitter
+            container={panes}
+            width={resultsWidth}
+            bounds={() => ({
+              min: MIN_RESULTS,
+              max: Math.max(MIN_RESULTS, (panes.current?.getBoundingClientRect().width ?? 0) - MIN_DOC),
+            })}
+            onDrag={(width) => panes.current?.style.setProperty("--results-w", width + "px")}
+            onCommit={(width) => {
+              setResultsWidth(width);
+              saveResultsWidth(width);
+            }}
+          />
           <section
             className="pane pane-doc"
             aria-label="文書"
