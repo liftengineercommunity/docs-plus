@@ -1,92 +1,237 @@
-# docs-plus
-CIRCLE BATTLE STAGE
+# docs+（ドックスプラス）
 
-docs+ は、リポジトリの中の文書（`documents/` の Markdown）を、AI と人間が同じ索引で探し、AI が書き、AI が重複・食い違いに気づくための道具です。
-正本は GitHub の公開ブランチで、書いたものは PR でレビューされてから正本になります。
+開発元 LIFT
 
-- 仕様: [documents/SPEC.md](documents/SPEC.md)／MCP: [documents/MCP_DESIGN.md](documents/MCP_DESIGN.md)／決めること: [documents/OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md)
+**チームの仕様書や手順書を、必要なときにすぐ探せる。**
 
-## ビルド
+docs+ は、GitHub のリポジトリに置いた Markdown 文書を、人と AI が一緒に探し、読み、管理するためのツールです。
+
+たとえば「API のエラー仕様はどこ？」「デプロイ手順を教えて」「この仕様は今も正しい？」という疑問を、チームの文書から調べられます。
+
+## できること
+
+- **探す** — キーワードやタグで文書を検索する。
+- **読む** — デスクトップアプリで本文や関連する文書を確認する。
+- **覚えておく** — よく使う文書にスターを付ける。
+- **確かめる** — 文書のリンク切れ、内容の食い違い、更新の必要な箇所を見つける。
+- **更新する** — AI に文書の変更を頼み、GitHub の Pull Request（PR）でチームの確認を受ける。
+
+## 導入方法（初回だけ）
+
+**PCに docs+ を用意する → 読みたいリポジトリを指定する → 起動する**
+
+チームから実行ファイルを受け取っている場合は、Git を用意して手順4へ進んでください。実行ファイルがない場合は、手順1から始めます。
+
+### 1. 必要なソフトをインストールする
+
+| ソフト | 用途 |
+| --- | --- |
+| [Git](https://git-scm.com/downloads/) | リポジトリの取得と GitHub との通信 |
+| [Rust](https://rustup.rs/) | docs+ の実行ファイルを作る |
+| [Node.js](https://nodejs.org/en/download) | デスクトップアプリを作る |
+| [pnpm](https://pnpm.io/installation) | デスクトップアプリの依存関係を管理する |
+
+デスクトップアプリを作るために、OSごとに必要なライブラリも準備します。詳しくは [Tauri 公式のセットアップ手順](https://v2.tauri.app/start/prerequisites/) を参照してください。
+
+Node.js のインストール後に pnpm を用意する例です。
 
 ```sh
-make build            # target/debug/docs-plus
-make release          # target/release/docs-plus
+npm install -g pnpm@12.15.0
 ```
 
-## 使い方（人間）
+### 2. docs+ を取得する
 
-リポジトリの中で実行します（`--repo` で別のリポジトリも指定できます）。
+PowerShell またはターミナルを開き、以下を順に実行します。
 
 ```sh
-docs-plus init                         # 導入: 設定ファイルを作り、前提を確かめて手順を案内する。MCP と監査の設定例を表示する
-docs-plus status                       # 鮮度・文書数・未解決の食い違い・自分のブランチ・origin の先行
-docs-plus search デプロイ 手順          # 空白区切りは AND
-docs-plus search 決済 [api]             # [ラベル] はタグでの絞り込み
-docs-plus list --newest                # 更新が新しい順の一覧
-docs-plus get ops/oncall.md --section 連絡
-docs-plus audit                        # 作法・リンク切れ・表記ゆれ。問題があれば終了コード 1
-docs-plus sync --dry-run               # ローカルの公開ブランチを origin に ff-only で進められるか（--dry-run を外すと進める）
-docs-plus star ops/oncall.md           # 自分用のスターを付ける（unstar で外す・stars で一覧）
+git clone https://github.com/liftengineercommunity/docs-plus.git
+cd docs-plus
 ```
 
-どのコマンドも `--json` で MCP と同じ形（`as_of` と `result`）を出します。
+### 3. アプリとコマンドを用意する
 
-## 使い方（AI / MCP）
+初回は依存関係の取得とコンパイルに時間がかかります。手順1で必要なソフトを準備してからビルドしてください。
 
-AI クライアントに stdio の MCP サーバーとして登録します。例（Claude Code）:
+#### 共通のビルド手順
+
+共通のビルド処理は、依存関係のインストール、デスクトップ版のビルド、CLI版のビルドの3つです。実行する場所は `docs-plus` リポジトリのルートです。
 
 ```sh
-claude mcp add docs-plus -- /path/to/docs-plus mcp
+pnpm --dir apps/desktop install --frozen-lockfile
+pnpm --dir apps/desktop tauri build --no-bundle
+cargo build --locked --release -p docs-plus
 ```
 
-リポジトリのルートで起動されれば、そのリポジトリの文書を読みます。ツールは `search` / `list` / `get` / `status` / `audit` / `add` / `update` / `delete` / `report_conflict` / `resolve_conflict` / `list_conflicts` / `sync` です（[MCP_DESIGN.md](documents/MCP_DESIGN.md) 2章）。
+#### Windows
 
-読み書きの基準は、ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）です。
+**`build.bat` をダブルクリックすると、上の3つのコマンドが順番に実行されます。** 画面に `Build completed successfully.` と表示されれば完了です。
 
-- 読むツール（`search` / `list` / `get` / `status`。CLI の同じコマンドも）は、最後の fetch から 5 分たっていれば、読む前に fetch します。読む対象はローカルの公開ブランチのままで、fetch に失敗しても読む処理は止めず、`as_of` の `fetch_status` で伝えます。
-- 書き込み（`add` / `update` / `delete`）は、作業ツリーと今いるブランチには触りません。fetch してから、自分のブランチ `docs+/<利用者>/…` にコミットして push し、PR 作成の URL を返します。fetch に失敗しても書き込みは止めず、`as_of` の `fetch_status` で伝えます。
-- origin の公開ブランチが先に進んでいると、`status` の `origin_ahead` に出ます。`docs-plus sync`（MCP の `sync`）でローカルの公開ブランチを ff-only で進めます。作業ブランチへの取り込み（merge / rebase）はしません。
+PowerShell から実行する場合はこちらです。
 
-## 設定
+```powershell
+.\build.bat
+```
 
-設定は無くても動きます（文書フォルダは `documents/`、無ければ `Documents/` を探します）。変えるときは次の場所に書きます（[OPEN_DECISIONS.md](documents/OPEN_DECISIONS.md) #5）。
+終了時のキー入力を省略したい場合は `.\build.bat --no-pause` を使ってください。
 
-| 設定 | 置き場所 |
-|---|---|
-| 文書フォルダ・公開ブランチ（チームで共通） | リポジトリにコミットする `.docs-plus/config.toml` |
-| 利用者名・検索の記録を取らない（人ごと） | git の管理から外す `.docs-plus/config.local.toml` |
-| その場だけ | `--repo <パス>`／`--docs-dir <フォルダ>` |
+#### ビルド後のファイル（Windows）
 
-同じ値が複数あるときは、引数 → `config.local.toml` → `config.toml` → 自動で決めた値、の順に優先します。利用者名が無ければ git の `user.name` を使います。
+実行ファイルは `target/release/` に作られます。
+
+| 用途 | ファイル名 |
+| --- | --- |
+| デスクトップ版（文書を探す・読む） | `docs-plus-desktop.exe` |
+| CLI版（初期設定、取り込み、MCP 連携） | `docs-plus.exe` |
+
+アプリの配布済みファイルを受け取っている場合は、このビルド作業は不要です。
+
+### 4. 読みたいリポジトリを用意する
+
+GitHub のチームリポジトリをPCに取得します。すでに取得している場合は、そのフォルダを使用してください。手順2で取得した docs+ 自体のリポジトリでも試せます。
+
+`docs-plus` はアプリ本体のフォルダ、`team-project` は読みたい文書を持つフォルダの例です。
+
+docs+ は通常、対象リポジトリの `documents/`（または `Documents/`）内の文書を読みます。
+
+**チームのリポジトリに初めて docs+ を導入する場合だけ**、コマンド版で `init` を実行します。
+
+#### Windows の例
+
+手順2で取得した `docs-plus` フォルダから実行します。
+
+```powershell
+.\target\release\docs-plus.exe --repo "C:\work\team-project" init
+.\target\release\docs-plus.exe --repo "C:\work\team-project" status
+```
+
+実行ファイルや対象リポジトリのパスは、自分のPC上の場所に置き換えてください。`init` の案内に沿って共有設定を用意し、文書フォルダに Markdown 文書を置いて公開ブランチに反映します。
+
+すでに docs+ が導入されているリポジトリを読むだけなら、この初期設定は省略できます。
+
+### 5. デスクトップアプリを起動する
+
+#### Windows の起動
+
+手順2で取得した `docs-plus` フォルダから以下を実行します。
+
+```powershell
+.\target\release\docs-plus-desktop.exe --repo "C:\work\team-project"
+```
+
+配布された実行ファイルを使う場合は、`target/release/` の部分をそのファイルの実際の場所に置き換えてください。
+
+画面に文書一覧が表示されれば導入完了です。
+
+#### コマンド版をどのフォルダからでも使う（Windows）
+
+以降の `docs-plus` コマンドは、手順3で作成したコマンド版を指します。実行ファイルのパスを毎回入力する手間を省くには、`docs-plus` フォルダで以下を実行します。
+
+Windows（PowerShell）
+
+```powershell
+$env:Path = "$(Resolve-Path .\target\release);$env:Path"
+docs-plus --version
+```
+
+この PowerShell を開いている間は、別のフォルダへ移動しても `docs-plus` コマンドを使えます。配布版の場合は `target/release` を実行ファイルのあるフォルダに置き換えてください。
+
+## 使い方
+
+### 文書を検索する
+
+1. 画面上部の検索欄にキーワードを入力します。
+2. **検索**を押します。Enter キーでも検索できます。
+3. 左に表示された一覧から文書を選びます。右側で本文を読めます。
+4. 必要に応じてタグやフォルダで絞り込んだり、文書の `☆` を押してスターを付けたりします。
+
+| 入力例 | 探すもの |
+| --- | --- |
+| `デプロイ` | デプロイに関する文書 |
+| `デプロイ 手順` | 両方の言葉に一致する文書 |
+| `決済 [api]` | 決済に関する `api` タグの文書 |
+
+検索欄を空に戻すと文書一覧を表示できます。docs+ 自体で試すときは、`仕様` や `検索` を入力してみてください。
+
+## 画面上のボタンの意味
+
+画面上部の「メニュー」または直接表示されているボタンから、次の項目を選べます。
+
+| ボタン | 使う場面 |
+| --- | --- |
+| 要判断 | AI が文書を書こうとしたときに見つけた、内容の食い違いを確認したい。 |
+| 確認が要る文書 | 関連する文書が変わり、古くなっていないか確かめたい。 |
+| ☆ スター | 自分がよく読む文書を開きたい。 |
+| 自分のブランチ | 自分の変更がレビュー待ちか、マージ済みかを知りたい。 |
+| 監査 | 文書の書式、リンク切れ、タグの表記ゆれなどを点検したい。 |
+| 取り込み | GitHub にあり、手元にはまだない変更を確認したい。 |
+
+本文の関連文書や出典も、文書の下部からたどれます。
+
+## 最新の文書を読むには
+
+docs+ は、リポジトリの公開ブランチ（通常は `main`）の手元にある版を読みます。画面の `origin 確認済み` は、GitHub 側の状態を確認できたことを意味します。
+
+「取り込み」に件数が出ていたら、GitHub 側に新しい変更があります。取り込む前に内容を確認し、必要に応じてチームの了承を得てください。
+
+デスクトップアプリでは取り込み待ちの内容を確認できます。実際の取り込みは、AI クライアントの sync 操作または次のコマンドで行います。
+
+```sh
+docs-plus sync --dry-run  # 取り込めるかを確認する
+docs-plus sync           # 確認後に取り込む
+```
+
+## AI と一緒に使う（任意）
+
+MCP 対応の AI クライアントに docs+ を登録すると、AI も同じ文書を検索できます。登録方法は、対象リポジトリで `docs-plus init` を実行したときの案内に従ってください。
+
+登録後は、たとえば次のように依頼できます。
+
+> docs+ でデプロイ手順を探して、読むべき文書名と要点を教えて。
+
+> 決済APIの仕様を確認して、古くなった記述があれば変更案を出して。
+
+AI が文書を変更するときは、専用のブランチに変更を作成し、GitHub で PR を開くためのURLを返します。チームが内容をレビューし、マージした変更が公開版になります。
+
+## ターミナルから使いたい方へ
+
+デスクトップアプリと同じ文書を、コマンドでも検索できます。読みたいリポジトリの中で実行してください。
+
+```sh
+docs-plus status                   # 文書の状態を確認
+docs-plus search "デプロイ 手順"    # 文書を検索
+docs-plus list --newest            # 新しい文書から一覧表示
+docs-plus get README.md            # 文書フォルダ内の README.md を読む
+docs-plus audit                    # 文書を点検
+```
+
+詳しい設定やコマンド例は [Developments.md](Developments.md) を参照してください。
+
+## 検索・閲覧の記録について
+
+チームで検索結果を改善するため、検索語や開かれた文書などの行動が記録され、チームのリポジトリに共有されます。
+
+記録を希望しない場合は、リポジトリの `.docs-plus/config.local.toml` の `[user]` に次の設定を追加してください。
 
 ```toml
-# .docs-plus/config.toml
-[docs]
-dirs = ["documents"]
-public_branch = "main"
-```
-
-```toml
-# .docs-plus/config.local.toml（.gitignore に入れる）
 [user]
-name = "moto060314"
 analytics = false
 ```
 
-- 読ませない文書は、文書フォルダ直下の `.docsplusignore` に gitignore と同じ書き方で書きます。
-- 消すほどではないが目立たせたくない文書は、frontmatter に `status: archived` を付けます（`--include-archived` のときだけ出ます）。
-- ローカルの状態は `.git/docs-plus/` に置きます（リポジトリには入りません）。fetch の状態とスターは `state.sqlite3`（スターだけは Git から作り直せないので、消すと失われます）、判断待ちの食い違いは `conflicts/<id>.yml` です。
+すでに `[user]` の欄がある場合は `analytics = false` の行だけ追加してください。この設定は個人用です。詳しくは [検索の記録について](documents/SEARCH_ANALYTICS.md) を参照してください。
 
-## 文書の形
+## 困ったとき
 
-```markdown
----
-title: 決済 API のエラー仕様
-tags: [api, 決済]
-summary: エラーコードと返却形式の一覧（1行・80文字まで）
-related: [spec/payment-flow.md]
-sources: [https://github.com/org/repo/issues/1]
----
+| 状況 | まず確認すること |
+| --- | --- |
+| 起動できない | 指定したフォルダが Git リポジトリか、Git が利用可能か。 |
+| 文書が見つからない | 文書フォルダと公開ブランチが正しいか、文書が公開ブランチにコミットされているか。検索語や絞り込みを減らしてみる。 |
+| GitHub から取得できない | ネット接続、GitHub のアクセス権、`origin` の設定。 |
+| 手元の内容が古い | 「取り込み」の件数を確認し、必要な変更を取り込む。 |
 
-本文
-```
+問題が続く場合は、[GitHub Issues](https://github.com/liftengineercommunity/docs-plus/issues) で相談してください。エラー表示と、何をしようとしたかが分かると対応しやすくなります。
+
+## 詳細資料
+
+- [開発者向けの設定・CLI・MCP・文書の作法](Developments.md)
+- [仕様書](documents/SPEC.md)
+- [設計書と関連資料の一覧](documents/README.md)
