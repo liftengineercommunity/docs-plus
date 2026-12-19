@@ -1751,13 +1751,13 @@ impl DocsPlus {
                 .filter(|(st, _)| *st == 'A')
                 .map(|(_, p)| p.as_str())
                 .collect();
-            // 綴りを変える改名（消したファイルと、畳むと同じになるファイルを同じブランチで追加した）なら、
+            // 綴りを変える改名（消したファイルと、畳むと同じになるファイルを同じブランチで追加した。
+            // フォルダの綴りを変えて移すなら、ファイル名が変わってもよい）なら、
             // 公開ブランチの古い綴りを除く（下）。ただ消しただけのブランチは、マージされないこともあるので、
             // 公開ブランチの綴りは比べたままにする
-            let renamed_to: HashSet<String> = added.iter().map(|p| fs_fold(p)).collect();
             for p in changes
                 .iter()
-                .filter(|(st, p)| *st == 'D' && renamed_to.contains(&fs_fold(p)))
+                .filter(|(st, p)| *st == 'D' && added.iter().any(|a| is_spelling_move(p, a)))
                 .filter_map(|(_, p)| doc_path(p))
             {
                 own_deleted.entry(p).or_default().insert(name.clone());
@@ -1835,13 +1835,14 @@ impl DocsPlus {
             ) = (&hit.source, other_source)
         {
             let kind = if hit.folder { "フォルダ" } else { "パス" };
-            let (whose, which, hints) = if a == b {
+            let (whose, which, fix, hints) = if a == b {
                 (
                     "自分の未マージのブランチの中で",
                     format!(
                         "ブランチ {a} に {} と {other} の両方があります",
                         hit.existing
                     ),
+                    "そのブランチ",
                     own_branch_hint(a, *a_refs),
                 )
             } else {
@@ -1851,6 +1852,7 @@ impl DocsPlus {
                         "ブランチ {a} には {}、ブランチ {b} には {other} があります",
                         hit.existing
                     ),
+                    "どちらかのブランチ",
                     format!(
                         "{}{}",
                         own_branch_hint(a, *a_refs),
@@ -1861,7 +1863,7 @@ impl DocsPlus {
             return Err(Error::new(
                 Code::AlreadyExists,
                 format!(
-                    "{whose}大文字小文字だけが違う{kind}があり、食い違っています: {path}（{which}。どちらかのブランチを直すか消してから、もう一度 add してください{hints}）",
+                    "{whose}大文字小文字だけが違う{kind}があり、食い違っています: {path}（{which}。{fix}を直すか消してから、もう一度 add してください{hints}）",
                 ),
             ));
         }
@@ -2110,6 +2112,23 @@ fn fs_fold(s: &str) -> String {
     folded.nfc().collect()
 }
 
+/// 消したパスから足したパスへの移し替えが、綴りを変える改名か。パス全体が畳むと同じになるか、
+/// フォルダの名前が畳むと同じで綴りだけ違う（ファイル名は変わってもよい）とき。
+fn is_spelling_move(deleted: &str, added: &str) -> bool {
+    let folders = |p: &str| -> Vec<String> {
+        p.match_indices('/')
+            .map(|(i, _)| p[..i].to_string())
+            .collect()
+    };
+    let added_folders = folders(added);
+    fs_fold(deleted) == fs_fold(added)
+        || folders(deleted).iter().any(|d| {
+            added_folders
+                .iter()
+                .any(|a| a != d && fs_fold(a) == fs_fold(d))
+        })
+}
+
 /// 取り下げて要らないブランチは、消さない限り残り続けるので、消す場所を添える。
 /// origin のブランチは他の人のものでありうる（利用者名の slug が重なる場合）ので、
 /// 消すコマンドは示さず、自分のものか確かめてから消すよう伝える。
@@ -2234,7 +2253,7 @@ fn case_collision(path: &str, existing: &[(String, NameSource)]) -> Option<CaseC
             None => *others.first()?,
         };
         // 自分のブランチの中で綴りが食い違っていると、どちらの綴りを案内しても書こうとした綴りか
-        // 案内した綴りのどちらかと重なる。同じブランチの中でも起きる（確認が入る前に作ったブランチなど）
+        // 案内した綴りのどちらかと重なる。同じブランチの中でも起きる
         let disagree = own_found.and_then(|(found_name, _, _)| {
             same.iter()
                 .find(|(n, _, s)| own(n, s) && n != found_name)
@@ -3252,11 +3271,52 @@ mod tests {
                 e.message
             );
             assert!(
+                e.message.contains("そのブランチを直すか消してから"),
+                "{}",
+                e.message
+            );
+            assert!(
                 !e.message.contains(&format!("{path} のように")),
                 "{}",
                 e.message
             );
         }
+    }
+
+    /// 自分のブランチがフォルダの綴りを変え、ファイル名も変えて移しているとき、古い綴りの add は
+    /// 黙って通さず、新しい綴りの add はそのブランチを前提にした warnings を付けて通す
+    #[test]
+    fn folder_move_with_file_rename_is_treated_as_case_rename() {
+        let repo = base_repo();
+        let dp = open(&repo);
+        let x = own_branch_with(
+            &repo,
+            "x",
+            &["documents/Ops/runbook.md"],
+            &["documents/ops/oncall.md"],
+        );
+
+        let e = dp.add_doc(tagged_add("ops/new.md")).unwrap_err();
+        assert_eq!(e.code, Code::AlreadyExists, "{e:?}");
+        assert!(e.message.contains(&x), "{}", e.message);
+
+        let r = dp.add_doc(tagged_add("Ops/new.md")).unwrap();
+        assert!(
+            r.warnings.iter().any(|w| w.contains(&x)),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn spelling_move_needs_folder_or_whole_path_to_differ_only_in_spelling() {
+        assert!(is_spelling_move("ops/a.md", "ops/A.md"));
+        assert!(is_spelling_move("ops/a.md", "Ops/b.md"));
+        assert!(is_spelling_move("ops/sub/a.md", "ops/Sub/b.md"));
+        assert!(is_spelling_move("a/B/x.md", "A/b/y.md"));
+        assert!(!is_spelling_move("ops/a.md", "ops/b.md"));
+        assert!(!is_spelling_move("ops/a.md", "net/a.md"));
+        assert!(!is_spelling_move("a.md", "b.md"));
     }
 
     /// 深いフォルダも既にある綴りに合わせた案を示し、その案のとおりに書ける
