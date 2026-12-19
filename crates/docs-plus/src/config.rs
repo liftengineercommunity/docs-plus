@@ -27,7 +27,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::paths::{WINDOWS_INVALID_CHARS, is_windows_reserved_part};
+use crate::paths::{WINDOWS_INVALID_CHARS, is_dot_git_alias, is_windows_reserved_part};
 
 /// チームで共通の設定ファイル（コミットする）。
 pub const CONFIG_FILE: &str = ".docs-plus/config.toml";
@@ -112,6 +112,10 @@ pub struct Config {
 /// （`< > : " | ? *`・制御文字を含まない・区切りが予約名でない・区切りが `.` か空白で終わらない）。
 /// git for Windows はこうしたフォルダの中の文書を取り出せず、上付き数字の予約名のほかは書き込みも
 /// 全部 `invalid path` で失敗する。設定はチームで共有するので、どの OS でも断る。
+///
+/// 次も断る。空の区切り、`.git` とその別名（書き込みの `edit_tree` が断るものと同じ範囲）、
+/// 先頭の区切りが `.docs-plus`（docs+ 自身の置き場所）。`.` で始まる区切りは、`.github/docs` のように
+/// 使われているので、これらを除いて断らない。
 pub(crate) fn clean_dir(dir: &str) -> Result<String> {
     let trimmed = dir.trim();
     let d = trimmed.trim_matches('/').to_string();
@@ -146,7 +150,29 @@ pub(crate) fn clean_dir(dir: &str) -> Result<String> {
             "文書フォルダに制御文字は使えません: {shown}"
         )));
     }
+    // 空（リポジトリ全体）は区切りを持たないので、空の区切りとはみなさない
+    if !d.is_empty() && d.split('/').any(str::is_empty) {
+        return Err(Error::invalid(format!(
+            "文書フォルダに `//` のような空のフォルダ名は使えません（`/` を 1 つにしてください）: {shown}"
+        )));
+    }
+    // 入れ子の `docs/.docs-plus` は断らない。docs+ の記録の置き場所はリポジトリ直下の `.docs-plus` だけ
+    if d.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(".docs-plus"))
+    {
+        return Err(Error::invalid(format!(
+            "文書フォルダに docs+ 自身の置き場所 `.docs-plus` は使えません。名前を変えてください: {shown}"
+        )));
+    }
     for seg in d.split('/') {
+        if is_dot_git_alias(seg) {
+            return Err(Error::invalid(format!(
+                "文書フォルダに git が `.git` の別名とみなす名前は使えません（`{seg}`。\
+                 名前を変えてください）: {shown}",
+                seg = escape_hidden(seg)
+            )));
+        }
         if is_windows_reserved_part(seg) {
             return Err(Error::invalid(format!(
                 "文書フォルダに Windows の予約名は使えません（`{seg}`。CON・PRN・AUX・NUL・COM0〜COM9・LPT0〜LPT9・\
@@ -732,6 +758,108 @@ mod tests {
             "a#b",
         ] {
             assert_eq!(load(&repo, Some(dir)).docs_dir, dir);
+        }
+    }
+
+    /// 文書フォルダが git の拒む名前（空の区切り・`.git` とその別名）か先頭が `.docs-plus` なら、
+    /// 設定の読み込みで断る。`.` で始まるだけのフォルダ（`.github/docs` など）は使える
+    #[test]
+    fn rejects_docs_dir_git_rejects_or_docs_plus_dir() {
+        const EMPTY: &str = "空のフォルダ名";
+        const OWN: &str = "`.docs-plus`";
+        const ALIAS: &str = "`.git` の別名";
+        let bad = [
+            ("a//b", EMPTY),
+            ("docs///x", EMPTY),
+            ("a//b/", EMPTY),
+            (".git", ALIAS),
+            ("docs/.GIT", ALIAS),
+            (".git.", ALIAS),
+            (".git /x", ALIAS),
+            (".docs-plus", OWN),
+            (".DOCS-PLUS/x", OWN),
+            ("git~1", ALIAS),
+            ("GIT~1", ALIAS),
+            ("docs/git~1", ALIAS),
+            ("git~1./x", ALIAS),
+            ("git~1 /x", ALIAS),
+            ("\u{200c}.git", ALIAS),
+            ("docs/\u{feff}.GIT\u{200d}", ALIAS),
+            ("\u{200c}git~1", ALIAS),
+            ("git\u{200c}~1", ALIAS),
+            ("docs/GIT~1\u{feff}", ALIAS),
+        ];
+        for (dir, why) in bad {
+            let shown = escape_hidden(dir);
+            // config.toml の dirs（先頭でなくても断る）
+            let repo = TestRepo::new();
+            let shared = repo.clone.join(CONFIG_FILE);
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(
+                &shared,
+                format!(
+                    "[docs]\ndirs = [\"documents\", {}]\n",
+                    toml::Value::from(dir)
+                ),
+            )
+            .unwrap();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: None,
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(
+                e.message
+                    .starts_with(&format!("リポジトリの {CONFIG_FILE} の `[docs] dirs`: ")),
+                "{dir:?}: {e}"
+            );
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
+
+            // --docs-dir
+            let repo = TestRepo::new();
+            let e = Config::load(&Overrides {
+                repo: Some(repo.clone.clone()),
+                docs_dir: Some(dir.into()),
+            })
+            .unwrap_err();
+            assert_eq!(e.code, crate::error::Code::InvalidArgument, "{dir:?}: {e}");
+            assert!(e.message.contains(why), "{dir:?}: {e}");
+            assert!(e.message.starts_with("文書フォルダ"), "{dir:?}: {e}");
+            assert!(e.message.ends_with(&format!(": {shown}")), "{dir:?}: {e}");
+        }
+        // 表示できない文字は、区切りの表示でも見える形にする
+        let repo = TestRepo::new();
+        let e = Config::load(&Overrides {
+            repo: Some(repo.clone.clone()),
+            docs_dir: Some("docs/\u{200c}.git".into()),
+        })
+        .unwrap_err();
+        assert!(e.message.contains("`\\u{200c}.git`"), "{e}");
+        assert!(!e.message.contains('\u{200c}'), "{e:?}");
+        // 近いが git が受け付ける名前は使える。空（前後の `/` だけ）はリポジトリ全体のまま
+        let repo = TestRepo::new();
+        for dir in [
+            "git~2",
+            "agit~1",
+            "git~1x",
+            "git~1.x",
+            "gitmod~1",
+            "x.git",
+            "docs/ .git",
+            "docs.d/x",
+            "\u{200c}.gitx",
+            "\u{200b}git",
+            ".github/docs",
+            ".docs",
+            "docs/.hidden",
+            "docs/.docs-plus",
+        ] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, dir, "{dir:?}");
+        }
+        for dir in ["", "/", "//"] {
+            assert_eq!(load(&repo, Some(dir)).docs_dir, "", "{dir:?}");
         }
     }
 

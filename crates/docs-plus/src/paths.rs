@@ -484,8 +484,9 @@ mod tests {
             let e = validate_writable_doc_path(name).unwrap_err();
             assert!(e.message.contains("Windows で使えない文字"), "{name}: {e}");
         }
-        // `C:/x.md` は、読み取りの検証はどの OS でも通り（git のパスとしては `C:` というフォルダの下の
-        // 文書。Windows の `Path::is_absolute` に引きずられない #75）、書き込みでは `:` を断る
+        // 読み取りの検証はどの OS でも通る（git のパスとしては `C:` というフォルダの下の文書。
+        // Windows の `Path::is_absolute` に引きずられない #75）。
+        // 書き込みはドライブ付きパスを先に見るので、どの OS でも `:` ではなく「相対パスに」で断る（#73）
         for name in ["C:/x.md", "c:/a/b.md"] {
             assert!(validate_doc_path(name).is_ok(), "{name}");
             let e = validate_writable_doc_path(name).unwrap_err();
