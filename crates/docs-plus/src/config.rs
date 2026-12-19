@@ -217,9 +217,9 @@ pub(crate) fn escape_hidden(s: &str) -> String {
         .collect()
 }
 
-/// origin/HEAD が指すブランチ（`origin/` を除いた名前）。無ければ None。
-/// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
-pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
+/// origin/HEAD が指すブランチ名（`origin/` を除く）。指す先の ref が無くても返す。無ければ None。
+/// 指す先が消えたことを init が知らせるために、`origin_head_branch` と分けている。
+pub(crate) fn origin_head_target(git: &Git) -> Option<String> {
     git.text(&[
         "symbolic-ref",
         "--short",
@@ -227,6 +227,19 @@ pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
     ])
     .ok()
     .and_then(|s| s.strip_prefix(&format!("{REMOTE}/")).map(str::to_string))
+}
+
+/// origin/HEAD が指すブランチ。指す先の `origin/<ブランチ>` が無い（GitHub で既定のブランチの名前を
+/// 変えて `fetch --prune` したあとなど、origin/HEAD が残る）ときは None にする。
+/// 消えた名前を公開ブランチにすると、どのコマンドも origin に無いブランチを探して止まる。
+/// ただし消えた名前が既定の名前（`DEFAULT_PUBLIC_BRANCH`）と同じときは、既定にしても同じ名前になる。
+/// その場合は init が、origin/HEAD を直す手順を案内する。
+/// 設定ファイルに `public_branch` が無いときの自動判定（`Config::load` と init が使う）。
+pub(crate) fn origin_head_branch(git: &Git) -> Option<String> {
+    origin_head_target(git).filter(|b| {
+        git.resolve_commit(&format!("refs/remotes/{REMOTE}/{b}"))
+            .is_some()
+    })
 }
 
 /// 公開ブランチをどこから決めたか。
@@ -489,6 +502,48 @@ mod tests {
         // 人ごとの値が空なら、共通の値があっても使わず自動判定に進む
         write(LOCAL_CONFIG_FILE, "[docs]\npublic_branch = \" \"\n");
         assert_eq!(from(&repo), ("main".into(), PublicBranchFrom::Default));
+    }
+
+    #[test]
+    fn origin_head_pointing_to_a_missing_branch_is_not_the_public_branch() {
+        let repo = TestRepo::new();
+        let from = |repo: &TestRepo| {
+            let c = load(repo, None);
+            (c.public_branch, c.public_branch_from)
+        };
+        // GitHub で既定のブランチ master を消して（名前を変えて）fetch --prune したあとの origin/HEAD
+        git(
+            &repo.clone,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        );
+        assert_eq!(from(&repo), ("main".into(), PublicBranchFrom::Default));
+        // 指す先があれば、今までどおり origin/HEAD に従う
+        git(&repo.clone, &["push", "-q", "origin", "HEAD:trunk"]);
+        git(&repo.clone, &["remote", "set-head", "origin", "trunk"]);
+        assert_eq!(from(&repo), ("trunk".into(), PublicBranchFrom::OriginHead));
+        // 設定の値は、origin/HEAD が古くても使う
+        std::fs::create_dir_all(repo.clone.join(".docs-plus")).unwrap();
+        std::fs::write(
+            repo.clone.join(CONFIG_FILE),
+            "[docs]\npublic_branch = \"shared\"\n",
+        )
+        .unwrap();
+        git(
+            &repo.clone,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        );
+        assert_eq!(
+            from(&repo),
+            ("shared".into(), PublicBranchFrom::SharedConfig)
+        );
     }
 
     /// 全文字で、`escape_hidden` と `char::escape_debug` の違いが 2 種類だけ（結合文字 Mn・Me をそのまま

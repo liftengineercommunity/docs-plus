@@ -15,7 +15,7 @@ use crate::config::{
     Overrides, PublicBranchFrom, REMOTE,
 };
 use crate::error::{Code, Error, Result};
-use crate::git::Git;
+use crate::git::{Git, background_command};
 
 /// `.gitignore` の場所（リポジトリのルートから）。
 pub const GITIGNORE_FILE: &str = ".gitignore";
@@ -111,9 +111,11 @@ pub struct Prereqs {
     /// `public_branch` を案内のコマンドにそのまま貼ってよい（git のブランチ名として正しく、シェルが解釈する文字を含まない）。
     /// 設定ファイルに書かれた値は共有されるので、貼る前に確かめる。false のときはこの名前のコマンドを案内しない
     pub branch_valid: bool,
-    /// 公開ブランチが origin/HEAD から決まったが、`origin/<公開ブランチ>` が無い（GitHub で既定のブランチの名前を
-    /// 変えたあとの古い clone など）。origin/HEAD の記録が古いので、この名前を push で作り直す案内をしない
-    pub origin_head_stale: bool,
+    /// origin/HEAD が、`origin/<ブランチ>` の無いブランチ（この名前）を指している（GitHub で既定のブランチの名前を
+    /// 変えたあとの古い clone など）。公開ブランチは origin/HEAD を使えず既定になったときだけ Some
+    /// （設定ファイルに値があっても、人ごとの `public_branch` が空なら自動判定に進むので Some になりうる）。
+    /// `origin/<既定の名前>` が無ければ、既定の名前を push する案内をしない
+    pub stale_origin_head: Option<String>,
     /// どこかの ref にコミットが1つ以上あるか
     pub commits: Commits,
     /// ローカルの公開ブランチ（`refs/heads/<公開ブランチ>`）がある。読み書きの基準（OPEN_DECISIONS #20）
@@ -242,14 +244,14 @@ fn check_prereqs(git: &Git) -> Prereqs {
         .is_some();
     let root = git.root();
     let origin_branches = origin_branches(git);
-    let origin_head = config::origin_head_branch(git).filter(|h| origin_branches.contains(h));
     let add_files = [GITIGNORE_FILE, CONFIG_FILE]
         .into_iter()
         .filter(|f| root.join(f).exists() && is_ignored(root, f) != Some(true))
         .map(str::to_string)
         .collect();
     Prereqs {
-        origin_head_stale: branch_from == PublicBranchFrom::OriginHead && !origin_public,
+        stale_origin_head: config::origin_head_target(git)
+            .filter(|_| branch_from == PublicBranchFrom::Default),
         public_branch,
         branch_from,
         branch_valid,
@@ -260,7 +262,7 @@ fn check_prereqs(git: &Git) -> Prereqs {
         config_error,
         head_commit: git.resolve_commit("HEAD").is_some(),
         origin_branches,
-        origin_head,
+        origin_head: config::origin_head_branch(git),
         own_gitignore: false,
         current_branch: git
             .text(&["symbolic-ref", "--short", "HEAD"])
@@ -337,14 +339,9 @@ fn tolerant_public_branch(git: &Git) -> (String, PublicBranchFrom) {
     )
 }
 
-/// origin/HEAD が指すブランチ。無ければ main。`Config::load` の自動判定と同じだが、
-/// 指す先の `origin/<ブランチ>` が無い（消えたブランチを指したままの）ときは使わない。
-/// 使うと、消えた名前を `config.toml` に書き込んでしまう。
+/// origin/HEAD が指すブランチ。無ければ main。
 fn detect_public_branch(git: &Git) -> (String, BranchFrom) {
-    match config::origin_head_branch(git).filter(|b| {
-        git.resolve_commit(&format!("refs/remotes/{REMOTE}/{b}"))
-            .is_some()
-    }) {
+    match config::origin_head_branch(git) {
         Some(b) => (b, BranchFrom::OriginHead),
         None => (DEFAULT_PUBLIC_BRANCH.to_string(), BranchFrom::Default),
     }
@@ -510,7 +507,7 @@ fn ensure_gitignore(root: &Path) -> Result<GitignoreOutcome> {
 
 /// `git -C <root> <args>` の終了コードを、0 = Some(true)、1 = Some(false)、それ以外 = None にする。
 fn git_yes_no(root: &Path, args: &[&str]) -> Option<bool> {
-    let out = std::process::Command::new("git")
+    let out = background_command("git")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -935,10 +932,16 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
         l.push(format!(
             "  [?] 公開ブランチ {b} の有無を確かめられませんでした（コミットの有無を確かめられなかったため）"
         ));
-    } else if p.origin_head_stale {
-        // 消えたブランチを push で作り直すと、GitHub 側に不要なブランチが戻ってしまう
+    } else if let Some(old) = p.stale_origin_head.as_ref().filter(|_| !p.origin_public) {
+        // origin の既定のブランチは別の名前に変わっているかもしれず、既定の名前を push すると
+        // 不要なブランチができる。origin/HEAD を直して、今の既定のブランチを使ってもらう
+        let found = if old == b {
+            format!("既定の公開ブランチも同じ {b} なので、使えるブランチがありません")
+        } else {
+            format!("公開ブランチを既定の {b} にしましたが、{REMOTE}/{b} もありません")
+        };
         l.push(format!(
-            "  [未] 公開ブランチ {b} は {REMOTE}/HEAD の記録から決めましたが、{REMOTE}/{b} がありません（GitHub で既定のブランチの名前を変えたあとの古い clone など。最後に fetch した時点の記録です）"
+            "  [未] {REMOTE}/HEAD が、もう無い {REMOTE}/{old} を指したままです。{found}（GitHub で既定のブランチの名前を変えたあとの古い clone など。最後に fetch した時点の記録です）"
         ));
         step(
             &mut l,
@@ -1065,6 +1068,19 @@ fn prereq_lines(p: &Prereqs) -> Vec<String> {
                 branch_file(p)
             ),
         );
+    }
+    // origin/HEAD が古くても、origin に既定の名前のブランチがあれば公開ブランチとしてそのまま使える。
+    // 前提は満たしているので [未] にはせず、origin/HEAD の直し方を補足するだけにする
+    if let Some(old) = p.stale_origin_head.as_ref().filter(|_| p.origin_public) {
+        step(
+            &mut l,
+            0,
+            format!(
+                "補足: {REMOTE}/HEAD が、もう無い {REMOTE}/{old} を指したままなので、公開ブランチは {REMOTE} にある既定の {b} にしました（最後に fetch した時点の記録です）。{REMOTE}/HEAD を今の既定のブランチに直すには:"
+            ),
+        );
+        step(&mut l, 1, format!("git fetch {REMOTE}"));
+        step(&mut l, 1, format!("git remote set-head {REMOTE} -a"));
     }
 
     // origin
@@ -1625,7 +1641,7 @@ mod tests {
             public_branch: "main".into(),
             branch_from: PublicBranchFrom::OriginHead,
             branch_valid: true,
-            origin_head_stale: false,
+            stale_origin_head: None,
             commits: Commits::Yes,
             local_public: true,
             origin_public: true,
@@ -2612,24 +2628,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stale_origin_head_is_not_recreated_by_push() {
-        // 前提: GitHub で master を main に変えたあとの古い clone。origin/HEAD が、もう無い origin/master を指している
-        let repo = TestRepo::new();
+    /// origin/HEAD を、もう無い `origin/<old>` に向ける（GitHub で既定のブランチの名前を変えたあとの古い clone）
+    fn point_origin_head_at_missing(repo: &std::path::Path, old: &str) {
         git(
-            &repo.clone,
+            repo,
             &[
                 "symbolic-ref",
                 "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/master",
+                &format!("refs/remotes/origin/{old}"),
             ],
         );
+    }
+
+    /// origin の既定のブランチを main から trunk に変えて、fetch --prune したあとの状態にする
+    fn rename_origin_main_to_trunk(repo: &std::path::Path) {
+        git(repo, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        git(repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    }
+
+    #[test]
+    fn stale_origin_head_with_default_branch_on_origin_is_done() {
+        // 前提: GitHub で master を main に変えたあとの古い clone。ローカルにも origin にも main がある
+        let repo = TestRepo::new();
+        point_origin_head_at_missing(&repo.clone, "master");
         let r = run(&ov(&repo.clone)).unwrap();
         let out = render(&r);
-        assert!(r.prereqs.origin_head_stale, "{out}");
+        assert_eq!(r.prereqs.stale_origin_head.as_deref(), Some("master"));
+        assert_eq!(r.prereqs.public_branch, "main", "{out}");
+        // main はそのまま公開ブランチに使えるので、[未] と「前提は済んでいます」を同時に出さない
+        assert!(r.prereqs.ok(), "{out}");
+        assert!(out.contains("[済] 公開ブランチ main があります"), "{out}");
+        assert!(!out.contains("[未]"), "{out}");
+        assert!(out.contains("前提は済んでいます"), "{out}");
+        // origin/HEAD の直し方は補足として出す
+        assert!(
+            out.contains("補足: origin/HEAD が、もう無い origin/master"),
+            "{out}"
+        );
+        assert!(out.contains("git remote set-head origin -a"), "{out}");
         assert!(!out.contains("git push -u origin master"), "{out}");
         assert!(!out.contains("git branch master"), "{out}");
-        assert!(out.contains("git remote set-head origin -a"), "{out}");
         // 消えた名前を、新しく作る config.toml に書かない
         let text = std::fs::read_to_string(repo.clone.join(CONFIG_FILE)).unwrap();
         let t: toml::Table = text.parse().unwrap();
@@ -2637,7 +2675,69 @@ mod tests {
         assert_eq!(created(&r).branch_from, BranchFrom::Default);
         // 指す先がある origin/HEAD は、古い記録ではない
         let fine = TestRepo::new();
-        assert!(!run(&ov(&fine.clone)).unwrap().prereqs.origin_head_stale);
+        assert_eq!(
+            run(&ov(&fine.clone)).unwrap().prereqs.stale_origin_head,
+            None
+        );
+    }
+
+    #[test]
+    fn stale_origin_head_still_guides_sync_when_local_default_branch_is_missing() {
+        // origin/main はあるが、ローカルの main が無い
+        let repo = TestRepo::new();
+        point_origin_head_at_missing(&repo.clone, "master");
+        git(&repo.clone, &["checkout", "-q", "--detach"]);
+        git(&repo.clone, &["branch", "-q", "-D", "main"]);
+        let r = run(&ov(&repo.clone)).unwrap();
+        let out = render(&r);
+        assert!(!r.prereqs.ok(), "{out}");
+        assert!(
+            out.contains("[未] 公開ブランチ main がローカルにありません"),
+            "{out}"
+        );
+        assert!(out.contains("docs-plus sync"), "{out}");
+        assert!(out.contains("git remote set-head origin -a"), "{out}");
+    }
+
+    #[test]
+    fn stale_origin_head_without_default_branch_on_origin_does_not_guide_push() {
+        // origin の既定のブランチは trunk になり、origin/main も origin/master も無い
+        let repo = TestRepo::new();
+        rename_origin_main_to_trunk(&repo.clone);
+        point_origin_head_at_missing(&repo.clone, "master");
+        let r = run(&ov(&repo.clone)).unwrap();
+        let out = render(&r);
+        assert!(!r.prereqs.ok(), "{out}");
+        assert!(
+            out.contains(
+                "[未] origin/HEAD が、もう無い origin/master を指したままです。公開ブランチを既定の main にしましたが、origin/main もありません"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("git remote set-head origin -a"), "{out}");
+        assert!(!out.contains("git push -u origin main"), "{out}");
+        assert!(!out.contains("補足:"), "{out}");
+    }
+
+    #[test]
+    fn stale_origin_head_named_like_the_default_says_default_is_missing_too() {
+        // GitHub で main を trunk に変えて fetch --prune したあと。消えたのは既定と同じ名前の main
+        let repo = TestRepo::new();
+        rename_origin_main_to_trunk(&repo.clone);
+        point_origin_head_at_missing(&repo.clone, "main");
+        let r = run(&ov(&repo.clone)).unwrap();
+        let out = render(&r);
+        assert_eq!(r.prereqs.stale_origin_head.as_deref(), Some("main"));
+        assert!(
+            out.contains(
+                "もう無い origin/main を指したままです。既定の公開ブランチも同じ main なので、使えるブランチがありません"
+            ),
+            "{out}"
+        );
+        // 消えた名前に戻したとは読めないようにする
+        assert!(!out.contains("既定の main にしました"), "{out}");
+        assert!(out.contains("git remote set-head origin -a"), "{out}");
+        assert!(!out.contains("git push -u origin main"), "{out}");
     }
 
     #[test]
