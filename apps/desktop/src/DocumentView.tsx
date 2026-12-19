@@ -217,7 +217,7 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
  * 本文の表。本文の幅に収まらない表は、列を潰さずにその表だけ横にスクロールする。
  * はみ出すときだけ、キーボードでもスクロールできるようフォーカスを置ける（どの表にも止まると煩わしい）
  */
-function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & ExtraProps) {
+function MarkdownTable({ node, ...props }: ComponentProps<"table"> & ExtraProps) {
   const box = useRef<HTMLDivElement>(null);
   const [scrolls, setScrolls] = useState(false);
   useLayoutEffect(() => {
@@ -232,10 +232,21 @@ function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & Extr
   }, []);
   return (
     <div ref={box} className="table-scroll" tabIndex={scrolls ? 0 : undefined}
-      role={scrolls ? "region" : undefined} aria-label={scrolls ? "表（横にスクロールできます）" : undefined}>
+      role={scrolls ? "region" : undefined} aria-label={scrolls ? tableLabel(node) : undefined}>
       <table {...props} />
     </div>
   );
+}
+
+/**
+ * スクロールする表の箱の名前。スクリーンリーダーのランドマークの一覧で表どうしを見分けられるよう、
+ * 1 行目の見出しを添える（どの表も同じ名前だと、一覧に同じ名前が並ぶ）
+ */
+function tableLabel(table: ExtraProps["node"]): string {
+  const headers = (table ? findAll(table, "th") : []).map(hastText).filter(Boolean);
+  if (headers.length === 0) return "表（横にスクロールできます）";
+  const names = headers.slice(0, 3).join("・") + (headers.length > 3 ? "…" : "");
+  return `表: ${names}（横にスクロールできます）`;
 }
 
 /**
@@ -259,6 +270,11 @@ type HastNode = NonNullable<ExtraProps["node"]>["children"][number];
 function hastText(node: HastNode | NonNullable<ExtraProps["node"]>): string {
   if (node.type === "text") return node.value;
   return "children" in node ? node.children.map(hastText).join("").trim() : "";
+}
+
+function findAll(node: HastNode | NonNullable<ExtraProps["node"]>, tagName: string): HastNode[] {
+  if (node.type === "element" && node.tagName === tagName) return [node];
+  return "children" in node ? node.children.flatMap((child) => findAll(child, tagName)) : [];
 }
 
 function mermaidSource(pre: NonNullable<ExtraProps["node"]>): string | undefined {
